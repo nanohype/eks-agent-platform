@@ -731,6 +731,41 @@ func TestIAMPaginationResumesAfterTheMarker(t *testing.T) {
 	}
 }
 
+// TestIAMRecordsEveryListRolePoliciesCall: ListInlineCalls holds one input per
+// ListRolePolicies call, so a page's marker is in it, and records the call
+// ListInlineReturnsErr fails as well.
+func TestIAMRecordsEveryListRolePoliciesCall(t *testing.T) {
+	ctx := context.Background()
+	f := withRole(t)
+	f.InlinePageSize = 2
+	for i := 0; i < 3; i++ {
+		mustPut(t, f, fmt.Sprintf("inline-%d", i), policyDoc)
+	}
+	first, err := f.ListRolePolicies(ctx, &iam.ListRolePoliciesInput{RoleName: aws.String(roleName)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.ListRolePolicies(ctx, &iam.ListRolePoliciesInput{RoleName: aws.String(roleName), Marker: first.Marker}); err != nil {
+		t.Fatal(err)
+	}
+	f.ListInlineReturnsErr = errors.New("throttled")
+	if _, err := f.ListRolePolicies(ctx, &iam.ListRolePoliciesInput{RoleName: aws.String(roleName)}); err == nil {
+		t.Fatal("ListInlineReturnsErr did not fail the call")
+	}
+
+	if len(f.ListInlineCalls) != 3 {
+		t.Fatalf("ListInlineCalls holds %d calls, want all 3, the refused one included", len(f.ListInlineCalls))
+	}
+	for i, in := range f.ListInlineCalls {
+		if got := aws.ToString(in.RoleName); got != roleName {
+			t.Errorf("call %d recorded role %q, want %q", i, got, roleName)
+		}
+	}
+	if got, want := aws.ToString(f.ListInlineCalls[1].Marker), aws.ToString(first.Marker); want == "" || got != want {
+		t.Errorf("the second page's call recorded marker %q, want the first page's %q", got, want)
+	}
+}
+
 // TestIAMIsSafeForConcurrentUse drives one fake from many goroutines, the way
 // a manager running reconcilers in envtest would.
 func TestIAMIsSafeForConcurrentUse(t *testing.T) {

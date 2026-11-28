@@ -99,11 +99,12 @@ func TestEnsureTenantSecretsPolicy_WritesDeclaredAndConverges(t *testing.T) {
 }
 
 // TestEnsureTenantSecretsPolicy_RemovedWhenNoneDeclared proves an
-// ExternalSecret-only tenant (no directSecretReads) gets the inline policy
-// removed rather than a universal grant.
+// ExternalSecret-only tenant (no directSecretReads) gets the inline policy its
+// role holds removed rather than a universal grant.
 func TestEnsureTenantSecretsPolicy_RemovedWhenNoneDeclared(t *testing.T) {
 	f := awsfake.NewIAM()
 	f.SeedRole("test-role", capRoleARN)
+	f.SetInlinePolicy("test-role", tenantSecretsPolicyName, heldPolicyDoc)
 	r := &PlatformReconciler{IAM: f}
 
 	if err := r.ensureTenantSecretsPolicy(context.Background(), "test-role", capRoleARN,
@@ -113,8 +114,11 @@ func TestEnsureTenantSecretsPolicy_RemovedWhenNoneDeclared(t *testing.T) {
 	if got := len(putsFor(f, tenantSecretsPolicyName)); got != 0 {
 		t.Errorf("no directSecretReads must not write a grant: got %d puts", got)
 	}
-	if !deletedInline(f, tenantSecretsPolicyName) {
-		t.Errorf("no directSecretReads must remove any stale tenant-secrets policy")
+	if n := deletesOf(f, "test-role", tenantSecretsPolicyName); n != 1 {
+		t.Errorf("no directSecretReads must remove the stale tenant-secrets policy once: got %d DeleteRolePolicy calls", n)
+	}
+	if _, ok := f.InlinePolicy("test-role", tenantSecretsPolicyName); ok {
+		t.Errorf("the tenant-secrets policy survived a declaration of no direct secret read")
 	}
 }
 

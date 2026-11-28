@@ -141,6 +141,10 @@ type PlatformReconciler struct {
 
 // Reconcile drives a Platform CR toward its desired state.
 func (r *PlatformReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+	// One record of the roles' inline policies for this pass, so each role is
+	// listed at most once however many of its inline policies the pass looks up
+	// (inlinePolicyHoldings).
+	ctx = withInlinePolicyHoldings(ctx)
 	logger := log.FromContext(ctx).WithValues("platform", req.NamespacedName)
 
 	platform, err := r.fetchPlatform(ctx, req.NamespacedName)

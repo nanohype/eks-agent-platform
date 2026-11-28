@@ -104,6 +104,9 @@ type IAM struct {
 	// DeleteInlineCalls records every DeleteRolePolicy call, ahead of
 	// DeleteInlineReturnsErr.
 	DeleteInlineCalls []iam.DeleteRolePolicyInput
+	// ListInlineCalls records every ListRolePolicies call, one per page, ahead
+	// of ListInlineReturnsErr.
+	ListInlineCalls []iam.ListRolePoliciesInput
 	// TagCalls records every TagRole call.
 	TagCalls []iam.TagRoleInput
 	// ListCalls counts every ListAttachedRolePolicies call, ahead of
@@ -680,6 +683,7 @@ func (f *IAM) ListRolePolicies(_ context.Context, in *iam.ListRolePoliciesInput,
 	f.Lock()
 	defer f.Unlock()
 	f.init()
+	f.ListInlineCalls = append(f.ListInlineCalls, *in)
 	if f.ListInlineReturnsErr != nil {
 		return nil, f.ListInlineReturnsErr
 	}
