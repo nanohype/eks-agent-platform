@@ -178,8 +178,8 @@ duplicate every fleet/sandbox/gateway reconcile and drift the two copies. The sw
 one function and one seam.
 
 This matches the repo's existing testability idiom — the AWS clients (`IAM`, `EKS`,
-`S3`, `SSM`) are interface-injected and nil-in-tests
-(`platform_controller.go:52-55`, faked via the awsclients pattern). The vcluster
+`S3`, `Scheduler`, `SSM`) are interface-injected and nil-in-tests (the
+`PlatformReconciler` fields in `platform_controller.go`, faked via the awsclients pattern). The vcluster
 client is another injected seam: a `vclusterClientFor` factory faked in envtest so
 the swap is exercised without a real virtual cluster, and validated for real on kx.
 The factory builds a controller-runtime client from the kubeconfig Secret vcluster
