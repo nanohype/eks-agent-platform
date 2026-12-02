@@ -35,7 +35,7 @@ aws cloudtrail lookup-events \
   > /tmp/cloudtrail-events.json
 
 # Group by action — anything outside the operator's expected surface
-# (CreateRole, AttachRolePolicy, CreateGrant, PutBucketPolicy, PutEvents,
+# (CreateRole, AttachRolePolicy, PutRolePolicy, PutBucketPolicy, PutEvents,
 # StartQueryExecution, GetMetricData, etc.) is suspicious.
 jq -r '.Events[].EventName' /tmp/cloudtrail-events.json | sort | uniq -c | sort -rn
 ```
@@ -134,7 +134,7 @@ tenant-substrate at
 aws kms list-grants --key-id "<data-cmk-id-or-arn>" \
   --query 'Grants[?CreationDate >= `<suspect-window-start>`]'
 
-# Per-tenant keys the operator grants onto:
+# Per-tenant keys (each tenant role's tenant-key-access policy names one):
 for p in $(aws ssm get-parameters-by-path \
   --path "/eks-agent-platform/<cluster>/tenant-substrate/" \
   --recursive --query "Parameters[?ends_with(Name, '/kms_key_arn')].Value" --output text); do

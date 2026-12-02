@@ -10,7 +10,7 @@
 
 ## What is and isn't affected
 
-- **Unaffected**: host-side Platform provisioning (namespace, `ResourceQuota`, `LimitRange`, `NetworkPolicy`, IAM/KMS) is independent and keeps succeeding. Already-running synced pods on the host **keep running** — a control-plane blip does not evict the data plane.
+- **Unaffected**: host-side Platform provisioning (namespace, `ResourceQuota`, `LimitRange`, `NetworkPolicy`, the tenant IAM role and its policies, the bucket-policy statements) is independent and keeps succeeding. Already-running synced pods on the host **keep running** — a control-plane blip does not evict the data plane.
 - **Affected**: new workload reconciles _into_ the vcluster (AgentFleet agent Deployments, AgentSandbox pods, KEDA scalers) error and requeue with backoff until the vcluster recovers. The Pod Identity binding for the synced ServiceAccount is not (re)created until the SA is back.
 
 ## Diagnose

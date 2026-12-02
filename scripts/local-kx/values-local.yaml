@@ -1,7 +1,7 @@
 # Operator chart overlay for the kx (kind) cluster.
 #
 # Trims to a single-replica dev shape and turns on --disable-aws so the
-# operator does k8s-side reconciliation only (no IAM mint, no KMS grant,
+# operator does k8s-side reconciliation only (no IAM mint, no tenant-key policy,
 # no S3 bucket policy, no Athena/CloudWatch/EventBridge). The
 # scripts/local-kx/install.sh script applies this on top of the
 # operator chart in eks-agent-platform/charts/operator.

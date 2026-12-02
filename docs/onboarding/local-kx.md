@@ -100,7 +100,7 @@ Expected: an Anthropic message envelope with a real Bedrock-generated response.
 ### What this DOESN'T give you
 
 - **No per-tenant identity.** kind has no Pod Identity, so the operator stays `--disable-aws` and mints no tenant IAM roles. Every tenant gateway shares one credential with whatever scope your laptop has — usually a lot — where a real cluster gives each tenant its own. Don't run anything sensitive against this cluster.
-- **No KMS grants, no S3 bucket policies, no Athena CUR, no kill-switch.** The Budget reconciler reports zero spend; the kill-switch tag-detection flow is unexercised. Those paths are covered by `make -C operators test` (envtest) — kx is for the cluster-side wiring that envtest can't validate.
+- **No tenant-key policy, no S3 bucket policies, no Athena CUR, no kill-switch.** The Budget reconciler reports zero spend; the kill-switch tag-detection flow is unexercised. Those paths are covered by `make -C operators test` (envtest) — kx is for the cluster-side wiring that envtest can't validate.
 - **No ArgoCD-driven install.** kx's ArgoCD is idle by convention; we use `helm upgrade --install` directly. If you want to debug the ApplicationSet path locally, see [docs/architecture/multi-cluster.md](../architecture/multi-cluster.md).
 
 ## Tear down
