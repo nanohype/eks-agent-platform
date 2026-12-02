@@ -65,14 +65,14 @@
       "updated": 1700000000000,
       "link": null,
       "locked": false,
-      "text": "Tenant CRs → six reconcilers → per-tenant IAM / KMS / S3 / gateway / agents / KEDA / budget / eval",
+      "text": "Tenant CRs → operator reconcilers → per-tenant IAM role scoped to its KMS key + S3 prefix / gateway / agents / KEDA / budget / eval",
       "fontSize": 18,
       "fontFamily": 1,
       "textAlign": "center",
       "verticalAlign": "top",
       "baseline": 16,
       "containerId": null,
-      "originalText": "Tenant CRs → six reconcilers → per-tenant IAM / KMS / S3 / gateway / agents / KEDA / budget / eval",
+      "originalText": "Tenant CRs → operator reconcilers → per-tenant IAM role scoped to its KMS key + S3 prefix / gateway / agents / KEDA / budget / eval",
       "lineHeight": 1.25
     },
 
