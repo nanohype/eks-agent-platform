@@ -89,7 +89,7 @@ When the kill-switch fires (`BudgetPolicy` breach ≥ 120% with `KillSwitchEnabl
 When the tag is present:
 
 - `Platform.status.phase` becomes `Suspended` with `status.suspendedAt` + `status.suspendedReason` populated,
-- the operator skips KMS-grant + bucket-policy reconciliation (no point granting data access while invoke is blocked),
+- the operator skips the tenant-key policy + bucket-policy reconciliation (no point granting data access while invoke is blocked),
 - `AgentFleetReconciler` tears down the fleet's agent Deployments + KEDA ScaledObject so no pods can serve traffic.
 
 Recovery: ops removes the `platform.nanohype.dev/suspended` tag (and the `-reason` tag) from the IAM role via the CLI / console. The operator's next reconcile sees the cleared tag, reattaches the baseline, and the Platform returns to `Ready`. The `SuspendedAt` field flips back to `nil`. No CR mutation is required for recovery.

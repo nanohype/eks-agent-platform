@@ -178,7 +178,7 @@ duplicate every fleet/sandbox/gateway reconcile and drift the two copies. The sw
 one function and one seam.
 
 This matches the repo's existing testability idiom — the AWS clients (`IAM`, `EKS`,
-`KMS`, `S3`) are interface-injected and nil-in-tests
+`S3`, `SSM`) are interface-injected and nil-in-tests
 (`platform_controller.go:52-55`, faked via the awsclients pattern). The vcluster
 client is another injected seam: a `vclusterClientFor` factory faked in envtest so
 the swap is exercised without a real virtual cluster, and validated for real on kx.
@@ -501,7 +501,7 @@ The existing discipline — add the finalizer **before** any provisioning
    it is safe whether it runs before or after vcluster teardown has removed the SA.
 5. Run the existing host cleanup: delete the tenant namespace (cascades quota, limit
    range, network policy, and any remaining synced pods), the `AppProject`, the IAM
-   role, the KMS grant, and the bucket-policy statements
+   role and its inline policies, and the bucket-policy statements
    (`cleanupTenantResources` + the AWS-side cleanups already in the finalizer flow).
 
 The load-bearing invariant: **the finalizer must not drop until both the vcluster
