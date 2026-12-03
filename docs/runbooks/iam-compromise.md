@@ -124,13 +124,13 @@ kubectl -n eks-agent-platform rollout restart deploy/operator
 The operator role holds no KMS grant, key-policy or key-deletion action, so a
 compromise of it cannot change who a KMS key admits and leaves no KMS grant to
 revoke ([ADR 0003](../adr/0003-threat-model.md); landing-zone's `agent-iam`
-test run `operator_cannot_issue_kms_grants` fails if the role gains
-`kms:CreateGrant`, `RevokeGrant` or `ListGrants`). A tenant key carries the
-default key policy and defers to IAM, so one route to another tenant's key is
-an inline policy naming it on a role the operator controls; ADR 0003, attack 3,
-lists the others. The operator writes a tenant's key ARN into that tenant
-role's `tenant-key-access` policy and nowhere else, and tenant-substrate
-publishes that ARN at
+test run `operator_cannot_issue_kms_grants` fails if the role's `operator`
+inline policy names `kms:CreateGrant`, `kms:RevokeGrant` or `kms:ListGrants`).
+A tenant key carries the default key policy and defers to IAM, so one route to
+another tenant's key is an inline policy naming it on a role the operator
+controls; ADR 0003, attack 3, lists the others. The operator writes each
+tenant's key ARN into the `tenant-key-access` policy on that tenant's own role
+and nowhere else, and tenant-substrate publishes that ARN at
 `/eks-agent-platform/<cluster>/tenant-substrate/<tenant>/kms_key_arn`.
 
 ```bash

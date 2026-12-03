@@ -219,9 +219,9 @@ func TestTenantKeyPolicy_IndependentOfDatastores(t *testing.T) {
 }
 
 // The two paths through ensureIamRole must both surface a key-policy failure.
-// A tenant whose key policy silently failed to write looks healthy and then gets
-// AccessDenied on its first envelope operation, which is exactly the failure
-// mode this policy exists to remove.
+// A tenant whose tenant-key-access policy silently failed to write looks
+// healthy and then gets AccessDenied on its first envelope operation, which is
+// exactly the failure mode this policy exists to remove.
 func TestEnsureIamRole_TenantKeyPolicyError_CreatePath(t *testing.T) {
 	f := newFakeIAM()
 	r := &PlatformReconciler{IAM: f, SSM: &stubSSM{err: errors.New("throttled")}}

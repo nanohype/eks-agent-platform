@@ -19,9 +19,11 @@ task stack:ai-platform:enable    # Envoy AI Gateway + the operator
 
 `ai-platform:enable` installs the operator too (built from the sibling
 `eks-agent-platform` checkout + kind-loaded; override the path with
-`KX_EKS_AGENT_PLATFORM_DIR`). It runs `--disable-aws`, so the AWS reconcile
-(tenant IAM roles and their policies / Pod Identity / the artifacts bucket policy)
-is skipped — the k8s tenant boundary still reconciles fully.
+`KX_EKS_AGENT_PLATFORM_DIR`). It runs `--disable-aws`, so the operator builds no AWS
+clients and every AWS step is skipped (the tenant, scheduler-invoke, session and eval
+IAM roles and their policies, Pod Identity, schedule groups, the artifacts bucket
+policy, and the budget and SLO reconcilers' AWS calls) — the k8s tenant boundary
+still reconciles fully.
 
 ```bash
 kubectl apply -f ../eks-agent-platform/examples/blank-tenant/platform.yaml
@@ -186,7 +188,7 @@ create-tenant in the UI → it renders `charts/tenant` (Tenant + Platform +
 BudgetPolicy + agent-plane CRs) → commits to `tenants/<cluster>/<tenant>.yaml` →
 the `portal-tenants` ApplicationSet applies it → the operator provisions the
 namespace + real per-Platform IAM + Pod Identity + the `tenant-key-access`
-policy on the tenant's own key → the watcher lists the Tenant back into the
+policy naming the tenant's own key → the watcher lists the Tenant back into the
 portal inventory. The app workloads land separately via the `apps-tenants`
 ApplicationSet, with per-env values from `tofu output`.
 
