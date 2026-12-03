@@ -9,7 +9,7 @@ variable "environment" {
 }
 
 variable "region" {
-  description = "AWS region. Used to compose the Glue catalog ARN and to bind the operator's KMS grant to S3 in this region."
+  description = "AWS region. Used to compose the Glue catalog ARN and to bind the operator policy's CostDataKMS statement to S3 in this region."
   type        = string
 }
 

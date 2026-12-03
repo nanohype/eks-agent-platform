@@ -109,7 +109,7 @@ surface it in between.
 | -------------- | ---------------------------------------------------------------------------------------------------------- |
 | `environment`  | `development`, `staging` or `production` — validated. The account pipeline uses `org`; this is its per-cluster counterpart |
 | `cluster_name` | full EKS cluster name (`<environment>-<clusterBase>`); keys both the `agent-iam` contract read and the SSM subtree written |
-| `region`       | composes the Glue catalog and table ARNs, and binds the operator's KMS grant to S3 in this region        |
+| `region`       | composes the Glue catalog and table ARNs, and binds the operator policy's `CostDataKMS` statement to S3 in this region |
 | `tags`         | common tags                                                                                              |
 
 There is deliberately **no `data_kms_key_arn`**. The operator needs `Decrypt` and `GenerateDataKey`

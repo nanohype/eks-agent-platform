@@ -184,8 +184,9 @@ token; add the AWS provider so the connection-test assume-role runs). Then drive
 create-tenant in the UI → it renders `charts/tenant` (Tenant + Platform +
 BudgetPolicy + agent-plane CRs) → commits to `tenants/<cluster>/<tenant>.yaml` →
 the `portal-tenants` ApplicationSet applies it → the operator provisions the
-namespace + real per-Platform IAM + Pod Identity + KMS → the watcher lists the Tenant back into
-the portal inventory. The app workloads land separately via the `apps-tenants`
+namespace + real per-Platform IAM + Pod Identity + the `tenant-key-access`
+policy on the tenant's own key → the watcher lists the Tenant back into the
+portal inventory. The app workloads land separately via the `apps-tenants`
 ApplicationSet, with per-env values from `tofu output`.
 
 > The write→read loop (render → commit → apply → reconcile → watcher observes) was

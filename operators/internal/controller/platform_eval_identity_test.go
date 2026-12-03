@@ -256,7 +256,7 @@ func TestEvalReportsPolicyGrantsExactlyThePlatformsPrefixes(t *testing.T) {
 }
 
 // TestEvalReportsPolicyFollowsTheScope pins the partition and the unresolved
-// fallbacks. With no region or account the KMS grant wildcards them, and the
+// fallbacks. With no region or account the KMS statement wildcards them, and the
 // encryption-context condition — the bucket ARN — is what still confines it.
 func TestEvalReportsPolicyFollowsTheScope(t *testing.T) {
 	p := evalPolicyFor(t, "analytics", "b", arnScope{Partition: "aws-us-gov"})

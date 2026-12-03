@@ -127,11 +127,12 @@ run "every_bucket_holding_cost_data_defaults_to_the_account_key" {
 
 # One key, published, and it is the one every encryption site here actually uses.
 #
-# cost-access scopes the operator's kms grant to whatever this parameter carries, and it
-# has no way to check that against anything — the account is the only authority on which
-# key encrypts cost data. So the parameter has to be the same value the workgroup
-# enforces, the results bucket defaults to, and the publisher stamps on each estimate.
-# Publishing any one of the four independently is a grant on a key nothing uses.
+# cost-access scopes the KMS statement in the operator's IAM policy to whatever this
+# parameter carries, and it has no way to check that against anything — the account is
+# the only authority on which key encrypts cost data. So the parameter has to be the same
+# value the workgroup enforces, the results bucket defaults to, and the publisher stamps
+# on each estimate. Publishing any one of the four independently leaves that statement
+# naming a key nothing uses.
 #
 # The failure is silent and lands on the WRITE, not the read: the workgroup enforces
 # SSE-KMS results, so a query whose caller cannot GenerateDataKey on that key fails after

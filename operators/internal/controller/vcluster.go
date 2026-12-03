@@ -816,8 +816,9 @@ func (r *PlatformReconciler) reconcileVClusterTier(ctx context.Context, p *platf
 //  5. gate: refuse to return clean until no vcluster-managed host objects remain.
 //
 // Steps 1–4 are idempotent and NotFound/NoKindMatch-tolerant so finalizer
-// re-runs are safe. The host cleanup (namespace, IAM role, KMS, bucket policy)
-// runs after this in the finalizer flow, unchanged.
+// re-runs are safe. The host cleanup (namespace, bucket-policy statements, IAM
+// roles and their inline policies) runs after this in the finalizer flow, the
+// same for both isolation tiers.
 func (r *PlatformReconciler) cleanupVClusterResources(ctx context.Context, p *platformv1alpha1.Platform, cfg IAMConfig) error {
 	if r.VCluster != nil {
 		r.VCluster.Invalidate(p)
