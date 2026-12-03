@@ -150,9 +150,9 @@ func TestEnsureTenantKeyPolicy(t *testing.T) {
 		}
 	})
 
-	// A tenant whose key has not been published holds no KMS grant rather than a
-	// broad one — and the policy is removed, so a cleared substrate leaves no
-	// stale grant behind.
+	// A tenant whose key has not been published gets no tenant-key-access policy
+	// rather than one on a broad key pattern — and the policy is removed, so a
+	// cleared substrate leaves no stale statement behind.
 	t.Run("removes the policy when no key is published", func(t *testing.T) {
 		f := newFakeIAM()
 		f.seedRole("test-role", "arn:aws:iam::123456789012:role/test-role")
@@ -187,10 +187,11 @@ func TestEnsureTenantKeyPolicy(t *testing.T) {
 	})
 }
 
-// A Platform with no datastores still gets a key grant. The key backs
-// application-side envelope encryption, which is independent of the datastore
-// vocabulary — this is the case that would break if the grant ever moved into
-// the datastore-access policy, which is absent entirely for such a tenant.
+// A Platform with no datastores still gets its tenant-key-access policy. The
+// key backs application-side envelope encryption, which is independent of the
+// datastore vocabulary — this is the case that would break if the key statement
+// ever moved into the datastore-access policy, which is absent entirely for
+// such a tenant.
 func TestTenantKeyPolicy_IndependentOfDatastores(t *testing.T) {
 	noStores := platformWithDatastores("myplat")
 	if len(noStores.Spec.Datastores) != 0 {
@@ -218,9 +219,9 @@ func TestTenantKeyPolicy_IndependentOfDatastores(t *testing.T) {
 }
 
 // The two paths through ensureIamRole must both surface a key-policy failure.
-// A tenant whose key grant silently failed to write looks healthy and then gets
-// AccessDenied on its first envelope operation, which is exactly the failure
-// mode this policy exists to remove.
+// A tenant whose tenant-key-access policy silently failed to write looks
+// healthy and then gets AccessDenied on its first envelope operation, which is
+// exactly the failure mode this policy exists to remove.
 func TestEnsureIamRole_TenantKeyPolicyError_CreatePath(t *testing.T) {
 	f := newFakeIAM()
 	r := &PlatformReconciler{IAM: f, SSM: &stubSSM{err: errors.New("throttled")}}

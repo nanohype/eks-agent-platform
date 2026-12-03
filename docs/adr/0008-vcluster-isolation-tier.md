@@ -455,9 +455,11 @@ tenant's own namespace.
 
 Degrade loud, not silent. The target-client swap fails to build or reach the vcluster
 client → the AgentFleet/AgentSandbox/etc. reconcile returns an error →
-controller-runtime requeues with backoff. Host-side Platform reconciliation
-(namespace, quota, netpol, IAM, KMS) is **independent** and keeps succeeding — the
-containment layer stays intact even while the virtual cluster is down. The Platform
+controller-runtime requeues with backoff. Host-side Platform reconciliation of the
+namespace, quota and netpol runs before the vcluster step and keeps succeeding; the
+IAM and bucket-policy steps run after it and wait for the vcluster to recover, but
+nothing they already wrote is removed — the containment layer stays intact even
+while the virtual cluster is down. The Platform
 surfaces a `VClusterReady=False` condition so the degradation is observable. No
 alert rule is wired on it; one belongs with the other Grafana-managed rules in
 eks-gitops, never as a chart-shipped `PrometheusRule` this catalog would apply

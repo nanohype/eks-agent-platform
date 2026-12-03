@@ -21,8 +21,8 @@ import (
 )
 
 // These tests drive the reachable error and configuration branches on the three
-// security-critical reconcilers — the tenant/session IAM role and the KMS-grant
-// + S3 bucket-policy paths that ARE the tenant isolation boundary — to the
+// security-critical reconcilers — the tenant/session IAM role and the artifacts
+// S3 bucket-policy paths that ARE the tenant isolation boundary — to the
 // per-file 100% floor coverage-check enforces. Each AWS call's failure path is
 // exercised through the fakes' error-injection hooks, so a regression that drops
 // an error check (or a test that stops covering one) fails the gate.
