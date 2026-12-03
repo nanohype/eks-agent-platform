@@ -119,31 +119,43 @@ terragrunt apply -auto-approve
 kubectl -n eks-agent-platform rollout restart deploy/operator
 ```
 
-## Rotate data-plane CMKs if grants were tampered
+## Check tenant key access
 
-There is no single `data_kms_key_arn` SSM parameter under agent-iam. Model-
-artifacts SSE-KMS uses the cluster data CMK (a landing-zone input to
-agent-iam); each tenant's envelope + master-secret key is published by
-tenant-substrate at
+The operator role holds no KMS grant, key-policy or key-deletion action, so a
+compromise of it cannot change who a KMS key admits and leaves no KMS grant to
+revoke ([ADR 0003](../adr/0003-threat-model.md); landing-zone's `agent-iam`
+test run `operator_cannot_issue_kms_grants` fails if the role gains
+`kms:CreateGrant`, `RevokeGrant` or `ListGrants`). A tenant key carries the
+default key policy and defers to IAM, so one route to another tenant's key is
+an inline policy naming it on a role the operator controls; ADR 0003, attack 3,
+lists the others. The operator writes a tenant's key ARN into that tenant
+role's `tenant-key-access` policy and nowhere else, and tenant-substrate
+publishes that ARN at
 `/eks-agent-platform/<cluster>/tenant-substrate/<tenant>/kms_key_arn`.
 
 ```bash
-# Model-artifacts / shared data CMK — ARN from the landing-zone agent-iam
-# leaf inputs (or the key's alias in that account). List grants over the
-# suspect window:
-aws kms list-grants --key-id "<data-cmk-id-or-arn>" \
-  --query 'Grants[?CreationDate >= `<suspect-window-start>`]'
-
-# Per-tenant keys (each tenant role's tenant-key-access policy names one):
-for p in $(aws ssm get-parameters-by-path \
+# The key each Platform's tenant-key-access policy must name.
+aws ssm get-parameters-by-path \
   --path "/eks-agent-platform/<cluster>/tenant-substrate/" \
-  --recursive --query "Parameters[?ends_with(Name, '/kms_key_arn')].Value" --output text); do
-  aws kms list-grants --key-id "$p" \
-    --query 'Grants[?CreationDate >= `<suspect-window-start>`]'
-done
+  --recursive --query "Parameters[?ends_with(Name, '/kms_key_arn')].[Name,Value]" --output text
+
+# The key each tenant role's tenant-key-access policy does name.
+while read -r arn _ component; do
+  [ "$component" = "tenant-iam" ] || continue
+  name=${arn##*/}
+  key=$(aws iam get-role-policy --role-name "$name" --policy-name tenant-key-access \
+    --query 'PolicyDocument.Statement[].Resource' --output text) || key="(no tenant-key-access policy)"
+  printf '%s\t%s\n' "$name" "$key"
+done < /tmp/operator-roles.txt
 ```
 
-If any grant has an unfamiliar `GranteePrincipal`, revoke it via `aws kms revoke-grant`. If many, rotate the key entirely (out of scope for this runbook — see your org's KMS rotation procedure).
+A `tenant-key-access` policy naming any key other than its own Platform's, or a
+tenant key ARN in any other inline policy on an operator-minted role, is
+anomalous by construction; CloudTrail holds the `PutRolePolicy` that wrote it,
+with the full document. KMS `Decrypt` events name both the key and the calling
+role, so a role decrypting with another tenant's key shows directly. Once the
+operator role is restored, the operator's next reconcile of an unsuspended
+Platform rewrites `tenant-key-access` from the published ARN.
 
 ## Postmortem
 

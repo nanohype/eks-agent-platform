@@ -150,9 +150,9 @@ func TestEnsureTenantKeyPolicy(t *testing.T) {
 		}
 	})
 
-	// A tenant whose key has not been published holds no key access rather than a
-	// broad one — and the policy is removed, so a cleared substrate leaves no
-	// stale grant behind.
+	// A tenant whose key has not been published gets no tenant-key-access policy
+	// rather than one on a broad key pattern — and the policy is removed, so a
+	// cleared substrate leaves no stale statement behind.
 	t.Run("removes the policy when no key is published", func(t *testing.T) {
 		f := newFakeIAM()
 		f.seedRole("test-role", "arn:aws:iam::123456789012:role/test-role")

@@ -26,10 +26,10 @@ variable "cluster_name" {
 # that is, is not this component's to decide: it is read from the account contract at
 # /eks-agent-platform/org/cost-pipeline/data_kms_key_arn.
 #
-# As an input it was a second place the same value was set, with nothing comparing the
-# two. A grant scoped to a key the workgroup does not use fails on the WRITE, which the
-# reconciler reports as an unreadable spend and not as an access error, so every budget
-# goes stale with nothing red.
+# An input would be a second place the same value is set, with nothing comparing the
+# two. If the CostDataKMS statement names a key the workgroup does not use, every query
+# fails on the WRITE, which the reconciler reports as an unreadable spend and not as an
+# access error, so every budget goes stale with nothing red.
 
 variable "tags" {
   description = "Common tags applied to all resources"

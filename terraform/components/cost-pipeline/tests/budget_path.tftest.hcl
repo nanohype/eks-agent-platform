@@ -590,7 +590,7 @@ run "the_publisher_is_wired_to_the_log_group_the_account_publishes" {
       for s in jsondecode(aws_iam_role_policy.invocation_cost_publisher.policy).Statement :
       !contains(s.Action, "kms:GenerateDataKey") || try(s.Condition.StringEquals["kms:ViaService"], []) == ["s3.eu-north-1.amazonaws.com"]
     ])
-    error_message = "the publisher's KMS grant must be conditioned on S3 in the PROVIDER's region — the bucket it writes to lives there, so a condition naming any other region matches no request the publisher makes and every estimate write dies inside a swallowed exception"
+    error_message = "the publisher's kms:GenerateDataKey statement must be conditioned on S3 in the PROVIDER's region — the bucket it writes to lives there, so a condition naming any other region matches no request the publisher makes and every estimate write dies inside a swallowed exception"
   }
 }
 

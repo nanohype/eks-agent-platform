@@ -114,9 +114,9 @@ surface it in between.
 
 There is deliberately **no `data_kms_key_arn`**. The operator needs `Decrypt` and `GenerateDataKey`
 on the key the account pipeline encrypts with, but which key that is is not this component's to
-decide — it is read from `/eks-agent-platform/org/cost-pipeline/data_kms_key_arn`. As an input it
-was a second place the same value was set with nothing comparing the two, and a grant scoped to a
-key the workgroup does not use fails on the write.
+decide — it is read from `/eks-agent-platform/org/cost-pipeline/data_kms_key_arn`. An input would
+be a second place the same value is set with nothing comparing the two, and if the `CostDataKMS`
+statement names a key the workgroup does not use, every query fails on the write.
 
 ## Reads
 
