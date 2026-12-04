@@ -1,0 +1,15 @@
+# Individual gitleaks findings accepted as false positives, one per line, each
+# by the fingerprint gitleaks prints for it: <commit>:<file>:<rule-id>:<line>.
+# An entry covers that one finding in that one commit; the same value added by
+# any other commit is reported again.
+#
+# The gitleaks job in .github/workflows/security.yaml reads this file because it
+# runs from the repository root and leaves --gitleaks-ignore-path at its
+# default, ".". The job scans the history of every branch, so a finding on an
+# unmerged branch fails the job on main and on every pull request.
+
+# A fixed UUID passed as an Athena ClientRequestToken in a test of the in-memory
+# Athena fake. generic-api-key matches it as a string literal assigned to
+# `token`. It authorizes nothing: Athena uses ClientRequestToken only to make
+# StartQueryExecution idempotent.
+1c9441f18431850a2e98429db68c4d30cb54129d:operators/test/awsfake/athena_test.go:generic-api-key:25

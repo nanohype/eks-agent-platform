@@ -55,11 +55,11 @@ variable "data_kms_key_arn" {
     encryption, the results bucket's SSE default, the estimates bucket's SSE default,
     and the SSE-KMS header the cost publisher stamps on every estimate object.
 
-    It is also published to SSM, because each cluster's cost-access scopes its operator's
-    KMS grant to it and has no way to check that value against anything — the account is
-    the only authority on which key encrypts cost data. A grant on a key nothing uses
-    fails every query at the SSE-KMS WRITE step, which the reconciler records as
-    unreadable spend rather than as access denied.
+    It is also published to SSM, because each cluster's cost-access scopes the KMS
+    statement in its operator's IAM policy to it and has no way to check that value
+    against anything — the account is the only authority on which key encrypts cost
+    data. A statement naming a key nothing uses fails every query at the SSE-KMS WRITE
+    step, which the reconciler records as unreadable spend rather than as access denied.
   EOT
   type        = string
 }

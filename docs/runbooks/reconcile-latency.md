@@ -21,7 +21,7 @@ Each controller has typical bottlenecks:
 
 | Controller     | Likely cause                                                                                                       |
 | -------------- | ------------------------------------------------------------------------------------------------------------------ |
-| `platform`     | IAM throttling (CreateRole / AttachRolePolicy), KMS CreateGrant rate                                               |
+| `platform`     | IAM throttling (CreateRole / AttachRolePolicy / PutRolePolicy), S3 bucket-policy writes serialized across tenants  |
 | `modelgateway` | Envoy AI Gateway resource create/update latency                                                                             |
 | `agentfleet`   | image pull for the tenant's agent Deployment, then KEDA reconciling its ScaledObject                                |
 | `budget`       | Athena scan volume — the spend query has no partition predicate, so it reads every projected billing period        |
