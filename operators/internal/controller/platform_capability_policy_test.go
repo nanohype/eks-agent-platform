@@ -10,9 +10,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 
+	"github.com/aws/aws-sdk-go-v2/aws"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/tools/events"
 
@@ -610,10 +612,11 @@ func TestEnsureCapabilityPolicy_SESWritesAndConverges(t *testing.T) {
 }
 
 // TestEnsureCapabilityPolicy_RemovesWhenEmpty proves a Platform with no
-// capability has the capability-access policy removed.
+// capability has the capability-access policy its role holds removed.
 func TestEnsureCapabilityPolicy_RemovesWhenEmpty(t *testing.T) {
 	f := awsfake.NewIAM()
 	f.SeedRole("test-role", capRoleARN)
+	f.SetInlinePolicy("test-role", capabilityPolicyName, heldPolicyDoc)
 	r := &PlatformReconciler{IAM: f}
 
 	if _, err := r.ensureCapabilityPolicy(context.Background(), "test-role", capRoleARN, platformWithCapabilities("myplat"), capCfg()); err != nil {
@@ -622,8 +625,11 @@ func TestEnsureCapabilityPolicy_RemovesWhenEmpty(t *testing.T) {
 	if len(putsFor(f, capabilityPolicyName)) != 0 {
 		t.Errorf("no capability must write no capability-access policy")
 	}
-	if !deletedInline(f, capabilityPolicyName) {
-		t.Errorf("no capability must delete the capability-access policy")
+	if n := deletesOf(f, "test-role", capabilityPolicyName); n != 1 {
+		t.Errorf("no capability must delete the held capability-access policy once: got %d DeleteRolePolicy calls", n)
+	}
+	if _, ok := f.InlinePolicy("test-role", capabilityPolicyName); ok {
+		t.Errorf("the capability-access policy survived a declaration of no capability")
 	}
 }
 
@@ -733,8 +739,10 @@ func TestSchedulerInvokeTrustPolicy(t *testing.T) {
 }
 
 // TestEnsureCapabilityPolicy_SchedulerNoQueueRemovesSendPolicy proves a
-// scheduler capability without any queue datastore mints the role but removes
-// the (absent) send policy rather than writing an empty one.
+// scheduler capability without any queue datastore writes no send policy: the
+// invoke role it mints holds none, so no delete is sent for one, and an invoke
+// role still holding a send policy from an earlier queue declaration has it
+// removed.
 func TestEnsureCapabilityPolicy_SchedulerNoQueueRemovesSendPolicy(t *testing.T) {
 	f := awsfake.NewIAM()
 	f.SeedRole("test-role", capRoleARN)
@@ -744,11 +752,25 @@ func TestEnsureCapabilityPolicy_SchedulerNoQueueRemovesSendPolicy(t *testing.T) 
 	if _, err := r.ensureCapabilityPolicy(context.Background(), "test-role", capRoleARN, p, capCfg()); err != nil {
 		t.Fatalf("ensureCapabilityPolicy: %v", err)
 	}
+	if !f.HasRole(invokeRoleName) {
+		t.Fatalf("precondition: the scheduler capability did not mint %s", invokeRoleName)
+	}
 	if len(putsFor(f, schedulerInvokeSendPolicyName)) != 0 {
 		t.Errorf("no queue must write no send policy")
 	}
-	if !deletedInline(f, schedulerInvokeSendPolicyName) {
-		t.Errorf("no queue must remove any stale send policy")
+	if n := deletesOf(f, invokeRoleName, schedulerInvokeSendPolicyName); n != 0 {
+		t.Errorf("the minted invoke role holds no send policy, yet %d DeleteRolePolicy calls were sent for one", n)
+	}
+
+	f.SetInlinePolicy(invokeRoleName, schedulerInvokeSendPolicyName, heldPolicyDoc)
+	if _, err := r.ensureCapabilityPolicy(context.Background(), "test-role", capRoleARN, p, capCfg()); err != nil {
+		t.Fatalf("ensureCapabilityPolicy with a stale send policy: %v", err)
+	}
+	if n := deletesOf(f, invokeRoleName, schedulerInvokeSendPolicyName); n != 1 {
+		t.Errorf("no queue must remove the stale send policy once: got %d DeleteRolePolicy calls", n)
+	}
+	if _, ok := f.InlinePolicy(invokeRoleName, schedulerInvokeSendPolicyName); ok {
+		t.Errorf("the stale send policy survived a declaration with no queue")
 	}
 }
 
@@ -940,12 +962,346 @@ type iamPut struct {
 	PolicyDocument *string
 }
 
-// deletedInline reports whether a DeleteRolePolicy was issued for a policy name.
-func deletedInline(f *awsfake.IAM, policyName string) bool {
-	for i := range f.DeleteInlineCalls {
-		if *f.DeleteInlineCalls[i].PolicyName == policyName {
-			return true
+// heldPolicyDoc stands in for an inline policy a role already holds, written
+// by an earlier pass or by hand, for a test that needs the role to hold a name.
+const heldPolicyDoc = `{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:GetObject","Resource":"*"}]}`
+
+// deletesOf counts the DeleteRolePolicy calls naming policyName on roleName.
+func deletesOf(f *awsfake.IAM, roleName, policyName string) int {
+	n := 0
+	for _, in := range f.DeleteInlineCalls {
+		if aws.ToString(in.RoleName) == roleName && aws.ToString(in.PolicyName) == policyName {
+			n++
 		}
 	}
-	return false
+	return n
+}
+
+// listsOf counts the ListRolePolicies calls naming roleName, one per page.
+func listsOf(f *awsfake.IAM, roleName string) int {
+	n := 0
+	for _, in := range f.ListInlineCalls {
+		if aws.ToString(in.RoleName) == roleName {
+			n++
+		}
+	}
+	return n
+}
+
+// deletedNames renders each DeleteRolePolicy call as role/policy, for failure
+// messages.
+func deletedNames(f *awsfake.IAM) []string {
+	out := make([]string, 0, len(f.DeleteInlineCalls))
+	for _, in := range f.DeleteInlineCalls {
+		out = append(out, aws.ToString(in.RoleName)+"/"+aws.ToString(in.PolicyName))
+	}
+	return out
+}
+
+// listedPages renders each ListRolePolicies call as the role it named,
+// followed by @marker when it resumed after a marker.
+func listedPages(f *awsfake.IAM) []string {
+	out := make([]string, 0, len(f.ListInlineCalls))
+	for _, in := range f.ListInlineCalls {
+		page := aws.ToString(in.RoleName)
+		if in.Marker != nil {
+			page += "@" + aws.ToString(in.Marker)
+		}
+		out = append(out, page)
+	}
+	return out
+}
+
+// The tests below pin reconcileInlinePolicy's use of the reconcile's record of
+// each role's inline policies (inlinePolicyHoldings): the record is read from
+// one listing per role, the reconcile's own writes keep it current, and an
+// empty declaration sends DeleteRolePolicy only for a policy the record says
+// the role holds.
+
+// TestReconcileInlinePolicy_EmptyDeclarationSendsNoDeleteForAPolicyTheRoleDoesNotHold
+// is the steady state of every Platform that declares no direct secret read:
+// the pass lists the role, finds no tenant-secrets policy, and writes nothing.
+func TestReconcileInlinePolicy_EmptyDeclarationSendsNoDeleteForAPolicyTheRoleDoesNotHold(t *testing.T) {
+	f := awsfake.NewIAM()
+	f.SeedRole("test-role", capRoleARN)
+	f.SetInlinePolicy("test-role", modelScopingPolicyName, heldPolicyDoc)
+	r := &PlatformReconciler{IAM: f}
+	ctx := withInlinePolicyHoldings(context.Background())
+
+	if err := r.reconcileInlinePolicy(ctx, "test-role", tenantSecretsPolicyName, ""); err != nil {
+		t.Fatalf("reconcileInlinePolicy: %v", err)
+	}
+	if n := listsOf(f, "test-role"); n != 1 {
+		t.Errorf("ListRolePolicies calls = %d, want the one that shows the role does not hold %s", n, tenantSecretsPolicyName)
+	}
+	if n := len(f.DeleteInlineCalls); n != 0 {
+		t.Errorf("DeleteRolePolicy sent %d times for a policy the role does not hold: %v", n, deletedNames(f))
+	}
+	if _, ok := f.InlinePolicy("test-role", modelScopingPolicyName); !ok {
+		t.Error("an empty declaration of one policy removed another")
+	}
+}
+
+// TestReconcileInlinePolicy_EmptyDeclarationDeletesAHeldPolicyOnce: a policy
+// the role holds gets one DeleteRolePolicy, and the delete takes the name out
+// of the record, so asking again in the same reconcile sends neither a second
+// delete nor a second list.
+func TestReconcileInlinePolicy_EmptyDeclarationDeletesAHeldPolicyOnce(t *testing.T) {
+	f := awsfake.NewIAM()
+	f.SeedRole("test-role", capRoleARN)
+	f.SetInlinePolicy("test-role", tenantSecretsPolicyName, heldPolicyDoc)
+	r := &PlatformReconciler{IAM: f}
+	ctx := withInlinePolicyHoldings(context.Background())
+
+	for i := 0; i < 2; i++ {
+		if err := r.reconcileInlinePolicy(ctx, "test-role", tenantSecretsPolicyName, ""); err != nil {
+			t.Fatalf("reconcileInlinePolicy, call %d: %v", i+1, err)
+		}
+	}
+	if n := deletesOf(f, "test-role", tenantSecretsPolicyName); n != 1 {
+		t.Errorf("DeleteRolePolicy for the held policy = %d, want 1", n)
+	}
+	if _, ok := f.InlinePolicy("test-role", tenantSecretsPolicyName); ok {
+		t.Error("the held policy survived its emptied declaration")
+	}
+	if n := listsOf(f, "test-role"); n != 1 {
+		t.Errorf("ListRolePolicies calls = %d, want 1 for the reconcile", n)
+	}
+}
+
+// TestReconcileInlinePolicy_ListsEachRoleOncePerReconcileHoweverManyPoliciesAreEmpty
+// empties every optional policy of a tenant role and the send policy of an
+// invoke role within one record. Each role is listed once, and only the
+// policies the roles hold are deleted.
+func TestReconcileInlinePolicy_ListsEachRoleOncePerReconcileHoweverManyPoliciesAreEmpty(t *testing.T) {
+	f := awsfake.NewIAM()
+	f.SeedRole("test-role", capRoleARN)
+	f.SeedRole(invokeRoleName, "arn:aws:iam::123456789012:role/"+invokeRoleName)
+	f.SetInlinePolicy("test-role", datastorePolicyName, heldPolicyDoc)
+	f.SetInlinePolicy("test-role", tenantKeyPolicyName, heldPolicyDoc)
+	f.SetInlinePolicy(invokeRoleName, schedulerInvokeSendPolicyName, heldPolicyDoc)
+	r := &PlatformReconciler{IAM: f}
+	ctx := withInlinePolicyHoldings(context.Background())
+
+	empty := map[string][]string{
+		"test-role":    {datastorePolicyName, capabilityPolicyName, tenantSecretsPolicyName, tenantKeyPolicyName},
+		invokeRoleName: {schedulerInvokeSendPolicyName},
+	}
+	for role, names := range empty {
+		for _, name := range names {
+			if err := r.reconcileInlinePolicy(ctx, role, name, ""); err != nil {
+				t.Fatalf("reconcileInlinePolicy %s/%s: %v", role, name, err)
+			}
+		}
+	}
+
+	if want, got := len(empty), len(f.ListInlineCalls); got != want {
+		t.Fatalf("ListRolePolicies calls = %d, want one per role (%d): %v", got, want, listedPages(f))
+	}
+	for role := range empty {
+		if n := listsOf(f, role); n != 1 {
+			t.Errorf("ListRolePolicies calls for %s = %d, want 1 for the reconcile", role, n)
+		}
+	}
+	held := map[string][]string{
+		"test-role":    {datastorePolicyName, tenantKeyPolicyName},
+		invokeRoleName: {schedulerInvokeSendPolicyName},
+	}
+	if want, got := 3, len(f.DeleteInlineCalls); got != want {
+		t.Fatalf("DeleteRolePolicy calls = %d, want one per held policy (%d): %v", got, want, deletedNames(f))
+	}
+	for role, names := range held {
+		for _, name := range names {
+			if n := deletesOf(f, role, name); n != 1 {
+				t.Errorf("DeleteRolePolicy for held %s/%s = %d, want 1", role, name, n)
+			}
+		}
+	}
+}
+
+// TestReconcileInlinePolicy_DeletesAHeldPolicyListedPastTheFirstPage: the
+// list follows ListRolePolicies' markers, so a held policy on a later page is
+// still found and deleted.
+func TestReconcileInlinePolicy_DeletesAHeldPolicyListedPastTheFirstPage(t *testing.T) {
+	f := awsfake.NewIAM()
+	f.SeedRole("test-role", capRoleARN)
+	for _, name := range []string{"a-oob-1", "a-oob-2", "a-oob-3", modelScopingPolicyName, tenantSecretsPolicyName} {
+		f.SetInlinePolicy("test-role", name, heldPolicyDoc)
+	}
+	f.InlinePageSize = 2
+	r := &PlatformReconciler{IAM: f}
+	ctx := withInlinePolicyHoldings(context.Background())
+
+	if err := r.reconcileInlinePolicy(ctx, "test-role", tenantSecretsPolicyName, ""); err != nil {
+		t.Fatalf("reconcileInlinePolicy: %v", err)
+	}
+	if n := deletesOf(f, "test-role", tenantSecretsPolicyName); n != 1 {
+		t.Errorf("DeleteRolePolicy for %s, held on the last page = %d, want 1", tenantSecretsPolicyName, n)
+	}
+	if _, ok := f.InlinePolicy("test-role", tenantSecretsPolicyName); ok {
+		t.Error("the held policy on the last page survived its emptied declaration")
+	}
+	// Five names at two a page: three pages, each after the first resuming at
+	// the marker the page before it returned, which the fake sets to that
+	// page's last name.
+	want := []string{"test-role", "test-role@a-oob-2", "test-role@" + modelScopingPolicyName}
+	if got := listedPages(f); !slices.Equal(got, want) {
+		t.Errorf("ListRolePolicies pages = %v, want %v", got, want)
+	}
+}
+
+// TestReconcileInlinePolicy_ToleratesAListedPolicyGoneByDeleteTime: the
+// delete of a policy the list showed, removed by something else in between,
+// answers NoSuchEntity. That counts as deleted: no error, and the name leaves
+// the record, so a further call sends no second delete.
+func TestReconcileInlinePolicy_ToleratesAListedPolicyGoneByDeleteTime(t *testing.T) {
+	f := awsfake.NewIAM()
+	f.SeedRole("test-role", capRoleARN)
+	f.SetInlinePolicy("test-role", datastorePolicyName, heldPolicyDoc)
+	f.SetInlinePolicy("test-role", tenantSecretsPolicyName, heldPolicyDoc)
+	r := &PlatformReconciler{IAM: f}
+	ctx := withInlinePolicyHoldings(context.Background())
+
+	// The first empty declaration lists the role, both policies held.
+	if err := r.reconcileInlinePolicy(ctx, "test-role", datastorePolicyName, ""); err != nil {
+		t.Fatalf("reconcileInlinePolicy %s: %v", datastorePolicyName, err)
+	}
+	delete(f.Inline["test-role"], tenantSecretsPolicyName)
+
+	for i := 0; i < 2; i++ {
+		if err := r.reconcileInlinePolicy(ctx, "test-role", tenantSecretsPolicyName, ""); err != nil {
+			t.Fatalf("a policy gone by delete time must count as deleted, call %d: %v", i+1, err)
+		}
+	}
+	if n := deletesOf(f, "test-role", tenantSecretsPolicyName); n != 1 {
+		t.Errorf("DeleteRolePolicy for the listed policy = %d, want the 1 that met NoSuchEntity", n)
+	}
+	if n := listsOf(f, "test-role"); n != 1 {
+		t.Errorf("ListRolePolicies calls = %d, want 1 for the reconcile", n)
+	}
+}
+
+// TestReconcileInlinePolicy_ReturnsAListErrorOtherThanNoSuchEntity: a list
+// IAM refuses for any reason but NoSuchEntity leaves whether the role holds
+// the policy unknown, so the error is returned, nothing is deleted, and
+// nothing is recorded: the next call lists again.
+func TestReconcileInlinePolicy_ReturnsAListErrorOtherThanNoSuchEntity(t *testing.T) {
+	f := awsfake.NewIAM()
+	f.SeedRole("test-role", capRoleARN)
+	f.SetInlinePolicy("test-role", tenantSecretsPolicyName, heldPolicyDoc)
+	throttled := apiErr("Throttling")
+	f.ListInlineReturnsErr = throttled
+	r := &PlatformReconciler{IAM: f}
+	ctx := withInlinePolicyHoldings(context.Background())
+
+	err := r.reconcileInlinePolicy(ctx, "test-role", tenantSecretsPolicyName, "")
+	if !errors.Is(err, throttled) || !strings.Contains(err.Error(), "iam ListRolePolicies test-role") {
+		t.Fatalf("reconcileInlinePolicy = %v, want the ListRolePolicies error wrapped with the role", err)
+	}
+	if n := len(f.DeleteInlineCalls); n != 0 {
+		t.Errorf("DeleteRolePolicy sent %d times on a failed list", n)
+	}
+
+	f.ListInlineReturnsErr = nil
+	if err := r.reconcileInlinePolicy(ctx, "test-role", tenantSecretsPolicyName, ""); err != nil {
+		t.Fatalf("reconcileInlinePolicy once the list succeeds: %v", err)
+	}
+	if n := listsOf(f, "test-role"); n != 2 {
+		t.Errorf("ListRolePolicies calls = %d, want the failed one and a second, since a failed list records nothing", n)
+	}
+	if n := deletesOf(f, "test-role", tenantSecretsPolicyName); n != 1 {
+		t.Errorf("DeleteRolePolicy once the list succeeds = %d, want 1", n)
+	}
+}
+
+// TestReconcileInlinePolicy_TreatsAnAbsentRoleAsHoldingNoPolicies: IAM answers
+// ListRolePolicies on a role that does not exist with NoSuchEntity, and a role
+// that does not exist holds nothing to delete. The answer is recorded, so the
+// role is not listed again in the same reconcile.
+func TestReconcileInlinePolicy_TreatsAnAbsentRoleAsHoldingNoPolicies(t *testing.T) {
+	f := awsfake.NewIAM()
+	r := &PlatformReconciler{IAM: f}
+	ctx := withInlinePolicyHoldings(context.Background())
+
+	for _, name := range []string{datastorePolicyName, tenantSecretsPolicyName} {
+		if err := r.reconcileInlinePolicy(ctx, "absent-role", name, ""); err != nil {
+			t.Fatalf("reconcileInlinePolicy %s on an absent role: %v", name, err)
+		}
+	}
+	if n := listsOf(f, "absent-role"); n != 1 {
+		t.Errorf("ListRolePolicies calls = %d, want 1 for the reconcile", n)
+	}
+	if n := len(f.DeleteInlineCalls); n != 0 {
+		t.Errorf("DeleteRolePolicy sent %d times for a role that does not exist", n)
+	}
+}
+
+// TestReconcileInlinePolicy_PutAddsTheNameToAListedRole: a PutRolePolicy in a
+// reconcile that has already listed the role adds the name to the record, so
+// emptying the declaration later in the same reconcile deletes it without
+// listing the role again.
+func TestReconcileInlinePolicy_PutAddsTheNameToAListedRole(t *testing.T) {
+	f := awsfake.NewIAM()
+	f.SeedRole("test-role", capRoleARN)
+	r := &PlatformReconciler{IAM: f}
+	ctx := withInlinePolicyHoldings(context.Background())
+
+	if err := r.reconcileInlinePolicy(ctx, "test-role", datastorePolicyName, ""); err != nil {
+		t.Fatalf("reconcileInlinePolicy %s: %v", datastorePolicyName, err)
+	}
+	if err := r.reconcileInlinePolicy(ctx, "test-role", tenantSecretsPolicyName, heldPolicyDoc); err != nil {
+		t.Fatalf("reconcileInlinePolicy %s with a document: %v", tenantSecretsPolicyName, err)
+	}
+	if err := r.reconcileInlinePolicy(ctx, "test-role", tenantSecretsPolicyName, ""); err != nil {
+		t.Fatalf("reconcileInlinePolicy %s emptied: %v", tenantSecretsPolicyName, err)
+	}
+	if n := deletesOf(f, "test-role", tenantSecretsPolicyName); n != 1 {
+		t.Errorf("DeleteRolePolicy for the policy this reconcile wrote = %d, want 1", n)
+	}
+	if n := listsOf(f, "test-role"); n != 1 {
+		t.Errorf("ListRolePolicies calls = %d, want 1 for the reconcile", n)
+	}
+}
+
+// TestReconcileInlinePolicy_PutLeavesAnUnlistedRoleUnlisted: a PutRolePolicy
+// on a role the record has not listed does not start an entry holding only
+// that name, which would read as the whole list. The first empty declaration
+// still lists the role and deletes a policy the role held before the Put.
+func TestReconcileInlinePolicy_PutLeavesAnUnlistedRoleUnlisted(t *testing.T) {
+	f := awsfake.NewIAM()
+	f.SeedRole("test-role", capRoleARN)
+	f.SetInlinePolicy("test-role", datastorePolicyName, heldPolicyDoc)
+	r := &PlatformReconciler{IAM: f}
+	ctx := withInlinePolicyHoldings(context.Background())
+
+	if err := r.reconcileInlinePolicy(ctx, "test-role", tenantSecretsPolicyName, heldPolicyDoc); err != nil {
+		t.Fatalf("reconcileInlinePolicy %s with a document: %v", tenantSecretsPolicyName, err)
+	}
+	if err := r.reconcileInlinePolicy(ctx, "test-role", datastorePolicyName, ""); err != nil {
+		t.Fatalf("reconcileInlinePolicy %s emptied: %v", datastorePolicyName, err)
+	}
+	if n := listsOf(f, "test-role"); n != 1 {
+		t.Errorf("ListRolePolicies calls = %d, want the 1 the emptied declaration needs", n)
+	}
+	if n := deletesOf(f, "test-role", datastorePolicyName); n != 1 {
+		t.Errorf("DeleteRolePolicy for the policy held before the Put = %d, want 1", n)
+	}
+}
+
+// TestReconcileInlinePolicy_ListsOnEveryCallOutsideAReconcile: a context
+// carrying no record, such as one a test passes when it calls a helper
+// directly, gets a fresh record per call, so each call lists the role itself.
+func TestReconcileInlinePolicy_ListsOnEveryCallOutsideAReconcile(t *testing.T) {
+	f := awsfake.NewIAM()
+	f.SeedRole("test-role", capRoleARN)
+	r := &PlatformReconciler{IAM: f}
+
+	for _, name := range []string{datastorePolicyName, tenantSecretsPolicyName} {
+		if err := r.reconcileInlinePolicy(context.Background(), "test-role", name, ""); err != nil {
+			t.Fatalf("reconcileInlinePolicy %s: %v", name, err)
+		}
+	}
+	if n := listsOf(f, "test-role"); n != 2 {
+		t.Errorf("ListRolePolicies calls = %d, want one per call (2)", n)
+	}
 }

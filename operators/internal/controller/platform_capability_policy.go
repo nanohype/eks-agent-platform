@@ -308,19 +308,35 @@ func schedulerInvokeTrustPolicy(env string, p *platformv1alpha1.Platform, scope 
 	return string(b), nil
 }
 
-// reconcileInlinePolicy converges one inline policy on a role: it writes the
-// desired document when it drifts and removes the policy when desired is empty.
-// Idempotent — reads the current document and writes only on drift; NotFound is
-// tolerated at every step so re-runs and cleared declarations are safe.
+// reconcileInlinePolicy converges one operator-owned inline policy on a role.
+//
+// A non-empty desired document is compared with the one GetRolePolicy returns
+// and written with PutRolePolicy only when the two differ or the role holds no
+// policy of the name, so a converged policy costs one read and no write.
+//
+// An empty desired document means the policy must be absent. Whether the role
+// holds it comes from the reconcile's record of the role's inline policies
+// (heldInlinePolicies), which reads a role's inline policy names once and keeps
+// them for the rest of the reconcile, and DeleteRolePolicy is sent only for a
+// policy the role holds. A Platform is reconciled periodically, and deleting a
+// policy the role does not hold would be an IAM write failing NoSuchEntity on
+// every pass: a CloudTrail error event each time, counted against the
+// account's IAM request throttle.
+//
+// NoSuchEntity is tolerated from GetRolePolicy, ListRolePolicies and
+// DeleteRolePolicy, so re-runs, cleared declarations and a policy removed
+// between the list and the delete are safe. A PutRolePolicy failure,
+// NoSuchEntity included, is returned.
 func (r *PlatformReconciler) reconcileInlinePolicy(ctx context.Context, roleName, policyName, desired string) error {
 	if desired == "" {
-		if _, err := r.IAM.DeleteRolePolicy(ctx, &iam.DeleteRolePolicyInput{
-			RoleName:   aws.String(roleName),
-			PolicyName: aws.String(policyName),
-		}); err != nil && !isIAMNotFound(err) {
-			return fmt.Errorf("iam DeleteRolePolicy %s/%s: %w", roleName, policyName, err)
+		held, err := r.heldInlinePolicies(ctx, roleName)
+		if err != nil {
+			return err
 		}
-		return nil
+		if _, ok := held[policyName]; !ok {
+			return nil
+		}
+		return r.deleteHeldInlinePolicy(ctx, roleName, policyName, held)
 	}
 
 	getOut, getErr := r.IAM.GetRolePolicy(ctx, &iam.GetRolePolicyInput{
@@ -341,6 +357,7 @@ func (r *PlatformReconciler) reconcileInlinePolicy(ctx context.Context, roleName
 	}); err != nil {
 		return fmt.Errorf("iam PutRolePolicy %s/%s: %w", roleName, policyName, err)
 	}
+	recordInlinePolicyPut(ctx, roleName, policyName)
 	return nil
 }
 

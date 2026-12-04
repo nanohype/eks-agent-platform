@@ -245,3 +245,46 @@ func TestDeleteInlinePoliciesToleratesARoleAlreadyGone(t *testing.T) {
 		t.Errorf("DeleteRolePolicy called %d times for a role that is not there", n)
 	}
 }
+
+func TestDeleteInlinePoliciesTearsDownFromTheReconcilesRecordOfTheRole(t *testing.T) {
+	// A teardown in a reconcile that has already listed the role works from
+	// the record, which the reconcile's own writes kept current. The
+	// model-scoping PutRolePolicy lands in it, so the teardown deletes that
+	// policy without listing the role again and DeleteRole then succeeds; a
+	// record missing the name would leave the policy and fail DeleteRole with
+	// DeleteConflict.
+	const roleName = "development-platform-app-tenant"
+	const roleARN = "arn:aws:iam::123456789012:role/" + roleName
+	f := awsfake.NewIAM()
+	f.SeedRole(roleName, roleARN)
+	f.SetInlinePolicy(roleName, datastorePolicyName, heldPolicyDoc)
+	r := &PlatformReconciler{IAM: f}
+	ctx := withInlinePolicyHoldings(context.Background())
+
+	if err := r.reconcileInlinePolicy(ctx, roleName, capabilityPolicyName, ""); err != nil {
+		t.Fatalf("reconcileInlinePolicy: %v", err)
+	}
+	scoped := platformv1alpha1.IdentitySpec{AllowedModelFamilies: []string{"anthropic"}}
+	if err := r.ensureModelScopingPolicy(ctx, roleName, roleARN, scoped, IAMConfig{Region: "us-west-2"}); err != nil {
+		t.Fatalf("ensureModelScopingPolicy: %v", err)
+	}
+	if err := r.detachAndDeleteRole(ctx, roleName); err != nil {
+		t.Fatalf("detachAndDeleteRole: %v", err)
+	}
+
+	if f.HasRole(roleName) {
+		t.Errorf("%s survived its teardown, holding %v", roleName, f.Inline[roleName])
+	}
+	if n := listsOf(f, roleName); n != 1 {
+		t.Errorf("ListRolePolicies calls = %d, want 1 for the reconcile", n)
+	}
+	held := []string{datastorePolicyName, modelScopingPolicyName}
+	if got := len(f.DeleteInlineCalls); got != len(held) {
+		t.Fatalf("DeleteRolePolicy calls = %d, want one per held policy (%d): %v", got, len(held), deletedNames(f))
+	}
+	for _, name := range held {
+		if n := deletesOf(f, roleName, name); n != 1 {
+			t.Errorf("DeleteRolePolicy for %s = %d, want 1", name, n)
+		}
+	}
+}

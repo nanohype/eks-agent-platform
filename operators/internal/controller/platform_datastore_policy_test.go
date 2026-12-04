@@ -322,11 +322,12 @@ func TestEnsureDatastorePolicy_WritesAndConverges(t *testing.T) {
 }
 
 // TestEnsureDatastorePolicy_RemovesWhenEmpty proves a Platform with no
-// IAM-needing datastore has the inline policy removed, so a cleared declaration
-// leaves no stale grant.
+// IAM-needing datastore has the inline policy its role holds removed, so a
+// cleared declaration leaves no stale grant.
 func TestEnsureDatastorePolicy_RemovesWhenEmpty(t *testing.T) {
 	f := awsfake.NewIAM()
 	f.SeedRole("test-role", "arn:aws:iam::123456789012:role/test-role")
+	f.SetInlinePolicy("test-role", datastorePolicyName, heldPolicyDoc)
 	r := &PlatformReconciler{IAM: f}
 	cfg := IAMConfig{Environment: "development", Region: "us-west-2"}
 
@@ -337,7 +338,10 @@ func TestEnsureDatastorePolicy_RemovesWhenEmpty(t *testing.T) {
 		t.Errorf("no datastores must write no policy: got %d PutRolePolicy calls", len(f.PutInlineCalls))
 	}
 	if len(f.DeleteInlineCalls) != 1 || *f.DeleteInlineCalls[0].PolicyName != datastorePolicyName {
-		t.Errorf("no datastores must delete the datastore-access policy: got %+v", f.DeleteInlineCalls)
+		t.Errorf("no datastores must delete the held datastore-access policy once: got %v", deletedNames(f))
+	}
+	if _, ok := f.InlinePolicy("test-role", datastorePolicyName); ok {
+		t.Errorf("the datastore-access policy survived a declaration of no datastore")
 	}
 }
 
@@ -358,10 +362,11 @@ func TestEnsureDatastorePolicy_NilIAM(t *testing.T) {
 func TestEnsureDatastorePolicy_DeleteErrorPropagates(t *testing.T) {
 	f := awsfake.NewIAM()
 	f.SeedRole("role", "arn:aws:iam::123456789012:role/role")
+	f.SetInlinePolicy("role", datastorePolicyName, heldPolicyDoc)
 	f.DeleteInlineReturnsErr = map[string]error{datastorePolicyName: errors.New("boom")}
 	r := &PlatformReconciler{IAM: f}
-	// No datastores -> the reconcile deletes the inline policy; the injected
-	// error must propagate.
+	// No datastores -> the reconcile deletes the inline policy the role holds;
+	// the injected error must propagate.
 	if err := r.ensureDatastorePolicy(context.Background(), "role", "arn:aws:iam::123456789012:role/role",
 		platformWithDatastores("myplat"), IAMConfig{Environment: "development", Region: "us-west-2"}); err == nil {
 		t.Fatalf("expected the DeleteRolePolicy error to propagate")

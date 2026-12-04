@@ -10,9 +10,11 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"net/url"
 	"reflect"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 
@@ -345,6 +347,7 @@ func (r *PlatformReconciler) ensureModelScopingPolicy(ctx context.Context, roleN
 	}); err != nil {
 		return fmt.Errorf("iam PutRolePolicy %s/%s: %w", roleName, modelScopingPolicyName, err)
 	}
+	recordInlinePolicyPut(ctx, roleName, modelScopingPolicyName)
 	return nil
 }
 
@@ -365,12 +368,54 @@ func policyDocEqual(current, desired string) bool {
 	return reflect.DeepEqual(a, b)
 }
 
-// deleteInlinePolicies removes every inline policy from a role — IAM refuses
-// DeleteRole while inline policies remain, so the finalizer path runs this
-// between detaching managed policies and deleting the role. Tolerates
-// NotFound at every step (role already gone, policy raced away) so re-runs
-// are safe no-ops.
-func (r *PlatformReconciler) deleteInlinePolicies(ctx context.Context, roleName string) error {
+// inlinePolicyHoldings is one reconcile's record of the inline policies on the
+// roles it touches: for each role it has listed, the names of the inline
+// policies that role holds. heldInlinePolicies lists a role the first time the
+// reconcile asks about it and answers from the record after that, so once a
+// list has answered for a role the reconcile does not list it again, however
+// many of its policies are looked up. The reconcile's own writes keep the
+// record current: a PutRolePolicy adds its name (recordInlinePolicyPut) and a
+// DeleteRolePolicy removes it (deleteHeldInlinePolicy).
+//
+// Reconcile carries one on the context it hands down (withInlinePolicyHoldings).
+// A reconcile runs its steps one after another, so the record holds no lock.
+type inlinePolicyHoldings map[string]map[string]struct{}
+
+// inlinePolicyHoldingsKey is the context key an inlinePolicyHoldings travels
+// under.
+type inlinePolicyHoldingsKey struct{}
+
+// withInlinePolicyHoldings returns ctx carrying an empty inlinePolicyHoldings.
+func withInlinePolicyHoldings(ctx context.Context) context.Context {
+	return context.WithValue(ctx, inlinePolicyHoldingsKey{}, inlinePolicyHoldings{})
+}
+
+// inlinePolicyHoldingsFrom returns the record ctx carries. A context carrying
+// none gets a fresh, empty record that the caller drops when it returns, so a
+// helper called outside Reconcile lists the role it asks about on every call.
+func inlinePolicyHoldingsFrom(ctx context.Context) inlinePolicyHoldings {
+	if h, ok := ctx.Value(inlinePolicyHoldingsKey{}).(inlinePolicyHoldings); ok {
+		return h
+	}
+	return inlinePolicyHoldings{}
+}
+
+// heldInlinePolicies returns the names of the inline policies roleName holds,
+// from the reconcile's inlinePolicyHoldings. The first call for a role reads
+// every page of ListRolePolicies and records the names. NoSuchEntity, on any
+// page, records the role as holding none, since a role that does not exist
+// holds no policy. Any other list error is returned and records nothing, so a
+// later call lists the role again.
+//
+// The map returned is the record's own entry for the role; a caller that
+// deletes or writes a policy updates it through deleteHeldInlinePolicy and
+// recordInlinePolicyPut.
+func (r *PlatformReconciler) heldInlinePolicies(ctx context.Context, roleName string) (map[string]struct{}, error) {
+	holdings := inlinePolicyHoldingsFrom(ctx)
+	if held, ok := holdings[roleName]; ok {
+		return held, nil
+	}
+	held := map[string]struct{}{}
 	var marker *string
 	for {
 		listOut, err := r.IAM.ListRolePolicies(ctx, &iam.ListRolePoliciesInput{
@@ -378,23 +423,64 @@ func (r *PlatformReconciler) deleteInlinePolicies(ctx context.Context, roleName 
 			Marker:   marker,
 		})
 		if isIAMNotFound(err) {
-			return nil
+			clear(held)
+			break
 		}
 		if err != nil {
-			return fmt.Errorf("iam ListRolePolicies %s: %w", roleName, err)
+			return nil, fmt.Errorf("iam ListRolePolicies %s: %w", roleName, err)
 		}
 		for _, name := range listOut.PolicyNames {
-			if _, err := r.IAM.DeleteRolePolicy(ctx, &iam.DeleteRolePolicyInput{
-				RoleName:   aws.String(roleName),
-				PolicyName: aws.String(name),
-			}); err != nil && !isIAMNotFound(err) {
-				return fmt.Errorf("iam DeleteRolePolicy %s/%s: %w", roleName, name, err)
-			}
+			held[name] = struct{}{}
 		}
 		if !listOut.IsTruncated || listOut.Marker == nil {
 			break
 		}
 		marker = listOut.Marker
+	}
+	holdings[roleName] = held
+	return held, nil
+}
+
+// deleteHeldInlinePolicy deletes policyName from roleName and removes it from
+// held, the record's entry for the role. NoSuchEntity counts as deleted: the
+// policy, or the role, went between the list and the delete. Any other error
+// is returned and leaves the name in held.
+func (r *PlatformReconciler) deleteHeldInlinePolicy(ctx context.Context, roleName, policyName string, held map[string]struct{}) error {
+	if _, err := r.IAM.DeleteRolePolicy(ctx, &iam.DeleteRolePolicyInput{
+		RoleName:   aws.String(roleName),
+		PolicyName: aws.String(policyName),
+	}); err != nil && !isIAMNotFound(err) {
+		return fmt.Errorf("iam DeleteRolePolicy %s/%s: %w", roleName, policyName, err)
+	}
+	delete(held, policyName)
+	return nil
+}
+
+// recordInlinePolicyPut adds policyName to the reconcile's record for roleName
+// after a PutRolePolicy has written it. A role the record has not listed stays
+// unlisted, because an entry is always a whole listing and never only the
+// names this reconcile wrote.
+func recordInlinePolicyPut(ctx context.Context, roleName, policyName string) {
+	if held, ok := inlinePolicyHoldingsFrom(ctx)[roleName]; ok {
+		held[policyName] = struct{}{}
+	}
+}
+
+// deleteInlinePolicies removes every inline policy from a role — IAM refuses
+// DeleteRole while inline policies remain, so detachAndDeleteRole runs this
+// between detaching the role's managed policies and deleting it. The names
+// come from the reconcile's record (heldInlinePolicies) and are deleted in name
+// order. Tolerates NotFound at every step (role already gone, policy raced
+// away) so re-runs are safe no-ops.
+func (r *PlatformReconciler) deleteInlinePolicies(ctx context.Context, roleName string) error {
+	held, err := r.heldInlinePolicies(ctx, roleName)
+	if err != nil {
+		return err
+	}
+	for _, name := range slices.Sorted(maps.Keys(held)) {
+		if err := r.deleteHeldInlinePolicy(ctx, roleName, name, held); err != nil {
+			return err
+		}
 	}
 	return nil
 }
