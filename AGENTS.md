@@ -4,12 +4,12 @@ You're an AI client (or the author of one) about to declare a tenant on an EKS c
 
 ## What this repo gives you
 
-A Kubernetes-native control plane that lets you declare agent platforms as CRDs and have an operator reconcile the AWS state, namespace boundary, tenant IAM identity, KMS grants, network policies, and runtime resources. Nine CRDs (version `v1alpha1`) split across three capability groups under the `nanohype.dev` domain — `platform.nanohype.dev` (Tenant, Platform), `agents.nanohype.dev` (AgentFleet, ModelGateway, AgentSandbox, SandboxPool), `governance.nanohype.dev` (BudgetPolicy, EvalSuite, SLOPolicy):
+A Kubernetes-native control plane that lets you declare agent platforms as CRDs and have an operator reconcile the AWS state, namespace boundary, a tenant IAM role scoped to the tenant's KMS key and S3 prefix, network policies, and runtime resources. Nine CRDs (version `v1alpha1`) split across three capability groups under the `nanohype.dev` domain — `platform.nanohype.dev` (Tenant, Platform), `agents.nanohype.dev` (AgentFleet, ModelGateway, AgentSandbox, SandboxPool), `governance.nanohype.dev` (BudgetPolicy, EvalSuite, SLOPolicy):
 
 | CRD            | What it owns                                                                                                                                                                                                                               |
 | -------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | `Tenant`       | Cluster-scoped aggregate of a team's Platforms. Rolls up readiness, spend, and suspension state                                                                                                                                            |
-| `Platform`     | Tenant Namespace, ResourceQuota, LimitRange, default-deny NetworkPolicy, ArgoCD AppProject, `tenant-runtime` ServiceAccount, per-Platform IAM role + Pod Identity association + KMS grant + S3 bucket policy, the Platform's eval identity |
+| `Platform`     | Tenant Namespace, ResourceQuota, LimitRange, default-deny NetworkPolicy, ArgoCD AppProject, `tenant-runtime` ServiceAccount, per-Platform IAM role + Pod Identity association + `tenant-key-access` policy on the tenant's KMS key + bucket-policy statements on the shared bucket's `tenants/<platform>/` prefix, the Platform's eval identity |
 | `ModelGateway` | Envoy AI Gateway routes, Bedrock model ID resolution, Guardrails attachment, per-route rate limits                                                                                                                                         |
 | `AgentFleet`   | Deployment per agent running the tenant's own image, KEDA ScaledObject, per-fleet NetworkPolicy, all under the tenant ServiceAccount bound to the tenant IAM role via EKS Pod Identity                                                     |
 | `SandboxPool`  | Pull-based pool of always-on Managed Agents sandbox workers — a worker Deployment, default-deny NetworkPolicy, and a KEDA-autoscaled metrics bridge keyed on work-queue depth                                                              |
@@ -123,7 +123,7 @@ Recovery is **human-only** — an operator clears the suspension tag manually af
 
 - Conventional Commits enforced via `commitlint.config.mjs` (scope enum: `operators`, `charts`, `terraform`, `core`, `sdk`, `pricing`, `client`, `cli`, `examples`, `docs`, `ci`, `release`, `deps`, `security`)
 - Go: `go fmt`, `go vet`, `golangci-lint` on PR
-- Tests: `go test ./internal/...`; in-memory fakes for AWS clients (see `operators/internal/controller/platform_iam_reconcile_test.go` for the pattern)
+- Tests: `go test ./internal/...`; in-memory fakes for AWS clients live in `operators/test/awsfake`, shared by the unit and envtest suites; each refuses, with the SDK's own error, the calls its package doc lists (see that package for the pattern)
 - Generated artifacts (CRD manifests, deepcopy code) committed; `make manifests` regenerates them
 - CRD API groups are org-aligned under the `nanohype.dev` domain: `platform.nanohype.dev` (Tenant, Platform), `agents.nanohype.dev` (AgentFleet, ModelGateway, AgentSandbox, SandboxPool), `governance.nanohype.dev` (BudgetPolicy, EvalSuite, SLOPolicy). Finalizers, label/tag keys, and the leader-election lease ID follow the same domain. A Platform's tenant field carries the owning team's real name — `strategy`, `growth`, `reliability`, `workplace`
 

@@ -19,7 +19,7 @@ import (
 	platformv1alpha1 "github.com/nanohype/eks-agent-platform/operators/api/platform/v1alpha1"
 )
 
-// PlatformAWSConfig is the slice of operatorconfig.Config the KMS + S3
+// PlatformAWSConfig is the slice of operatorconfig.Config the S3 bucket-policy
 // helpers need. Kept distinct from IAMConfig so the IAM path can run
 // independently in dev (e.g. when the artifacts bucket isn't reachable from the
 // operator role) without forcing the whole AWS surface to be online.

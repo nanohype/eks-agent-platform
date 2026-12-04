@@ -178,8 +178,8 @@ duplicate every fleet/sandbox/gateway reconcile and drift the two copies. The sw
 one function and one seam.
 
 This matches the repo's existing testability idiom — the AWS clients (`IAM`, `EKS`,
-`KMS`, `S3`) are interface-injected and nil-in-tests
-(`platform_controller.go:52-55`, faked via the awsclients pattern). The vcluster
+`S3`, `Scheduler`, `SSM`) are interface-injected and nil-in-tests (the
+`PlatformReconciler` fields in `platform_controller.go`, faked via the awsclients pattern). The vcluster
 client is another injected seam: a `vclusterClientFor` factory faked in envtest so
 the swap is exercised without a real virtual cluster, and validated for real on kx.
 The factory builds a controller-runtime client from the kubeconfig Secret vcluster
@@ -455,9 +455,11 @@ tenant's own namespace.
 
 Degrade loud, not silent. The target-client swap fails to build or reach the vcluster
 client → the AgentFleet/AgentSandbox/etc. reconcile returns an error →
-controller-runtime requeues with backoff. Host-side Platform reconciliation
-(namespace, quota, netpol, IAM, KMS) is **independent** and keeps succeeding — the
-containment layer stays intact even while the virtual cluster is down. The Platform
+controller-runtime requeues with backoff. Host-side Platform reconciliation of the
+namespace, quota and netpol runs before the vcluster step and keeps succeeding; the
+IAM and bucket-policy steps run after it and wait for the vcluster to recover, but
+nothing they already wrote is removed — the containment layer stays intact even
+while the virtual cluster is down. The Platform
 surfaces a `VClusterReady=False` condition so the degradation is observable. No
 alert rule is wired on it; one belongs with the other Grafana-managed rules in
 eks-gitops, never as a chart-shipped `PrometheusRule` this catalog would apply
@@ -501,7 +503,7 @@ The existing discipline — add the finalizer **before** any provisioning
    it is safe whether it runs before or after vcluster teardown has removed the SA.
 5. Run the existing host cleanup: delete the tenant namespace (cascades quota, limit
    range, network policy, and any remaining synced pods), the `AppProject`, the IAM
-   role, the KMS grant, and the bucket-policy statements
+   role and its inline policies, and the bucket-policy statements
    (`cleanupTenantResources` + the AWS-side cleanups already in the finalizer flow).
 
 The load-bearing invariant: **the finalizer must not drop until both the vcluster
