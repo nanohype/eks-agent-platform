@@ -62,7 +62,7 @@ Tenant ingress should resume within `tenant TTL + 1 min`.
 | ------------------------------------------------- | --------------------------------------------- | ------------------------------------------------------------- |
 | Tenant / Platform / BudgetPolicy / etc. CRs       | yes                                           | reapply from your gitops source                               |
 | Per-Platform IAM roles                            | yes — IAM is global                           | operator reconciles, finds existing roles, no-ops on Create   |
-| KMS grants                                        | yes — same KMS key                            | operator reconciles, lists existing grants, no-ops            |
+| Tenant-key policies (`tenant-key-access`)         | with the tenant role                          | inline on the role; the operator writes it from the reconciling cluster's `tenant-substrate` SSM parameter |
 | S3 buckets (artifacts, eval-reports, invocations) | yes — same buckets                            | bucket policy already includes operator role                  |
 | Bedrock invocation logs from primary              | yes (in S3 + a KMS-encrypted CW log group, regional) | readable from standby; the log group is an account+region singleton |
 | In-flight Bedrock requests                        | no                                            | tenants retry against new endpoint                            |

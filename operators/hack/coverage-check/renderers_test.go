@@ -40,8 +40,8 @@ var rbacGrantTypes = map[string]bool{
 // document carries.
 const iamPolicyVersion = `"2012-10-17"`
 
-// policyDocumentTypes are the internal/controller types the operator's IAM and
-// KMS policy documents are assembled from.
+// policyDocumentTypes are the internal/controller types the operator's IAM
+// policy documents are assembled from.
 var policyDocumentTypes = map[string]bool{
 	"policyDocument":  true,
 	"policyStatement": true,

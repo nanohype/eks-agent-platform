@@ -162,7 +162,7 @@ run "the_operator_can_decrypt_and_write_what_it_queries" {
         )
       )
     ])
-    error_message = "every kms:Decrypt grant here must be conditioned on kms:ViaService naming exactly S3 in this region — the operator reaches the key only through S3, and any other service named there either breaks the grant or widens it past what reading cost data needs"
+    error_message = "every statement here that allows kms:Decrypt must be conditioned on kms:ViaService naming exactly S3 in this region — the operator reaches the key only through S3, and any other service named there either breaks that statement or widens it past what reading cost data needs"
   }
 }
 
