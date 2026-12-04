@@ -32,15 +32,16 @@ import (
 //
 // On top of the package floors, the security-critical files carry a per-file
 // 100% override (the rubric's security-critical-100 rule): the tenant and
-// session IAM role reconcilers, the KMS-grant + bucket-policy reconciler, the
+// session IAM role reconcilers, the artifacts bucket-policy reconciler, the
 // policy generators — model scoping, datastore access, capability grants,
 // tenant secrets, the tenant key policy, and the eval identity's per-Platform
 // eval-reports policy — and the impersonation RBAC renderer. These mint the IAM
-// roles, KMS grants, S3 policies, the per-model, per-datastore, per-capability,
-// per-secret and per-Platform eval grants, and the ClusterRole that lets
-// tenant-runtime impersonate a Platform's named operators. Together they are
-// the tenant isolation boundary; a single uncovered branch there is an
-// unproven security control.
+// roles, the per-tenant S3 bucket-policy statements, the per-model,
+// per-datastore, per-capability and per-secret IAM policies, the
+// tenant-key-access policy naming the tenant's one key ARN, the per-Platform
+// eval-reports policy, and the ClusterRole that lets tenant-runtime impersonate
+// a Platform's named operators. Together they are the tenant isolation
+// boundary; a single uncovered branch there is an unproven security control.
 //
 // The membership test is what the file GENERATES, not where it sits. Model
 // scoping renders the explicit-Deny document that bounds which Bedrock models a

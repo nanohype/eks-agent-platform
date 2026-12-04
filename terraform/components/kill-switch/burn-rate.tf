@@ -65,9 +65,9 @@ resource "aws_cloudwatch_event_rule" "burn_rate_warning" {
 
 # No role_arn on either target: EventBridge publishes to SNS through the topic's
 # own resource policy, not an assumed role. The observability component grants
-# events.amazonaws.com both SNS:Publish on the topic and kms:GenerateDataKey* on
-# the topics' CMK — the topics are SSE-KMS, so without the key grant the publish
-# is accepted and then silently dropped.
+# events.amazonaws.com both SNS:Publish on the topic and kms:GenerateDataKey* in
+# the topics' CMK key policy — the topics are SSE-KMS, so without that key-policy
+# statement the publish is accepted and then silently dropped.
 resource "aws_cloudwatch_event_target" "burn_rate_critical_to_sns" {
   rule           = aws_cloudwatch_event_rule.burn_rate_critical.name
   event_bus_name = aws_cloudwatch_event_bus.killswitch.name

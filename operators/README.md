@@ -13,7 +13,7 @@ The platform's Kubernetes operator. Single Go binary, nine reconcilers, one shar
 | `budget`   | `BudgetPolicy` | Status writeback: spend, percent-of-budget, conditions, alert thresholds crossed                                                                         | Athena `StartQueryExecution` against the CUR table, `CloudWatch:GetMetricData` for in-flight, `EventBridge:PutEvents` on breach                                                                       |
 | `eval`     | `EvalSuite`    | Argo `CronWorkflow` + `WorkflowTemplate` reference, status writeback by the runner template                                                              | —                                                                                                                                                                                                     |
 
-AWS-side reconciliation runs behind interface-injected clients (`IAM`/`KMS`/`S3`/`Athena`/`CloudWatch`/`EventBridge`) so the reconcilers stay unit-testable. In envtest, the clients are nil and the AWS paths short-circuit.
+AWS-side reconciliation runs behind interface-injected clients (`IAM`/`EKS`/`S3`/`SSM`/`Athena`/`CloudWatch`/`EventBridge`/`Scheduler`) so the reconcilers stay unit-testable. In envtest, the clients are nil and the AWS paths short-circuit.
 
 ## How to build + run
 

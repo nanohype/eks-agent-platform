@@ -33,7 +33,7 @@ It takes no `cluster_name`, and `environment` is validated to `org`.
 - **The logging role** — assumed by `bedrock.amazonaws.com`, conditioned on `aws:SourceAccount`.
   Bedrock takes a role for the **CloudWatch** destination only: `role_arn` lives inside
   `cloudwatch_config` and `s3_config` has no equivalent. So what this role actually authorizes is
-  `CreateLogStream` + `PutLogEvents` on the log group. It also carries write-side S3 and KMS grants,
+  `CreateLogStream` + `PutLogEvents` on the log group. It also carries write-side S3 and KMS statements,
   which serve the large-data spill path this configuration does not enable — ordinary S3 delivery is
   authorized by the bucket policy instead, which is why the configuration `depends_on` it.
 - **The logging configuration itself** — with an explicit `depends_on` the bucket policy, because

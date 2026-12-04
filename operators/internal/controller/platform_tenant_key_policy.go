@@ -21,7 +21,7 @@ import (
 // declares any store, because application-side envelope encryption is
 // independent of the datastore vocabulary. Folding it into datastore-access
 // would mean a tenant with no datastores — which produces no datastore policy at
-// all — silently loses its key grant.
+// all — silently loses access to its key.
 const tenantKeyPolicyName = "tenant-key-access"
 
 // tenantKeyActions is what envelope encryption needs and nothing more. No
@@ -63,9 +63,9 @@ func tenantKeyParamPath(clusterName, platform string) string {
 
 // resolveTenantKeyARN reads the published key ARN. A missing parameter is not an
 // error: the substrate applies independently of the CR, so a Platform can
-// reconcile before its key exists. The tenant simply holds no KMS grant until it
-// does, which is correct — the alternative is granting on a pattern that spans
-// tenants.
+// reconcile before its key exists. Until it does, the tenant role carries no
+// tenant-key-access policy: the only statement that could stand in for the
+// missing ARN is one on a key pattern, and a pattern spans tenants.
 func (r *PlatformReconciler) resolveTenantKeyARN(
 	ctx context.Context, p *platformv1alpha1.Platform, clusterName string,
 ) (string, error) {
