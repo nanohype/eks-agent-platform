@@ -52,7 +52,8 @@ type VClusterClientFactory interface {
 // swap, not a parallel reconcile path — the reconcile logic that decomposes a
 // fleet/sandbox/gateway into objects is identical across tiers; only the API it
 // writes to moves. Host-side containment (namespace, quota, PSS, NetworkPolicy,
-// AppProject, IAM/KMS) always stays on the host client and is never routed here.
+// AppProject, IAM, the artifacts bucket policy) always stays on the host client
+// and is never routed here.
 func targetClient(ctx context.Context, host client.Client, factory VClusterClientFactory, p *platformv1alpha1.Platform) (client.Client, error) {
 	if p.Spec.Isolation != isolationVCluster {
 		return host, nil

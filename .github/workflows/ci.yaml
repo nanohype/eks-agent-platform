@@ -57,7 +57,7 @@ jobs:
   # listing which files carry versions goes stale the first time someone adds
   # one, and nothing fails.
   version-pins:
-    name: every version pin is Renovate-managed
+    name: every version pin is Renovate-managed, and the lockfile refreshes once
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -1064,9 +1064,10 @@ jobs:
           cache-dependency-path: operators/go.sum
       # make coverage-check runs the envtest + unit suite over a merged
       # -coverpkg=./internal/... profile, then enforces the org coverage floor
-      # per package (75%), a per-file 100% on the security-critical IAM/KMS
-      # paths, and documented lower floors for agentctl/awsclients. A drop below
-      # any floor fails here rather than shipping an unproven control.
+      # per package (75%), a per-file 100% on the security-critical IAM, S3
+      # bucket-policy and RBAC files, and documented lower floors for
+      # agentctl/awsclients. A drop below any floor fails here rather than
+      # shipping an unproven control.
       # promtool executes the PromQL the SLO reconciler builds against synthetic
       # series, so the assertion is the number that comes out rather than the
       # query string going in. REQUIRE_PROMTOOL turns the local "skip if absent"

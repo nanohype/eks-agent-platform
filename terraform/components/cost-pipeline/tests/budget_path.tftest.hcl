@@ -127,11 +127,12 @@ run "every_bucket_holding_cost_data_defaults_to_the_account_key" {
 
 # One key, published, and it is the one every encryption site here actually uses.
 #
-# cost-access scopes the operator's kms grant to whatever this parameter carries, and it
-# has no way to check that against anything — the account is the only authority on which
-# key encrypts cost data. So the parameter has to be the same value the workgroup
-# enforces, the results bucket defaults to, and the publisher stamps on each estimate.
-# Publishing any one of the four independently is a grant on a key nothing uses.
+# cost-access scopes the KMS statement in the operator's IAM policy to whatever this
+# parameter carries, and it has no way to check that against anything — the account is
+# the only authority on which key encrypts cost data. So the parameter has to be the same
+# value the workgroup enforces, the results bucket defaults to, and the publisher stamps
+# on each estimate. Publishing any one of the four independently leaves that statement
+# naming a key nothing uses.
 #
 # The failure is silent and lands on the WRITE, not the read: the workgroup enforces
 # SSE-KMS results, so a query whose caller cannot GenerateDataKey on that key fails after
@@ -589,7 +590,7 @@ run "the_publisher_is_wired_to_the_log_group_the_account_publishes" {
       for s in jsondecode(aws_iam_role_policy.invocation_cost_publisher.policy).Statement :
       !contains(s.Action, "kms:GenerateDataKey") || try(s.Condition.StringEquals["kms:ViaService"], []) == ["s3.eu-north-1.amazonaws.com"]
     ])
-    error_message = "the publisher's KMS grant must be conditioned on S3 in the PROVIDER's region — the bucket it writes to lives there, so a condition naming any other region matches no request the publisher makes and every estimate write dies inside a swallowed exception"
+    error_message = "the publisher's kms:GenerateDataKey statement must be conditioned on S3 in the PROVIDER's region — the bucket it writes to lives there, so a condition naming any other region matches no request the publisher makes and every estimate write dies inside a swallowed exception"
   }
 }
 

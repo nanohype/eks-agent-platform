@@ -49,7 +49,7 @@ aws iam untag-role --role-name "$ROLE_NAME" \
 kubectl get platform <platform-name> -w
 ```
 
-The next operator reconcile sees the cleared tag, reattaches the baseline policy, restores KMS grant + bucket policy, AgentFleet scales back up. **No CR mutation required for recovery.**
+The next operator reconcile sees the cleared tag, reattaches the baseline policy, resumes reconciling the tenant-key policy + bucket policy, AgentFleet scales back up. **No CR mutation required for recovery.**
 
 ## Postmortem
 

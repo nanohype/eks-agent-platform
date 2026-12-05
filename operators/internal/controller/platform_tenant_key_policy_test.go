@@ -11,6 +11,8 @@ import (
 	"errors"
 	"strings"
 	"testing"
+
+	"github.com/nanohype/eks-agent-platform/operators/test/awsfake"
 )
 
 // A real CMK ARN: the key id is AWS-generated, which is why the ARN has to be
@@ -31,7 +33,7 @@ func TestTenantKeyPolicy_ScopesToTheTenantsOwnKey(t *testing.T) {
 		t.Errorf("unexpected statement shape: %+v", s)
 	}
 	if len(s.Resource) != 1 || s.Resource[0] != testTenantKeyARN {
-		t.Errorf("the grant must name exactly the published key ARN, got %v", s.Resource)
+		t.Errorf("the statement must name exactly the published key ARN, got %v", s.Resource)
 	}
 	for _, r := range s.Resource {
 		if strings.Contains(r, "*") {
@@ -64,7 +66,8 @@ func TestTenantKeyPolicy_GrantsOnlyEnvelopeActions(t *testing.T) {
 	}
 }
 
-// Fail-closed: no published ARN means no grant, never a broader one.
+// Fail-closed: no published ARN means no statement and no tenant-key-access
+// policy, never a broader one.
 func TestTenantKeyPolicy_UnpublishedKeyGrantsNothing(t *testing.T) {
 	if stmts := tenantKeyPolicyStatements(""); len(stmts) != 0 {
 		t.Errorf("an unpublished key must produce no statement, got %+v", stmts)
@@ -131,51 +134,51 @@ func TestEnsureTenantKeyPolicy(t *testing.T) {
 	path := tenantKeyParamPath(cluster, "myplat")
 	cfg := IAMConfig{Environment: "development", Region: "us-west-2", ClusterName: cluster}
 
-	t.Run("writes the scoped grant", func(t *testing.T) {
-		f := newFakeIAM()
-		f.seedRole("test-role", "arn:aws:iam::123456789012:role/test-role")
+	t.Run("writes the scoped tenant-key-access policy", func(t *testing.T) {
+		f := awsfake.NewIAM()
+		f.SeedRole("test-role", "arn:aws:iam::123456789012:role/test-role")
 		r := &PlatformReconciler{IAM: f, SSM: &stubSSM{params: map[string]string{path: testTenantKeyARN}}}
 
 		if err := r.ensureTenantKeyPolicy(context.Background(), "test-role", p, cfg); err != nil {
 			t.Fatalf("ensureTenantKeyPolicy: %v", err)
 		}
-		if len(f.putInlineCalls) != 1 {
-			t.Fatalf("PutRolePolicy calls: got %d want 1", len(f.putInlineCalls))
+		if len(f.PutInlineCalls) != 1 {
+			t.Fatalf("PutRolePolicy calls: got %d want 1", len(f.PutInlineCalls))
 		}
-		if got := *f.putInlineCalls[0].PolicyName; got != tenantKeyPolicyName {
+		if got := *f.PutInlineCalls[0].PolicyName; got != tenantKeyPolicyName {
 			t.Errorf("policy name: got %q want %q", got, tenantKeyPolicyName)
 		}
-		if doc := *f.putInlineCalls[0].PolicyDocument; !strings.Contains(doc, testTenantKeyARN) {
+		if doc := *f.PutInlineCalls[0].PolicyDocument; !strings.Contains(doc, testTenantKeyARN) {
 			t.Errorf("policy is not scoped to the published key: %s", doc)
 		}
 	})
 
-	// A tenant whose key has not been published holds no KMS grant rather than a
-	// broad one — and the policy is removed, so a cleared substrate leaves no
-	// stale grant behind.
+	// A tenant whose key has not been published gets no tenant-key-access policy
+	// rather than one on a broad key pattern — and the policy is removed, so a
+	// cleared substrate leaves no stale statement behind.
 	t.Run("removes the policy when no key is published", func(t *testing.T) {
-		f := newFakeIAM()
-		f.seedRole("test-role", "arn:aws:iam::123456789012:role/test-role")
+		f := awsfake.NewIAM()
+		f.SeedRole("test-role", "arn:aws:iam::123456789012:role/test-role")
 		r := &PlatformReconciler{IAM: f, SSM: &stubSSM{params: map[string]string{}}}
 
 		if err := r.ensureTenantKeyPolicy(context.Background(), "test-role", p, cfg); err != nil {
 			t.Fatalf("ensureTenantKeyPolicy: %v", err)
 		}
-		if len(f.putInlineCalls) != 0 {
-			t.Errorf("no key means no grant, got %d writes", len(f.putInlineCalls))
+		if len(f.PutInlineCalls) != 0 {
+			t.Errorf("no key means no tenant-key-access policy, got %d writes", len(f.PutInlineCalls))
 		}
 	})
 
 	t.Run("an SSM failure surfaces", func(t *testing.T) {
-		f := newFakeIAM()
-		f.seedRole("test-role", "arn:aws:iam::123456789012:role/test-role")
+		f := awsfake.NewIAM()
+		f.SeedRole("test-role", "arn:aws:iam::123456789012:role/test-role")
 		r := &PlatformReconciler{IAM: f, SSM: &stubSSM{err: errors.New("throttled")}}
 
 		if err := r.ensureTenantKeyPolicy(context.Background(), "test-role", p, cfg); err == nil {
 			t.Error("an SSM failure must surface, not degrade the tenant silently")
 		}
-		if len(f.putInlineCalls) != 0 {
-			t.Errorf("no policy should be written when the lookup failed, got %d", len(f.putInlineCalls))
+		if len(f.PutInlineCalls) != 0 {
+			t.Errorf("no policy should be written when the lookup failed, got %d", len(f.PutInlineCalls))
 		}
 	})
 
@@ -187,18 +190,19 @@ func TestEnsureTenantKeyPolicy(t *testing.T) {
 	})
 }
 
-// A Platform with no datastores still gets a key grant. The key backs
-// application-side envelope encryption, which is independent of the datastore
-// vocabulary — this is the case that would break if the grant ever moved into
-// the datastore-access policy, which is absent entirely for such a tenant.
+// A Platform with no datastores still gets its tenant-key-access policy. The
+// key backs application-side envelope encryption, which is independent of the
+// datastore vocabulary — this is the case that would break if the key statement
+// ever moved into the datastore-access policy, which is absent entirely for
+// such a tenant.
 func TestTenantKeyPolicy_IndependentOfDatastores(t *testing.T) {
 	noStores := platformWithDatastores("myplat")
 	if len(noStores.Spec.Datastores) != 0 {
 		t.Fatalf("fixture should declare no datastores")
 	}
 
-	f := newFakeIAM()
-	f.seedRole("test-role", "arn:aws:iam::123456789012:role/test-role")
+	f := awsfake.NewIAM()
+	f.SeedRole("test-role", "arn:aws:iam::123456789012:role/test-role")
 	cfg := IAMConfig{Environment: "development", Region: "us-west-2", ClusterName: "development-platform"}
 	path := tenantKeyParamPath(cfg.ClusterName, "myplat")
 	r := &PlatformReconciler{IAM: f, SSM: &stubSSM{params: map[string]string{path: testTenantKeyARN}}}
@@ -206,8 +210,8 @@ func TestTenantKeyPolicy_IndependentOfDatastores(t *testing.T) {
 	if err := r.ensureTenantKeyPolicy(context.Background(), "test-role", noStores, cfg); err != nil {
 		t.Fatalf("ensureTenantKeyPolicy: %v", err)
 	}
-	if len(f.putInlineCalls) != 1 {
-		t.Fatalf("a datastore-less tenant must still get its key grant, got %d writes", len(f.putInlineCalls))
+	if len(f.PutInlineCalls) != 1 {
+		t.Fatalf("a datastore-less tenant must still get its tenant-key-access policy, got %d writes", len(f.PutInlineCalls))
 	}
 
 	// And the datastore policy really is empty for this tenant, which is what
@@ -217,30 +221,31 @@ func TestTenantKeyPolicy_IndependentOfDatastores(t *testing.T) {
 	}
 }
 
-// The two paths through ensureIamRole must both surface a key-policy failure.
-// A tenant whose key grant silently failed to write looks healthy and then gets
-// AccessDenied on its first envelope operation, which is exactly the failure
-// mode this policy exists to remove.
+// The two paths through ensureIamRole must both surface an error from
+// ensureTenantKeyPolicy. A tenant whose tenant-key-access policy silently
+// failed to write looks healthy and then gets AccessDenied on its first
+// envelope operation, which is exactly the failure mode this policy exists to
+// remove.
 func TestEnsureIamRole_TenantKeyPolicyError_CreatePath(t *testing.T) {
-	f := newFakeIAM()
+	f := awsfake.NewIAM()
 	r := &PlatformReconciler{IAM: f, SSM: &stubSSM{err: errors.New("throttled")}}
 	p := newPlatform("app", "tenant")
 
 	if _, err := r.ensureIamRole(context.Background(), p, datastoreErrCfg()); err == nil {
-		t.Fatal("expected ensureIamRole to propagate the tenant-key-policy error on the create path")
+		t.Fatal("expected ensureIamRole to propagate the tenant-key-access policy error on the create path")
 	}
 }
 
 func TestEnsureIamRole_TenantKeyPolicyError_ExistingRolePath(t *testing.T) {
-	f := newFakeIAM()
+	f := awsfake.NewIAM()
 	cfg := datastoreErrCfg()
 	r := &PlatformReconciler{IAM: f, SSM: &stubSSM{err: errors.New("throttled")}}
 	p := newPlatform("app", "tenant")
 
 	roleName := tenantRoleName(cfg.ClusterName, p)
-	f.seedRole(roleName, "arn:aws:iam::123456789012:role/"+roleName)
+	f.SeedRole(roleName, "arn:aws:iam::123456789012:role/"+roleName)
 
 	if _, err := r.ensureIamRole(context.Background(), p, cfg); err == nil {
-		t.Fatal("expected ensureIamRole to propagate the tenant-key-policy error on the existing-role path")
+		t.Fatal("expected ensureIamRole to propagate the tenant-key-access policy error on the existing-role path")
 	}
 }
