@@ -15,7 +15,6 @@ import (
 	"strings"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
-	"github.com/aws/aws-sdk-go-v2/service/iam"
 	"github.com/aws/aws-sdk-go-v2/service/ssm"
 	ssmtypes "github.com/aws/aws-sdk-go-v2/service/ssm/types"
 
@@ -169,7 +168,7 @@ func datastorePolicyStatements(p *platformv1alpha1.Platform, env string, scope a
 
 	if len(resolvedSecrets) > 0 {
 		// Sorted so an unchanged declaration marshals to an unchanged document
-		// and ensureDatastorePolicy's drift comparison stays stable.
+		// and the drift comparison in reconcileInlinePolicy stays stable.
 		sort.Strings(resolvedSecrets)
 		stmts = append(stmts, policyStatement{
 			Sid: "relationalSecrets", Effect: "Allow",
@@ -269,11 +268,12 @@ func (r *PlatformReconciler) readSSMParameter(ctx context.Context, path string) 
 }
 
 // ensureDatastorePolicy reconciles the datastore-access inline policy on a tenant
-// role. When the Platform declares no datastores needing IAM, the policy is
-// removed so a cleared declaration leaves no stale grant. Idempotent: reads the
-// current document and writes only on drift. Callers MUST NOT invoke this on a
-// suspended role — ensureIamRole's suspension short-circuit returns first,
-// keeping the operator observe-only under the kill-switch.
+// role through reconcileInlinePolicy. When the Platform declares no datastores
+// needing IAM, the policy is removed if the role holds it, so a cleared
+// declaration leaves no stale grant. Idempotent: reads the current document and
+// writes only on drift. Callers MUST NOT invoke this on a suspended role —
+// ensureIamRole's suspension short-circuit returns first, keeping the operator
+// observe-only under the kill-switch.
 func (r *PlatformReconciler) ensureDatastorePolicy(ctx context.Context, roleName, roleARN string, p *platformv1alpha1.Platform, cfg IAMConfig) error {
 	if r.IAM == nil {
 		return nil
@@ -300,35 +300,5 @@ func (r *PlatformReconciler) ensureDatastorePolicy(ctx context.Context, roleName
 	if err != nil {
 		return err //coverage:ignore only reachable if json.Marshal fails, which it cannot for this document
 	}
-
-	if desired == "" {
-		// No datastore needs IAM — ensure the inline policy is absent.
-		if _, err := r.IAM.DeleteRolePolicy(ctx, &iam.DeleteRolePolicyInput{
-			RoleName:   aws.String(roleName),
-			PolicyName: aws.String(datastorePolicyName),
-		}); err != nil && !isIAMNotFound(err) {
-			return fmt.Errorf("iam DeleteRolePolicy %s/%s: %w", roleName, datastorePolicyName, err)
-		}
-		return nil
-	}
-
-	getOut, getErr := r.IAM.GetRolePolicy(ctx, &iam.GetRolePolicyInput{
-		RoleName:   aws.String(roleName),
-		PolicyName: aws.String(datastorePolicyName),
-	})
-	if getErr == nil && getOut != nil && policyDocEqual(aws.ToString(getOut.PolicyDocument), desired) {
-		return nil
-	}
-	if getErr != nil && !isIAMNotFound(getErr) {
-		return fmt.Errorf("iam GetRolePolicy %s/%s: %w", roleName, datastorePolicyName, getErr)
-	}
-
-	if _, err := r.IAM.PutRolePolicy(ctx, &iam.PutRolePolicyInput{
-		RoleName:       aws.String(roleName),
-		PolicyName:     aws.String(datastorePolicyName),
-		PolicyDocument: aws.String(desired),
-	}); err != nil {
-		return fmt.Errorf("iam PutRolePolicy %s/%s: %w", roleName, datastorePolicyName, err)
-	}
-	return nil
+	return r.reconcileInlinePolicy(ctx, roleName, datastorePolicyName, desired)
 }
