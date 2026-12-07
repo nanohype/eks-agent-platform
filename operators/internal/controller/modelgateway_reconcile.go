@@ -10,7 +10,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -78,11 +80,14 @@ const bedrockHTTPSPort = 443
 // traffic while passing every smoke test.
 const clientBufferLimit = "50Mi"
 
-// Bedrock applies a guardrail to InvokeModel through request headers rather
-// than the body, which is what lets the gateway enforce one the caller cannot
-// opt out of: headerMutation `set` overwrites whatever the client sent.
+// Bedrock's InvokeModel takes a guardrail through request headers rather than
+// the body, which is what lets the gateway apply one the caller cannot opt out
+// of: headerMutation `set` overwrites whatever the client sent. Converse takes
+// its guardrail in the request body (guardrailConfig) and does not read these
+// headers.
 //
 //	https://docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_InvokeModel.html
+//	https://docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_Converse.html
 const (
 	guardrailIDHeader      = "X-Amzn-Bedrock-GuardrailIdentifier"
 	guardrailVersionHeader = "X-Amzn-Bedrock-GuardrailVersion"
@@ -146,10 +151,18 @@ const modelFamilyAnthropic = "anthropic"
 // Bedrock's Converse API.
 func backendSchemaFor(route agentsv1alpha1.ModelRouteSpec) string {
 	if route.ModelSource != agentsv1alpha1.ModelSourceImported && route.ModelFamily == modelFamilyAnthropic {
-		return "AWSAnthropic"
+		return schemaAWSAnthropic
 	}
-	return "AWSBedrock"
+	return schemaAWSBedrock
 }
+
+// The Envoy AI Gateway upstream schemas backendSchemaFor chooses between.
+// AWSAnthropic sends every call as InvokeModel. AWSBedrock sends chat
+// completions as Converse and embeddings as InvokeModel.
+const (
+	schemaAWSAnthropic = "AWSAnthropic"
+	schemaAWSBedrock   = "AWSBedrock"
+)
 
 // endpoint prefixes the gateway serves each client-facing wire format under.
 //
@@ -286,26 +299,88 @@ func effectiveModelID(route agentsv1alpha1.ModelRouteSpec) string {
 	return route.ModelID
 }
 
-// resolveGuardrail picks the guardrail for a route: a per-route ref wins, then
-// the gateway default, then the cluster baseline resolved from SSM. A named ref
-// carries no version, so it pins DRAFT.
-//
-// Bedrock's inline guardrails are foundation-model-only, so an imported route
-// cannot carry one. Rather than serve it silently unguarded, the route is
-// returned with no guardrail and reported to the caller, which surfaces it as a
-// status condition.
-func resolveGuardrail(mg *agentsv1alpha1.ModelGateway, route agentsv1alpha1.ModelRouteSpec, baselineID, baselineVersion string) (id, version string, unenforced bool) {
-	id, version = baselineID, baselineVersion
+// guardrail is a Bedrock guardrail as a model call names it: an identifier (an
+// id or an ARN) and a version.
+type guardrail struct {
+	id      string
+	version string
+}
+
+// refGuardrail is the guardrail a GuardrailRef names. The CRD holds its version
+// to a number, so a ref always names a numbered version and never the draft.
+func refGuardrail(ref *agentsv1alpha1.GuardrailRef) guardrail {
+	return guardrail{id: ref.Name, version: strconv.FormatInt(int64(ref.Version), 10)}
+}
+
+// numberedVersion matches a guardrail version Bedrock numbers, the same range
+// the CRD holds a ref's version to. Anything else is the guardrail's working
+// draft, which changes every time the guardrail is edited, or no version at all.
+var numberedVersion = regexp.MustCompile(`^[1-9][0-9]{0,7}$`)
+
+// resolveGuardrail picks the guardrail for a route: the route's own ref wins,
+// then the gateway default, then the cluster baseline resolved from SSM, and
+// the route applies the first of the three that is set. The gap is gapNone
+// when that guardrail can be applied, gapNoGuardrail when none of the three is
+// set, and gapUnversioned when the one that is set names no numbered version:
+// the cluster baseline published as its draft, or a ref stored without a
+// version. That one is not applied, and the route does not fall back to
+// another in its place.
+func resolveGuardrail(mg *agentsv1alpha1.ModelGateway, route agentsv1alpha1.ModelRouteSpec, baseline guardrail) (guardrail, guardrailGap) {
+	var g guardrail
 	switch {
-	case route.GuardrailRef != nil && route.GuardrailRef.Name != "":
-		id, version = route.GuardrailRef.Name, "DRAFT"
-	case mg.Spec.DefaultGuardrailRef != nil && mg.Spec.DefaultGuardrailRef.Name != "":
-		id, version = mg.Spec.DefaultGuardrailRef.Name, "DRAFT"
+	case route.GuardrailRef != nil:
+		g = refGuardrail(route.GuardrailRef)
+	case mg.Spec.DefaultGuardrailRef != nil:
+		g = refGuardrail(mg.Spec.DefaultGuardrailRef)
+	case baseline.id != "":
+		g = baseline
+	default:
+		return guardrail{}, gapNoGuardrail
 	}
-	if route.ModelSource == agentsv1alpha1.ModelSourceImported && id != "" {
-		return "", "", true
+	if !numberedVersion.MatchString(g.version) {
+		return guardrail{}, gapUnversioned
 	}
-	return id, version, false
+	return g, gapNone
+}
+
+// guardrailGap is why a route is served without a guardrail on every call.
+type guardrailGap int
+
+const (
+	// gapNone: the route carries a guardrail on every call.
+	gapNone guardrailGap = iota
+	// gapImportedModel: Bedrock applies an inline guardrail to foundation
+	// models only, so an imported route carries none.
+	gapImportedModel
+	// gapNoGuardrail: the route names no guardrail, the gateway sets no
+	// default, and the cluster publishes no baseline.
+	gapNoGuardrail
+	// gapUnversioned: the guardrail the route resolves to names no numbered
+	// version, so it is not applied.
+	gapUnversioned
+	// gapConverse: the route's chat calls go through Converse, which reads a
+	// guardrail from the request body and not from the headers the gateway
+	// sets. Its InvokeModel calls, such as embeddings, do carry the guardrail.
+	gapConverse
+)
+
+// guardrailGaps is the order the condition message lists the gaps in, with
+// the wording for each.
+var guardrailGaps = []struct {
+	gap  guardrailGap
+	text string
+}{
+	{gapImportedModel, "an imported model: Bedrock applies an inline guardrail to foundation models only, so enforcing one needs ApplyGuardrail"},
+	{gapNoGuardrail, "no guardrail resolved: no route or gateway guardrailRef, and no cluster baseline"},
+	{gapUnversioned, "its guardrail names no numbered version (the cluster baseline published as its draft, or a ref stored without a version), so none is applied"},
+	{gapConverse, "chat calls go through Converse, which reads a guardrail only from the request body, so only InvokeModel calls such as embeddings carry the headers the gateway sets"},
+}
+
+// unguardedRoute names a route served without a guardrail on every call, and
+// why.
+type unguardedRoute struct {
+	route string
+	gap   guardrailGap
 }
 
 // routeFamilyLabel is the model-family label value for a route. An imported
@@ -374,7 +449,7 @@ func ModelGatewayEndpoint(platform *platformv1alpha1.Platform) string {
 // directly.
 //
 // Idempotent (CreateOrUpdate keyed by stable Platform+route names).
-func (r *ModelGatewayReconciler) ensureGatewayResources(ctx context.Context, mg *agentsv1alpha1.ModelGateway, platform *platformv1alpha1.Platform, guardrailID, guardrailVersion string) (string, []string, error) {
+func (r *ModelGatewayReconciler) ensureGatewayResources(ctx context.Context, mg *agentsv1alpha1.ModelGateway, platform *platformv1alpha1.Platform, baseline guardrail) (string, []unguardedRoute, error) {
 	n := namesFor(platform)
 	labels := gatewayLabels(platform.Name)
 
@@ -484,7 +559,7 @@ func (r *ModelGatewayReconciler) ensureGatewayResources(ctx context.Context, mg 
 	//    policy names only a region — the AWS default credential chain resolves
 	//    the Pod Identity association bound to the tenant ServiceAccount, so no
 	//    static credential is stored anywhere.
-	var unenforcedGuardrail []string
+	var unguarded []unguardedRoute
 	rules := make([]any, 0, len(mg.Spec.Routes))
 	rateLimitRules := make([]any, 0, len(mg.Spec.Routes))
 
@@ -524,18 +599,27 @@ func (r *ModelGatewayReconciler) ensureGatewayResources(ctx context.Context, mg 
 			"name":              routeName,
 			"modelNameOverride": effectiveModelID(route),
 		}
-		gID, gVer, unenforced := resolveGuardrail(mg, route, guardrailID, guardrailVersion)
-		if unenforced {
-			unenforcedGuardrail = append(unenforcedGuardrail, route.Name)
-		}
-		if gID != "" && gVer != "" {
+		g, gap := resolveGuardrail(mg, route, baseline)
+		switch {
+		case route.ModelSource == agentsv1alpha1.ModelSourceImported:
+			unguarded = append(unguarded, unguardedRoute{route: route.Name, gap: gapImportedModel})
+		case gap != gapNone:
+			unguarded = append(unguarded, unguardedRoute{route: route.Name, gap: gap})
+		default:
 			// `set` overwrites, so a caller that sends its own guardrail headers
 			// has them replaced rather than honoured.
 			backendRef["headerMutation"] = map[string]any{
 				"set": []any{
-					map[string]any{"name": guardrailIDHeader, "value": gID},
-					map[string]any{"name": guardrailVersionHeader, "value": gVer},
+					map[string]any{"name": guardrailIDHeader, "value": g.id},
+					map[string]any{"name": guardrailVersionHeader, "value": g.version},
 				},
+			}
+			// The headers reach InvokeModel only. On an AWSBedrock route that is
+			// the embeddings calls; its chat calls go through Converse, which
+			// does not read them, so the route is reported rather than counted
+			// as guarded.
+			if backendSchemaFor(route) == schemaAWSBedrock {
+				unguarded = append(unguarded, unguardedRoute{route: route.Name, gap: gapConverse})
 			}
 		}
 		rules = append(rules, map[string]any{
@@ -582,7 +666,7 @@ func (r *ModelGatewayReconciler) ensureGatewayResources(ctx context.Context, mg 
 		return "", nil, err
 	}
 
-	return ModelGatewayEndpoint(platform), unenforcedGuardrail, nil
+	return ModelGatewayEndpoint(platform), unguarded, nil
 }
 
 // gatewayTargetRef is the policy targetRef shape shared by the traffic policies.
@@ -724,8 +808,9 @@ type gatewayReconcileResult struct {
 	endpoint string
 	// routes is the published client contract, empty until phase is Ready.
 	routes []agentsv1alpha1.RouteStatus
-	// unenforcedGuardrail names imported routes served without their guardrail.
-	unenforcedGuardrail []string
+	// unguarded names the routes served without a guardrail on every call, and
+	// why each is.
+	unguarded []unguardedRoute
 	// waitingOn says what a Pending pass is waiting for, for the
 	// RoutesReconciled message. Empty on every other phase.
 	waitingOn string
@@ -893,7 +978,7 @@ func (r *ModelGatewayReconciler) reconcileSelf(ctx context.Context, mg *agentsv1
 		return gatewayReconcileResult{phase: phasePending, waitingOn: tenantSAReleaseMessage}, nil
 	}
 
-	endpoint, unenforcedGuardrail, err := r.ensureGatewayResources(ctx, mg, platform, r.GuardrailID, r.GuardrailVersion)
+	endpoint, unguarded, err := r.ensureGatewayResources(ctx, mg, platform, guardrail{id: r.GuardrailID, version: r.GuardrailVersion})
 	if err != nil {
 		if errors.Is(err, errGatewayCRDsNotInstalled) {
 			return gatewayReconcileResult{phase: phasePending, waitingOn: gatewayPrerequisitesMessage}, nil
@@ -913,17 +998,17 @@ func (r *ModelGatewayReconciler) reconcileSelf(ctx context.Context, mg *agentsv1
 		// instead of leaving them published for as long as the read fails.
 		if dataPlane.reason == reasonEnvoyPodsUnreadable {
 			return gatewayReconcileResult{
-				phase:               phaseProvisioning,
-				unenforcedGuardrail: unenforcedGuardrail,
-				dataPlane:           dataPlane,
+				phase:     phaseProvisioning,
+				unguarded: unguarded,
+				dataPlane: dataPlane,
 			}, err
 		}
 		return gatewayReconcileResult{}, err
 	}
 	res := gatewayReconcileResult{
-		phase:               phaseProvisioning,
-		unenforcedGuardrail: unenforcedGuardrail,
-		dataPlane:           dataPlane,
+		phase:     phaseProvisioning,
+		unguarded: unguarded,
+		dataPlane: dataPlane,
 	}
 	if dataPlane.status != metav1.ConditionTrue {
 		// The routes are applied and nothing serves them. Publishing the
@@ -937,17 +1022,21 @@ func (r *ModelGatewayReconciler) reconcileSelf(ctx context.Context, mg *agentsv1
 	return res, nil
 }
 
-// guardrailCondition reports what this reconcile learned about imported routes
-// served without their guardrail — including that it learned nothing.
+// guardrailConditionType is the condition naming the routes served without a
+// guardrail on every call.
+const guardrailConditionType = "GuardrailUnenforced"
+
+// guardrailCondition reports what this reconcile learned about routes served
+// without a guardrail — including that it learned nothing.
 //
-// The three statuses are three different sentences. True names the routes.
-// False says the routes were walked and none of them is unguarded. Unknown says
-// the walk did not happen, which is every path that returns before
-// ensureGatewayResources: a reader who cannot tell that from False is reading a
-// safety claim the operator never made.
-func guardrailCondition(mg *agentsv1alpha1.ModelGateway, routesRendered bool, unenforced []string) metav1.Condition {
+// The three statuses are three different sentences. True names the routes and
+// why each is unguarded. False says the routes were walked and none of them
+// is. Unknown says the walk did not happen, which is every path that returns
+// before ensureGatewayResources: a reader who cannot tell that from False is
+// reading a safety claim the operator never made.
+func guardrailCondition(mg *agentsv1alpha1.ModelGateway, routesRendered bool, unguarded []unguardedRoute) metav1.Condition {
 	cond := metav1.Condition{
-		Type:               "ImportedRouteGuardrailUnenforced",
+		Type:               guardrailConditionType,
 		LastTransitionTime: metav1.Now(),
 		ObservedGeneration: mg.Generation,
 	}
@@ -955,23 +1044,41 @@ func guardrailCondition(mg *agentsv1alpha1.ModelGateway, routesRendered bool, un
 	case !routesRendered:
 		cond.Status = metav1.ConditionUnknown
 		cond.Reason = "RoutesNotEvaluated"
-		cond.Message = "the gateway's routes were not reached this tick, so whether any imported route is served without its guardrail is unknown"
-	case len(unenforced) > 0:
+		cond.Message = "the gateway's routes were not reached this tick, so whether any route is served without a guardrail is unknown"
+	case len(unguarded) > 0:
 		cond.Status = metav1.ConditionTrue
-		cond.Reason = "InlineGuardrailNotApplicable"
-		cond.Message = fmt.Sprintf("imported route(s) %s served without an inline guardrail (Bedrock inline guardrails are foundation-model-only); enforcement for imported models requires ApplyGuardrail", strings.Join(unenforced, ", "))
+		cond.Reason = "RoutesUnguarded"
+		cond.Message = unguardedMessage(unguarded)
 	default:
 		cond.Status = metav1.ConditionFalse
-		cond.Reason = "NotApplicable"
-		cond.Message = "no imported route is missing guardrail enforcement"
+		cond.Reason = "AllRoutesGuarded"
+		cond.Message = "every route carries a guardrail on every call it serves"
 	}
 	return cond
+}
+
+// unguardedMessage names the unguarded routes grouped by why, in the order
+// guardrailGaps lists the gaps.
+func unguardedMessage(unguarded []unguardedRoute) string {
+	parts := make([]string, 0, len(guardrailGaps))
+	for _, g := range guardrailGaps {
+		var routes []string
+		for _, u := range unguarded {
+			if u.gap == g.gap {
+				routes = append(routes, u.route)
+			}
+		}
+		if len(routes) > 0 {
+			parts = append(parts, fmt.Sprintf("%s (%s)", strings.Join(routes, ", "), g.text))
+		}
+	}
+	return "served without a guardrail on every call: " + strings.Join(parts, "; ")
 }
 
 // modelGatewayApplyStatus writes the computed phase + endpoint + routes +
 // conditions.
 func (r *ModelGatewayReconciler) modelGatewayApplyStatus(ctx context.Context, mg *agentsv1alpha1.ModelGateway, res gatewayReconcileResult) error {
-	phase, unenforcedGuardrail := res.phase, res.unenforcedGuardrail
+	phase := res.phase
 	mg.Status.Phase = phase
 	mg.Status.Endpoint = res.endpoint
 	// Cleared rather than left stale on a non-Ready pass: a published base URL
@@ -1002,14 +1109,14 @@ func (r *ModelGatewayReconciler) modelGatewayApplyStatus(ctx context.Context, mg
 	// and message carry Envoy Gateway's own account of why.
 	upsertCondition(&mg.Status.Conditions, dataPlaneCondition(mg, res))
 
-	// Surface imported routes whose configured guardrail can't attach inline, so
-	// an unguarded imported route is visible rather than silent. True = at least
-	// one imported route is served without its guardrail; enforcement via
-	// ApplyGuardrail is a tracked follow-up.
+	// Surface every route served without a guardrail on every call, so an
+	// unguarded route is visible rather than silent: an imported route, a
+	// route no guardrail resolves for, and a route whose chat calls go through
+	// Converse, which the guardrail headers do not reach.
 	//
 	// False on this condition is a positive safety claim — it says every
-	// imported route carries its guardrail — and the value that produces it is
-	// an empty list. An empty list is also what every path that returns before
+	// route carries a guardrail on every call — and the value that produces it
+	// is an empty list. An empty list is also what every path that returns before
 	// the routes are walked leaves behind: no Platform, a Platform not yet
 	// Ready, the Gateway-API CRDs absent. Reporting False there would answer a
 	// question about guardrails from a reconcile that never reached one, which
@@ -1018,7 +1125,7 @@ func (r *ModelGatewayReconciler) modelGatewayApplyStatus(ctx context.Context, mg
 	// Unknown is what separates them, in the shape burnRateCondition uses for an
 	// absent signal: it is not a claim about the routes, it is the absence of
 	// one.
-	upsertCondition(&mg.Status.Conditions, guardrailCondition(mg, res.routesRendered(), unenforcedGuardrail))
+	upsertCondition(&mg.Status.Conditions, guardrailCondition(mg, res.routesRendered(), res.unguarded))
 
 	return r.Status().Update(ctx, mg)
 }

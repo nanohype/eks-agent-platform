@@ -28,9 +28,9 @@ import (
 
 // A condition whose Type names a PROBLEM reads differently from one that names a
 // step. "RoutesReconciled=False" says the work is not done, which is true on
-// every path that returns early. "ImportedRouteGuardrailUnenforced=False" says
-// the routes were walked and none of them is unguarded — and the value that
-// produces it, an empty list, is also what an early return leaves behind.
+// every path that returns early. "GuardrailUnenforced=False" says the routes
+// were walked and none of them is unguarded — and the value that produces it,
+// an empty list, is also what an early return leaves behind.
 //
 // So the problem-named conditions are the ones that can answer a question from
 // an evaluation that never ran, and they are the class this enumerates. The
@@ -58,12 +58,12 @@ import (
 // False is a claim that it was looked for and not found. Each maps to how it
 // avoids making that claim without looking.
 var problemNamedConditions = map[string]string{
-	"BurnRateBreach":                   "Unknown/SignalUnavailable when the burn rate could not be read",
-	"RolloutHeld":                      "Unknown/PlatformNotFound when the platformRef does not resolve, and Unknown/AppProjectAbsent when the hold's effect is unverifiable",
-	"ImportedRouteGuardrailUnenforced": "Unknown/RoutesNotEvaluated on every path that returns before the routes are walked",
-	"Suspended":                        "Unknown/SuspensionUnreadable when no IAM client is wired, so the role's tag was not read",
-	"TenantBudgetExceeded":             "Unknown/SpendIncomplete when a platform's spend leg could not be read; a declared absence of a cap is False/NoAggregateCap, which is an answer",
-	"KillSwitchUnrouted":               alwaysEvaluated,
+	"BurnRateBreach":       "Unknown/SignalUnavailable when the burn rate could not be read",
+	"RolloutHeld":          "Unknown/PlatformNotFound when the platformRef does not resolve, and Unknown/AppProjectAbsent when the hold's effect is unverifiable",
+	"GuardrailUnenforced":  "Unknown/RoutesNotEvaluated on every path that returns before the routes are walked",
+	"Suspended":            "Unknown/SuspensionUnreadable when no IAM client is wired, so the role's tag was not read",
+	"TenantBudgetExceeded": "Unknown/SpendIncomplete when a platform's spend leg could not be read; a declared absence of a cap is False/NoAggregateCap, which is an answer",
+	"KillSwitchUnrouted":   alwaysEvaluated,
 }
 
 // alwaysEvaluated marks a condition that cannot be written without its
@@ -152,7 +152,7 @@ func TestTheGuardrailConditionSeparatesUnevaluatedFromClean(t *testing.T) {
 		reason string
 	}{
 		{
-			// Every not-ready return leaves the unenforced list nil: no Platform,
+			// Every not-ready return leaves the unguarded list nil: no Platform,
 			// a Platform not yet Ready, the Gateway-API CRDs absent.
 			name:   "a pass that never reached the routes says so",
 			result: gatewayReconcileResult{phase: phasePending},
@@ -163,13 +163,13 @@ func TestTheGuardrailConditionSeparatesUnevaluatedFromClean(t *testing.T) {
 			name:   "routes walked and all guarded is a finding, not a default",
 			result: gatewayReconcileResult{phase: phaseReady},
 			status: metav1.ConditionFalse,
-			reason: "NotApplicable",
+			reason: "AllRoutesGuarded",
 		},
 		{
-			name:   "an unguarded imported route is named",
-			result: gatewayReconcileResult{phase: phaseReady, unenforcedGuardrail: []string{"imported-a"}},
+			name:   "an unguarded route is named",
+			result: gatewayReconcileResult{phase: phaseReady, unguarded: []unguardedRoute{{route: "imported-a", gap: gapImportedModel}}},
 			status: metav1.ConditionTrue,
-			reason: "InlineGuardrailNotApplicable",
+			reason: "RoutesUnguarded",
 		},
 	}
 
@@ -185,12 +185,12 @@ func TestTheGuardrailConditionSeparatesUnevaluatedFromClean(t *testing.T) {
 			}
 			var got *metav1.Condition
 			for i := range mg.Status.Conditions {
-				if mg.Status.Conditions[i].Type == "ImportedRouteGuardrailUnenforced" {
+				if mg.Status.Conditions[i].Type == guardrailConditionType {
 					got = &mg.Status.Conditions[i]
 				}
 			}
 			if got == nil {
-				t.Fatal("no ImportedRouteGuardrailUnenforced condition was written")
+				t.Fatal("no GuardrailUnenforced condition was written")
 			}
 			if got.Status != tc.status {
 				t.Errorf("status = %s, want %s (reason %q, message %q)", got.Status, tc.status, got.Reason, got.Message)

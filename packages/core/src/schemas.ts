@@ -246,6 +246,17 @@ export type ModelSource = z.infer<typeof ModelSource>;
 export const RouteAPI = z.enum(['Anthropic', 'OpenAI']);
 export type RouteAPI = z.infer<typeof RouteAPI>;
 
+/**
+ * GuardrailRef mirrors the Go `GuardrailRef`: a Bedrock guardrail's identifier
+ * (its id or ARN) and the numbered version a model call applies. The CRD
+ * refuses the working draft, so the version is always a number.
+ */
+export const GuardrailRef = z.object({
+  name: z.string(),
+  version: z.number().int().min(1).max(99999999),
+});
+export type GuardrailRef = z.infer<typeof GuardrailRef>;
+
 export const ModelRouteSpec = z.object({
   name: z.string(),
   // Defaults to foundation, so a route that omits it stays a foundation route.
@@ -262,7 +273,7 @@ export const ModelRouteSpec = z.object({
   // describe. Read the resolved value from `status.routes[]`, not from here.
   api: RouteAPI.optional(),
   rateLimit: z.number().int().positive().optional(),
-  guardrailRef: z.object({ name: z.string() }).optional(),
+  guardrailRef: GuardrailRef.optional(),
 });
 export type ModelRouteSpec = z.infer<typeof ModelRouteSpec>;
 
@@ -300,7 +311,7 @@ export type PlatformResource = z.infer<typeof PlatformResource>;
 export const ModelGatewaySpec = z.object({
   platformRef: z.object({ name: z.string() }),
   routes: z.array(ModelRouteSpec),
-  defaultGuardrailRef: z.object({ name: z.string() }).optional(),
+  defaultGuardrailRef: GuardrailRef.optional(),
 });
 export type ModelGatewaySpec = z.infer<typeof ModelGatewaySpec>;
 

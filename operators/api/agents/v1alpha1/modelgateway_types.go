@@ -22,9 +22,29 @@ type ModelGatewaySpec struct {
 	// +kubebuilder:validation:MinItems=1
 	Routes []ModelRouteSpec `json:"routes"`
 
-	// DefaultGuardrailRef applies when a Route does not specify its own.
+	// DefaultGuardrailRef applies to every route that does not set its own
+	// guardrailRef. A route with neither falls back to the cluster's baseline
+	// guardrail, when the cluster publishes one.
 	// +optional
-	DefaultGuardrailRef *commonv1alpha1.LocalRef `json:"defaultGuardrailRef,omitempty"`
+	DefaultGuardrailRef *GuardrailRef `json:"defaultGuardrailRef,omitempty"`
+}
+
+// GuardrailRef names a Bedrock guardrail and the numbered version a model call
+// applies.
+type GuardrailRef struct {
+	// Name is the guardrail's identifier as Bedrock's guardrailIdentifier takes
+	// it: the guardrail's id, or its ARN.
+	// +kubebuilder:validation:MaxLength=2048
+	// +kubebuilder:validation:Pattern=`^(([a-z0-9]+)|(arn:aws(-[^:]+)?:bedrock:[a-z0-9-]{1,20}:[0-9]{12}:guardrail/[a-z0-9]+))$`
+	Name string `json:"name"`
+
+	// Version is the guardrail's numbered version. A numbered version is an
+	// immutable snapshot of the guardrail. The working draft is not accepted:
+	// it changes every time the guardrail is edited, so a route pinned to it
+	// would apply whatever the guardrail was last edited to.
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=99999999
+	Version int32 `json:"version"`
 }
 
 // ModelSource discriminates how a route sources its model — the same
@@ -132,15 +152,17 @@ type ModelRouteSpec struct {
 	// +optional
 	RateLimit int32 `json:"rateLimit,omitempty"`
 
-	// GuardrailRef overrides the gateway's default guardrail. On a foundation
-	// route the guardrail attaches as request headers the caller cannot
-	// override. On an imported
-	// route an inline guardrail is not applicable (Bedrock inline guardrails are
-	// foundation-model-only), so the route is served without one and the gateway
-	// surfaces an ImportedRouteGuardrailUnenforced condition — enforcement via
-	// ApplyGuardrail is a tracked follow-up.
+	// GuardrailRef overrides the gateway's default guardrail. The gateway sets
+	// it as the guardrail headers Bedrock's InvokeModel reads, overwriting any
+	// the caller sent. Those headers reach every call on an anthropic-family
+	// foundation route, and the InvokeModel calls, such as embeddings, on any
+	// other foundation route. That route's chat calls go through Converse,
+	// which reads a guardrail only from the request body, so they run without
+	// it. An imported route carries none, because Bedrock applies an inline
+	// guardrail to foundation models only. The GuardrailUnenforced condition
+	// names every route served without a guardrail on every call.
 	// +optional
-	GuardrailRef *commonv1alpha1.LocalRef `json:"guardrailRef,omitempty"`
+	GuardrailRef *GuardrailRef `json:"guardrailRef,omitempty"`
 }
 
 // RouteStatus is the published client contract for one route: what to call it
@@ -219,17 +241,22 @@ type ModelGatewayStatus struct {
 	//	                                  EnvoyPodsUnreadable means the Envoy pods
 	//	                                  could not be read, Unknown/NotRendered
 	//	                                  means no Gateway was applied
-	//	ImportedRouteGuardrailUnenforced  whether any imported route is served
-	//	                                  without its guardrail
+	//	GuardrailUnenforced               whether any route is served without a
+	//	                                  guardrail on every call: an imported
+	//	                                  route, a route no guardrail resolves
+	//	                                  for, a route whose guardrail names no
+	//	                                  numbered version, or a route whose chat
+	//	                                  calls go through Converse, which the
+	//	                                  guardrail headers do not reach
 	//
 	// Endpoint and Routes are published only while DataPlaneProgrammed is True.
 	//
 	// The last is three-valued, and the three are three different sentences.
-	// True names the routes. False says the routes were walked and none of them
-	// is unguarded. Unknown says the walk did not happen — which is every pass
-	// that returns before the routes are reached — so a reader deciding whether
-	// to point sensitive traffic at an imported route must treat Unknown as an
-	// unanswered question rather than as an absence of findings.
+	// True names the routes and why each is unguarded. False says the routes
+	// were walked and none of them is. Unknown says the walk did not happen —
+	// which is every pass that returns before the routes are reached — so a
+	// reader deciding whether to point sensitive traffic at a route must treat
+	// Unknown as an unanswered question rather than as an absence of findings.
 	// +optional
 	// +listType=map
 	// +listMapKey=type

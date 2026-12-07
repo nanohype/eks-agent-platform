@@ -42,6 +42,11 @@ Published to SSM under `/eks-agent-platform/<cluster_name>/bedrock/`:
 
 - `baseline_guardrail_id`, `baseline_guardrail_version` — when the baseline is enabled
 
+The version is a numbered `aws_bedrock_guardrail_version`, never the guardrail's working draft,
+which changes every time the guardrail is edited. A change to what the guardrail filters or
+answers with publishes a new version, and the version before it stays, so a gateway still
+naming it keeps working until the operator reads the new one.
+
 A guardrail is a named resource, so an account holds many and each cluster gets its own.
 That is the whole reason anything here is per-cluster.
 
@@ -50,7 +55,8 @@ That is the whole reason anything here is per-cluster.
 - The operator reads `baseline_guardrail_id` and `baseline_guardrail_version` as the default when
   a `ModelGateway` route (and its `defaultGuardrailRef`) doesn't specify one. The version is
   load-bearing: an invocation pins a guardrail version, so publishing the id alone leaves the
-  consumer unable to name what it is applying
+  consumer unable to name what it is applying. The operator refuses a version that is not a
+  number and names the routes left without a guardrail on the `GuardrailUnenforced` condition
 
 ## Invocation logging is not here
 

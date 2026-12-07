@@ -28,11 +28,12 @@ import (
 // Gateway reports that Gateway Programmed and every Ready, non-terminating Envoy
 // pod of it carries a ready ai-gateway-extproc container — the sidecar that
 // signs for Bedrock, which Envoy AI Gateway injects at pod creation and so is
-// missing from the first pod of every new Gateway. It attaches Bedrock
-// Guardrails per route (per-route ref →
-// gateway default → cluster baseline from SSM) as request headers the caller
-// cannot override, and resolves cross-region inference profiles into the
-// route's upstream model id. Bedrock-side guardrails are managed by
+// missing from the first pod of every new Gateway. It attaches a Bedrock
+// guardrail per route (per-route ref → gateway default → cluster baseline from
+// SSM) as the InvokeModel request headers the caller cannot override, reports
+// every route served without a guardrail on every call on the
+// GuardrailUnenforced condition, and resolves cross-region inference profiles
+// into the route's upstream model id. Bedrock-side guardrails are managed by
 // terraform/components/bedrock; the operator only references the IDs it gets
 // from SSM.
 type ModelGatewayReconciler struct {
