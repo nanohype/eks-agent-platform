@@ -41,6 +41,11 @@ WHAT IT DOES
     B. SHELL — for every script declaring a POSIX shell, flags bash-only
        constructs. A bashism here is a runtime failure in a container no test
        instantiates.
+    C. PSA VERSION — renders the chart again with evalRuntime.podSecurity.version
+       set, and asserts the eval namespace names that version on its enforce,
+       audit and warn labels alike, and that the default render names none. A
+       version on one label and not the others admits pods by one release's
+       profile while reporting violations by another's.
 
 WHAT IT DOES NOT COVER, DELIBERATELY
     Argo injects `init` and `wait` containers into every workflow pod, and their
@@ -72,6 +77,10 @@ except ImportError:
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 CHART = REPO_ROOT / "charts" / "operator"
 PSA_ENFORCE_LABEL = "pod-security.kubernetes.io/enforce"
+PSA_MODES = ("enforce", "audit", "warn")
+# A schema-valid version for the pinned render. It is a probe of the template,
+# not a pin of the cluster: the version a cluster runs is the catalog's value.
+PSA_VERSION_PROBE = "v1.0"
 
 # The restricted profile's container-level requirements, as (path, predicate,
 # human description). Only `restricted` is modelled: it is what the namespace
@@ -105,11 +114,11 @@ BASHISMS = [
 POSIX_SHELLS = ("/bin/sh", "sh", "/usr/bin/sh")
 
 
-def render() -> list[dict]:
+def render(*extra: str) -> list[dict]:
     proc = subprocess.run(
         ["helm", "template", "op", str(CHART),
          "--set", "evalRuntime.enabled=true",
-         "--set", "evalRuntime.evalReportsBucket=ci-gate-bucket"],
+         "--set", "evalRuntime.evalReportsBucket=ci-gate-bucket", *extra],
         capture_output=True, text=True,
     )
     if proc.returncode != 0:
@@ -260,11 +269,42 @@ def check_shell(docs: list[dict]) -> bool:
     return ok
 
 
+def eval_namespace_labels(docs: list[dict]) -> dict | None:
+    """The labels of the namespace the WorkflowTemplate lands in, or None."""
+    wft = next((d for d in docs if d["kind"] == "WorkflowTemplate"), None)
+    if wft is None:
+        return None
+    ns_name = wft["metadata"].get("namespace")
+    ns = next((d for d in docs if d["kind"] == "Namespace" and d["metadata"]["name"] == ns_name), None)
+    return None if ns is None else (ns["metadata"].get("labels") or {})
+
+
+def check_psa_version(default_docs: list[dict], pinned_docs: list[dict]) -> bool:
+    print("── Pod Security Admission version ──")
+    ok = True
+    for name, docs, want in (("default", default_docs, None), ("pinned", pinned_docs, PSA_VERSION_PROBE)):
+        labels = eval_namespace_labels(docs)
+        if labels is None:
+            print(f"  FAIL  the {name} render has no eval namespace to read")
+            ok = False
+            continue
+        got = {mode: labels.get(f"pod-security.kubernetes.io/{mode}-version") for mode in PSA_MODES}
+        bad = {mode: v for mode, v in got.items() if v != want}
+        if bad:
+            print(f"  FAIL  {name} render: expected every {'/'.join(PSA_MODES)}-version "
+                  f"label to be {want!r}, got {got}")
+            ok = False
+        else:
+            print(f"  {name} render: {'/'.join(PSA_MODES)}-version all {want!r}")
+    return ok
+
+
 def main() -> int:
     require_binary("helm", "render the chart holding the eval workflow")
 
     docs = render()
-    results = [check_psa(docs), check_shell(docs)]
+    pinned = render("--set", f"evalRuntime.podSecurity.version={PSA_VERSION_PROBE}")
+    results = [check_psa(docs), check_shell(docs), check_psa_version(docs, pinned)]
     if all(results):
         print("Eval workflow gate PASSED.")
         return 0

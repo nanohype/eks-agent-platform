@@ -382,6 +382,16 @@
         "createNamespace": {
           "type": "boolean"
         },
+        "podSecurity": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "version": {
+              "type": "string",
+              "pattern": "^(latest|v1\\.[0-9]+)?$"
+            }
+          }
+        },
         "namespace": {
           "type": "string"
         },
