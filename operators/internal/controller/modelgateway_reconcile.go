@@ -10,6 +10,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -311,32 +312,52 @@ func refGuardrail(ref *agentsv1alpha1.GuardrailRef) guardrail {
 	return guardrail{id: ref.Name, version: strconv.FormatInt(int64(ref.Version), 10)}
 }
 
+// numberedVersion matches a guardrail version Bedrock numbers, the same range
+// the CRD holds a ref's version to. Anything else is the guardrail's working
+// draft, which changes every time the guardrail is edited, or no version at all.
+var numberedVersion = regexp.MustCompile(`^[1-9][0-9]{0,7}$`)
+
 // resolveGuardrail picks the guardrail for a route: the route's own ref wins,
-// then the gateway default, then the cluster baseline resolved from SSM. ok is
-// false when none of the three names a complete guardrail, an identifier with
-// its version.
-func resolveGuardrail(mg *agentsv1alpha1.ModelGateway, route agentsv1alpha1.ModelRouteSpec, baseline guardrail) (g guardrail, ok bool) {
+// then the gateway default, then the cluster baseline resolved from SSM, and
+// the route applies the first of the three that is set. The gap is gapNone
+// when that guardrail can be applied, gapNoGuardrail when none of the three is
+// set, and gapUnversioned when the one that is set names no numbered version:
+// the cluster baseline published as its draft, or a ref stored without a
+// version. That one is not applied, and the route does not fall back to
+// another in its place.
+func resolveGuardrail(mg *agentsv1alpha1.ModelGateway, route agentsv1alpha1.ModelRouteSpec, baseline guardrail) (guardrail, guardrailGap) {
+	var g guardrail
 	switch {
 	case route.GuardrailRef != nil:
-		return refGuardrail(route.GuardrailRef), true
+		g = refGuardrail(route.GuardrailRef)
 	case mg.Spec.DefaultGuardrailRef != nil:
-		return refGuardrail(mg.Spec.DefaultGuardrailRef), true
-	case baseline.id != "" && baseline.version != "":
-		return baseline, true
+		g = refGuardrail(mg.Spec.DefaultGuardrailRef)
+	case baseline.id != "":
+		g = baseline
+	default:
+		return guardrail{}, gapNoGuardrail
 	}
-	return guardrail{}, false
+	if !numberedVersion.MatchString(g.version) {
+		return guardrail{}, gapUnversioned
+	}
+	return g, gapNone
 }
 
 // guardrailGap is why a route is served without a guardrail on every call.
 type guardrailGap int
 
 const (
+	// gapNone: the route carries a guardrail on every call.
+	gapNone guardrailGap = iota
 	// gapImportedModel: Bedrock applies an inline guardrail to foundation
 	// models only, so an imported route carries none.
-	gapImportedModel guardrailGap = iota
+	gapImportedModel
 	// gapNoGuardrail: the route names no guardrail, the gateway sets no
 	// default, and the cluster publishes no baseline.
 	gapNoGuardrail
+	// gapUnversioned: the guardrail the route resolves to names no numbered
+	// version, so it is not applied.
+	gapUnversioned
 	// gapConverse: the route's chat calls go through Converse, which reads a
 	// guardrail from the request body and not from the headers the gateway
 	// sets. Its InvokeModel calls, such as embeddings, do carry the guardrail.
@@ -351,6 +372,7 @@ var guardrailGaps = []struct {
 }{
 	{gapImportedModel, "an imported model: Bedrock applies an inline guardrail to foundation models only, so enforcing one needs ApplyGuardrail"},
 	{gapNoGuardrail, "no guardrail resolved: no route or gateway guardrailRef, and no cluster baseline"},
+	{gapUnversioned, "its guardrail names no numbered version (the cluster baseline published as its draft, or a ref stored without a version), so none is applied"},
 	{gapConverse, "chat calls go through Converse, which reads a guardrail only from the request body, so only InvokeModel calls such as embeddings carry the headers the gateway sets"},
 }
 
@@ -577,12 +599,12 @@ func (r *ModelGatewayReconciler) ensureGatewayResources(ctx context.Context, mg 
 			"name":              routeName,
 			"modelNameOverride": effectiveModelID(route),
 		}
-		g, resolved := resolveGuardrail(mg, route, baseline)
+		g, gap := resolveGuardrail(mg, route, baseline)
 		switch {
 		case route.ModelSource == agentsv1alpha1.ModelSourceImported:
 			unguarded = append(unguarded, unguardedRoute{route: route.Name, gap: gapImportedModel})
-		case !resolved:
-			unguarded = append(unguarded, unguardedRoute{route: route.Name, gap: gapNoGuardrail})
+		case gap != gapNone:
+			unguarded = append(unguarded, unguardedRoute{route: route.Name, gap: gap})
 		default:
 			// `set` overwrites, so a caller that sends its own guardrail headers
 			// has them replaced rather than honoured.

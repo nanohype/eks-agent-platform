@@ -244,9 +244,10 @@ type ModelGatewayStatus struct {
 	//	GuardrailUnenforced               whether any route is served without a
 	//	                                  guardrail on every call: an imported
 	//	                                  route, a route no guardrail resolves
-	//	                                  for, or a route whose chat calls go
-	//	                                  through Converse, which the guardrail
-	//	                                  headers do not reach
+	//	                                  for, a route whose guardrail names no
+	//	                                  numbered version, or a route whose chat
+	//	                                  calls go through Converse, which the
+	//	                                  guardrail headers do not reach
 	//
 	// Endpoint and Routes are published only while DataPlaneProgrammed is True.
 	//

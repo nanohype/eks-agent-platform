@@ -26,6 +26,22 @@ mock_provider "aws" {
       region = "us-west-2"
     }
   }
+
+  # The guardrail's own version is its working draft, as it is on a real apply, so a
+  # publish that read it would carry DRAFT and fail the numbered-version assertion.
+  mock_resource "aws_bedrock_guardrail" {
+    defaults = {
+      guardrail_arn = "arn:aws:bedrock:us-west-2:123456789012:guardrail/mockbaseline"
+      guardrail_id  = "mockbaseline"
+      version       = "DRAFT"
+    }
+  }
+
+  mock_resource "aws_bedrock_guardrail_version" {
+    defaults = {
+      version = "1"
+    }
+  }
 }
 
 variables {
@@ -75,9 +91,24 @@ run "the_guardrail_handles_land_on_the_keys_the_operator_decodes" {
   assert {
     condition = alltrue([
       one(aws_ssm_parameter.baseline_guardrail_id).value == one(aws_bedrock_guardrail.baseline).guardrail_id,
-      one(aws_ssm_parameter.baseline_guardrail_version).value == one(aws_bedrock_guardrail.baseline).version,
+      one(aws_ssm_parameter.baseline_guardrail_version).value == one(aws_bedrock_guardrail_version.baseline).version,
+      one(aws_bedrock_guardrail_version.baseline).guardrail_arn == one(aws_bedrock_guardrail.baseline).guardrail_arn,
     ])
-    error_message = "each published handle must carry the created guardrail's own id and version — a value from any other source names something that may not exist, and it fails on the invocation rather than on the apply"
+    error_message = "each published handle must carry the created guardrail's own id and a version cut from it — a value from any other source names something that may not exist, and it fails on the invocation rather than on the apply"
+  }
+
+  # A numbered version, never the draft. The draft changes every time the guardrail is
+  # edited, so a call naming it applies whatever the guardrail was last edited to, and
+  # the operator refuses a version that is not a number, leaving every route on the
+  # baseline without a guardrail.
+  assert {
+    condition     = can(regex("^[1-9][0-9]{0,7}$", one(aws_ssm_parameter.baseline_guardrail_version).value))
+    error_message = "the published version must be a numbered guardrail version, not the guardrail's working draft"
+  }
+
+  assert {
+    condition     = one(aws_bedrock_guardrail_version.baseline).skip_destroy
+    error_message = "a superseded version must stay, so a gateway still naming it keeps working until the operator reads the new one"
   }
 }
 
@@ -93,8 +124,8 @@ run "a_region_without_guardrails_publishes_nothing_rather_than_blanks" {
   }
 
   assert {
-    condition     = length(aws_bedrock_guardrail.baseline) == 0
-    error_message = "the guardrail must be absent when the toggle is off"
+    condition     = length(aws_bedrock_guardrail.baseline) == 0 && length(aws_bedrock_guardrail_version.baseline) == 0
+    error_message = "the guardrail and its version must be absent when the toggle is off"
   }
 
   assert {

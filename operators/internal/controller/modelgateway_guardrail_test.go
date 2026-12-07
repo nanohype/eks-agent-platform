@@ -19,7 +19,7 @@ import (
 )
 
 // TestResolveGuardrail pins the precedence a route's guardrail resolves by, and
-// that a ref is applied at the numbered version it names.
+// that only a numbered version is ever applied.
 func TestResolveGuardrail(t *testing.T) {
 	baseline := guardrail{id: "baseline", version: "3"}
 	routeRef := &agentsv1alpha1.GuardrailRef{Name: "routegr", Version: 7}
@@ -34,25 +34,60 @@ func TestResolveGuardrail(t *testing.T) {
 		routeRef   *agentsv1alpha1.GuardrailRef
 		baseline   guardrail
 		want       guardrail
-		wantOK     bool
+		wantGap    guardrailGap
 	}{
-		{"the route's own ref wins", gatewayRef, routeRef, baseline, guardrail{id: "routegr", version: "7"}, true},
-		{"then the gateway default", gatewayRef, nil, baseline, guardrail{id: gatewayRef.Name, version: "12"}, true},
-		{"then the cluster baseline", nil, nil, baseline, baseline, true},
-		{"nothing resolves without any of the three", nil, nil, guardrail{}, guardrail{}, false},
-		// A baseline that arrived without its version names nothing a call can
-		// apply, so it resolves nothing rather than an identifier alone.
-		{"a baseline without its version resolves nothing", nil, nil, guardrail{id: "baseline"}, guardrail{}, false},
+		{"the route's own ref wins", gatewayRef, routeRef, baseline, guardrail{id: "routegr", version: "7"}, gapNone},
+		{"then the gateway default", gatewayRef, nil, baseline, guardrail{id: gatewayRef.Name, version: "12"}, gapNone},
+		{"then the cluster baseline", nil, nil, baseline, baseline, gapNone},
+		{"nothing resolves without any of the three", nil, nil, guardrail{}, guardrail{}, gapNoGuardrail},
+		// The draft changes every time the guardrail is edited. A baseline
+		// published as its draft is the one this cluster's bedrock component
+		// carried, so it is held to the same rule as a ref.
+		{"a baseline published as its draft is not applied", nil, nil, guardrail{id: "baseline", version: "DRAFT"}, guardrail{}, gapUnversioned},
+		{"a baseline without its version is not applied", nil, nil, guardrail{id: "baseline"}, guardrail{}, gapUnversioned},
+		// A ModelGateway stored before the CRD required a version decodes with
+		// version 0. The route named a guardrail, so it is reported rather than
+		// handed the gateway default in its place.
+		{"a ref stored without a version is not applied, and nothing stands in", gatewayRef, &agentsv1alpha1.GuardrailRef{Name: "routegr"}, baseline, guardrail{}, gapUnversioned},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			mg := &agentsv1alpha1.ModelGateway{Spec: agentsv1alpha1.ModelGatewaySpec{DefaultGuardrailRef: tc.gatewayRef}}
 			route := agentsv1alpha1.ModelRouteSpec{Name: "r", ModelFamily: "anthropic", ModelID: "m", GuardrailRef: tc.routeRef}
-			got, ok := resolveGuardrail(mg, route, tc.baseline)
-			if got != tc.want || ok != tc.wantOK {
-				t.Errorf("resolveGuardrail = (%+v, %v), want (%+v, %v)", got, ok, tc.want, tc.wantOK)
+			got, gap := resolveGuardrail(mg, route, tc.baseline)
+			if got != tc.want || gap != tc.wantGap {
+				t.Errorf("resolveGuardrail = (%+v, %v), want (%+v, %v)", got, gap, tc.want, tc.wantGap)
 			}
 		})
+	}
+}
+
+// TestModelGatewayDraftBaselineIsNotApplied: a cluster baseline published as
+// its draft is not applied to any route. The routes carry no guardrail headers
+// and are named on the condition, rather than counted as guarded.
+func TestModelGatewayDraftBaselineIsNotApplied(t *testing.T) {
+	s := mgwScheme(t)
+	cl := readyPlatform(t, s)
+	r := &ModelGatewayReconciler{Client: cl, Scheme: s, Region: "us-west-2", GuardrailID: "baseline-gr", GuardrailVersion: "DRAFT"}
+	mg := twoRouteGateway()
+
+	res, err := r.reconcileSelf(context.Background(), mg)
+	if err != nil {
+		t.Fatalf("reconcileSelf: %v", err)
+	}
+	want := []unguardedRoute{{route: "chat", gap: gapUnversioned}, {route: "cheap", gap: gapUnversioned}}
+	if !reflect.DeepEqual(res.unguarded, want) {
+		t.Fatalf("unguarded routes: got %v want %v", res.unguarded, want)
+	}
+	rules := renderedRouteRules(t, cl)
+	for _, route := range []string{"chat", "cheap"} {
+		if got := backendRefHeaders(t, ruleFor(t, rules, route)); len(got) != 0 {
+			t.Errorf("route %s must not carry the draft, got guardrail headers %v", route, got)
+		}
+	}
+	cond := guardrailCondition(mg, res.routesRendered(), res.unguarded)
+	if cond.Status != metav1.ConditionTrue || !strings.HasPrefix(cond.Message, "served without a guardrail on every call: chat, cheap (its guardrail names no numbered version") {
+		t.Errorf("condition: got %s %q", cond.Status, cond.Message)
 	}
 }
 

@@ -15,6 +15,6 @@ output "baseline_guardrail_id" {
 }
 
 output "baseline_guardrail_version" {
-  description = "Version of the baseline Bedrock Guardrail (null when disabled or unsupported in region)"
-  value       = local.enable_guardrail ? aws_bedrock_guardrail.baseline[0].version : null
+  description = "The baseline Bedrock Guardrail's numbered version, which a model call names as guardrailVersion (null when disabled or unsupported in region)"
+  value       = local.enable_guardrail ? aws_bedrock_guardrail_version.baseline[0].version : null
 }

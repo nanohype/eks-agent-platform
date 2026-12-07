@@ -254,16 +254,17 @@ spec:
                   any route is served without a\n\t                                  guardrail
                   on every call: an imported\n\t                                  route,
                   a route no guardrail resolves\n\t                                  for,
-                  or a route whose chat calls go\n\t                                  through
-                  Converse, which the guardrail\n\t                                  headers
-                  do not reach\n\nEndpoint and Routes are published only while DataPlaneProgrammed
-                  is True.\n\nThe last is three-valued, and the three are three different
-                  sentences.\nTrue names the routes and why each is unguarded. False
-                  says the routes\nwere walked and none of them is. Unknown says the
-                  walk did not happen —\nwhich is every pass that returns before the
-                  routes are reached — so a\nreader deciding whether to point sensitive
-                  traffic at a route must treat\nUnknown as an unanswered question
-                  rather than as an absence of findings."
+                  a route whose guardrail names no\n\t                                  numbered
+                  version, or a route whose chat\n\t                                  calls
+                  go through Converse, which the\n\t                                  guardrail
+                  headers do not reach\n\nEndpoint and Routes are published only while
+                  DataPlaneProgrammed is True.\n\nThe last is three-valued, and the
+                  three are three different sentences.\nTrue names the routes and
+                  why each is unguarded. False says the routes\nwere walked and none
+                  of them is. Unknown says the walk did not happen —\nwhich is every
+                  pass that returns before the routes are reached — so a\nreader deciding
+                  whether to point sensitive traffic at a route must treat\nUnknown
+                  as an unanswered question rather than as an absence of findings."
                 items:
                   description: Condition contains details for one aspect of the current
                     state of this API Resource.

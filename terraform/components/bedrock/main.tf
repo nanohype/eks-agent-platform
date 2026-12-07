@@ -134,6 +134,31 @@ resource "aws_ssm_parameter" "baseline_guardrail_id" {
   tags  = local.tags
 }
 
+# A numbered version of the baseline, which is the version the operator applies.
+# The guardrail's own version is its working draft, which changes every time the
+# guardrail is edited, so a call naming it applies whatever the guardrail was last
+# edited to; the operator refuses a version that is not a number. A change to what
+# the guardrail filters, or to what it answers with, publishes a new version. The
+# version before it stays (skip_destroy), so a gateway still naming it keeps
+# working until the operator reads the new one; destroying the guardrail removes
+# them all.
+resource "aws_bedrock_guardrail_version" "baseline" {
+  count = local.enable_guardrail ? 1 : 0
+
+  guardrail_arn = aws_bedrock_guardrail.baseline[count.index].guardrail_arn
+  description   = "Published by the bedrock component"
+  skip_destroy  = true
+
+  lifecycle {
+    replace_triggered_by = [
+      aws_bedrock_guardrail.baseline[count.index].content_policy_config,
+      aws_bedrock_guardrail.baseline[count.index].sensitive_information_policy_config,
+      aws_bedrock_guardrail.baseline[count.index].blocked_input_messaging,
+      aws_bedrock_guardrail.baseline[count.index].blocked_outputs_messaging,
+    ]
+  }
+}
+
 # The version, alongside the id (operatorconfig: bedrock/baseline_guardrail_version).
 # Both, because a guardrail is versioned and the version is what an invocation pins —
 # a consumer holding the id alone cannot name what it is applying. The ModelGateway
@@ -143,6 +168,6 @@ resource "aws_ssm_parameter" "baseline_guardrail_version" {
   count = local.enable_guardrail ? 1 : 0
   name  = "/eks-agent-platform/${var.cluster_name}/bedrock/baseline_guardrail_version"
   type  = "String"
-  value = aws_bedrock_guardrail.baseline[0].version
+  value = aws_bedrock_guardrail_version.baseline[0].version
   tags  = local.tags
 }
