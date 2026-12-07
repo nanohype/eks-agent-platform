@@ -151,7 +151,7 @@ func TestModelGatewayReadyFollowsTheDataPlane(t *testing.T) {
 			if rr := findCondition(mg.Status.Conditions, "RoutesReconciled"); rr == nil || rr.Status != metav1.ConditionTrue {
 				t.Errorf("RoutesReconciled: got %+v want True", rr)
 			}
-			if g := findCondition(mg.Status.Conditions, "ImportedRouteGuardrailUnenforced"); g == nil || g.Status != metav1.ConditionFalse {
+			if g := findCondition(mg.Status.Conditions, guardrailConditionType); g == nil || g.Status == metav1.ConditionUnknown {
 				t.Errorf("the routes were walked, so the guardrail condition is an answer, got %+v", g)
 			}
 		})

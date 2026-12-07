@@ -9,6 +9,7 @@ package controller
 import (
 	"context"
 	"errors"
+	"reflect"
 	"strconv"
 	"testing"
 
@@ -183,7 +184,7 @@ func TestModelGatewayReconcileSelf(t *testing.T) {
 
 	t.Run("ready platform renders the gateway data plane", func(t *testing.T) {
 		cl := readyPlatform(t, s)
-		r := &ModelGatewayReconciler{Client: cl, Scheme: s, Region: "us-west-2"}
+		r := &ModelGatewayReconciler{Client: cl, Scheme: s, Region: "us-west-2", GuardrailID: "baseline-gr", GuardrailVersion: "1"}
 		res, err := r.reconcileSelf(context.Background(), twoRouteGateway())
 		if err != nil {
 			t.Fatalf("reconcileSelf (ready): %v", err)
@@ -209,8 +210,8 @@ func TestModelGatewayReconcileSelf(t *testing.T) {
 		if res.endpoint != want {
 			t.Errorf("endpoint: got %q want %q", res.endpoint, want)
 		}
-		if len(res.unenforcedGuardrail) != 0 {
-			t.Errorf("foundation-only routes must not report unenforced guardrails, got %v", res.unenforcedGuardrail)
+		if len(res.unguarded) != 0 {
+			t.Errorf("anthropic-family routes carrying the baseline must not be reported unguarded, got %v", res.unguarded)
 		}
 	})
 }
@@ -491,13 +492,13 @@ func TestModelGatewayAnthropicRoute(t *testing.T) {
 // TestModelGatewayImportedRoute covers the imported-source path: the ARN is the
 // upstream model, the schema falls back off the Anthropic wire format, no
 // guardrail is attached (Bedrock inline guardrails are foundation-only), the
-// route carries the source as its family label, and a configured guardrail is
-// reported as unenforced rather than dropped silently.
+// route carries the source as its family label, and the route is reported as
+// unguarded rather than served silently without one.
 func TestModelGatewayImportedRoute(t *testing.T) {
 	s := mgwScheme(t)
 	cl := readyPlatform(t, s)
 	// A baseline guardrail is configured cluster-wide; an imported route cannot
-	// carry it, so it must surface as unenforced.
+	// carry it, so it must surface as unguarded.
 	r := &ModelGatewayReconciler{Client: cl, Scheme: s, Region: "us-west-2", GuardrailID: "baseline-gr", GuardrailVersion: "1"}
 
 	const arn = "arn:aws:bedrock:us-west-2:123456789012:imported-model/abc123"
@@ -515,13 +516,13 @@ func TestModelGatewayImportedRoute(t *testing.T) {
 	if err != nil {
 		t.Fatalf("reconcileSelf (imported): %v", err)
 	}
-	// Rendered but not yet programmed: the unenforced route is still reported,
+	// Rendered but not yet programmed: the unguarded route is still reported,
 	// because the routes were walked.
 	if !res.routesRendered() {
 		t.Errorf("phase: got %q want the routes rendered", res.phase)
 	}
-	if len(res.unenforcedGuardrail) != 1 || res.unenforcedGuardrail[0] != "oss" {
-		t.Fatalf("imported route with a baseline guardrail must report unenforced [oss], got %v", res.unenforcedGuardrail)
+	if want := []unguardedRoute{{route: "oss", gap: gapImportedModel}}; !reflect.DeepEqual(res.unguarded, want) {
+		t.Fatalf("an imported route with a baseline guardrail must be reported as an imported model, got %v want %v", res.unguarded, want)
 	}
 
 	be := getRendered(t, cl, aiGatewayGV, "AIServiceBackend", ctrlTestPlatform+"-oss")
@@ -618,10 +619,10 @@ func TestModelGatewayRateLimit(t *testing.T) {
 	}
 }
 
-// TestModelGatewayApplyStatus_UnenforcedGuardrailCondition covers the status
-// surfacing: a non-empty unenforced list flips the ImportedRouteGuardrailUnenforced
-// condition True, an empty one keeps it False.
-func TestModelGatewayApplyStatus_UnenforcedGuardrailCondition(t *testing.T) {
+// TestModelGatewayApplyStatus_GuardrailUnenforcedCondition covers the status
+// surfacing: a non-empty unguarded list flips the GuardrailUnenforced condition
+// True, an empty one keeps it False.
+func TestModelGatewayApplyStatus_GuardrailUnenforcedCondition(t *testing.T) {
 	s := mgwScheme(t)
 	mg := &agentsv1alpha1.ModelGateway{
 		ObjectMeta: metav1.ObjectMeta{Name: "gw", Namespace: ctrlTestNS},
@@ -635,25 +636,26 @@ func TestModelGatewayApplyStatus_UnenforcedGuardrailCondition(t *testing.T) {
 
 	find := func() *metav1.Condition {
 		for i := range mg.Status.Conditions {
-			if mg.Status.Conditions[i].Type == "ImportedRouteGuardrailUnenforced" {
+			if mg.Status.Conditions[i].Type == guardrailConditionType {
 				return &mg.Status.Conditions[i]
 			}
 		}
 		return nil
 	}
 
-	if err := r.modelGatewayApplyStatus(context.Background(), mg, gatewayReconcileResult{phase: phaseReady, endpoint: "http://gw", unenforcedGuardrail: []string{"oss"}}); err != nil {
-		t.Fatalf("applyStatus (unenforced): %v", err)
+	unguarded := []unguardedRoute{{route: "oss", gap: gapImportedModel}}
+	if err := r.modelGatewayApplyStatus(context.Background(), mg, gatewayReconcileResult{phase: phaseReady, endpoint: "http://gw", unguarded: unguarded}); err != nil {
+		t.Fatalf("applyStatus (unguarded): %v", err)
 	}
 	if c := find(); c == nil || c.Status != metav1.ConditionTrue {
-		t.Fatalf("unenforced guardrail must set the condition True, got %v", c)
+		t.Fatalf("an unguarded route must set the condition True, got %v", c)
 	}
 
 	if err := r.modelGatewayApplyStatus(context.Background(), mg, gatewayReconcileResult{phase: phaseReady, endpoint: "http://gw"}); err != nil {
 		t.Fatalf("applyStatus (clear): %v", err)
 	}
 	if c := find(); c == nil || c.Status != metav1.ConditionFalse {
-		t.Fatalf("no unenforced guardrail must set the condition False, got %v", c)
+		t.Fatalf("no unguarded route must set the condition False, got %v", c)
 	}
 }
 
