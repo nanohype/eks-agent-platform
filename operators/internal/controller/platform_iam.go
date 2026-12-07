@@ -321,7 +321,7 @@ func (r *PlatformReconciler) ensureIamRole(ctx context.Context, p *platformv1alp
 		// The group has to exist before the grant scoped to it means anything:
 		// a CreateSchedule into a missing group fails ResourceNotFound, which
 		// the tenant sees and nothing else does.
-		if err := r.ensureScheduleGroup(ctx, p, cfg.Environment); err != nil {
+		if err := r.ensureScheduleGroup(ctx, p, cfg); err != nil {
 			return iamReconcileResult{RoleARN: arn}, err
 		}
 		if err := r.ensureTenantSecretsPolicy(ctx, name, arn, p, cfg); err != nil {
@@ -374,7 +374,7 @@ func (r *PlatformReconciler) ensureIamRole(ctx context.Context, p *platformv1alp
 	if err != nil {
 		return iamReconcileResult{RoleARN: arn}, err
 	}
-	if err := r.ensureScheduleGroup(ctx, p, cfg.Environment); err != nil {
+	if err := r.ensureScheduleGroup(ctx, p, cfg); err != nil {
 		return iamReconcileResult{RoleARN: arn}, err
 	}
 	if err := r.ensureTenantSecretsPolicy(ctx, name, arn, p, cfg); err != nil {

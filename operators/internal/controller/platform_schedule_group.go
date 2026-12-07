@@ -42,7 +42,12 @@ func scheduleGroupName(env string, p *platformv1alpha1.Platform) string {
 // datastore: the isolation boundary is enforced by permission, not by finalizer
 // logic. A group outlives its Platform, which costs nothing — an empty schedule
 // group is not billed.
-func (r *PlatformReconciler) ensureScheduleGroup(ctx context.Context, p *platformv1alpha1.Platform, env string) error {
+//
+// The group's PlatformId tag is the tenant role's: the cluster-qualified
+// platformCostID, which is what the BudgetPolicy reconciler queries the CUR
+// for. A schedule's invocations are billed against the group's tags, so a bare
+// Platform name here would put them under an id no budget reads.
+func (r *PlatformReconciler) ensureScheduleGroup(ctx context.Context, p *platformv1alpha1.Platform, cfg IAMConfig) error {
 	if !hasCapability(p, platformv1alpha1.CapabilityEventBridgeScheduler) {
 		return nil
 	}
@@ -50,7 +55,7 @@ func (r *PlatformReconciler) ensureScheduleGroup(ctx context.Context, p *platfor
 		return nil
 	}
 
-	name := scheduleGroupName(env, p)
+	name := scheduleGroupName(cfg.Environment, p)
 
 	_, err := r.Scheduler.GetScheduleGroup(ctx, &scheduler.GetScheduleGroupInput{Name: aws.String(name)})
 	if err == nil {
@@ -64,9 +69,9 @@ func (r *PlatformReconciler) ensureScheduleGroup(ctx context.Context, p *platfor
 	_, err = r.Scheduler.CreateScheduleGroup(ctx, &scheduler.CreateScheduleGroupInput{
 		Name: aws.String(name),
 		Tags: []schedulertypes.Tag{
-			{Key: aws.String("PlatformId"), Value: aws.String(p.Name)},
-			{Key: aws.String("Environment"), Value: aws.String(env)},
-			{Key: aws.String("ManagedBy"), Value: aws.String("eks-agent-platform")},
+			{Key: aws.String(platformIDTagKey), Value: aws.String(platformCostID(cfg.ClusterName, p.Name))},
+			{Key: aws.String("Environment"), Value: aws.String(cfg.Environment)},
+			{Key: aws.String("ManagedBy"), Value: aws.String(roleManagedBy)},
 		},
 	})
 	if err != nil {
