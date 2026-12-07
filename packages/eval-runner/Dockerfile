@@ -15,7 +15,7 @@
 # Runs on the build host's platform. Its only output is one JavaScript file,
 # the same for every target, so emulating this stage per target platform would
 # only make an arm64 build under QEMU slower.
-FROM --platform=$BUILDPLATFORM node:26-trixie-slim@sha256:5adad64f9a1fca2d51972caa65983634c8a774eb300d72b20f7f2a0f60368072 AS builder
+FROM --platform=$BUILDPLATFORM node:26-trixie-slim@sha256:0266f6c9d930c7e62881a56f737231ea23fc02b0e96703da0784a09032f71389 AS builder
 WORKDIR /src
 
 # pnpm at exactly the version the root package.json's packageManager field
@@ -40,7 +40,7 @@ RUN pnpm --filter "@eks-agent/eval-runner..." build \
     && pnpm --filter @eks-agent/eval-runner bundle
 
 # ── runtime stage: slim node + the OS tools the workflow shells to ──────────
-FROM node:26-trixie-slim@sha256:5adad64f9a1fca2d51972caa65983634c8a774eb300d72b20f7f2a0f60368072 AS runtime
+FROM node:26-trixie-slim@sha256:0266f6c9d930c7e62881a56f737231ea23fc02b0e96703da0784a09032f71389 AS runtime
 
 # Populated per platform by buildx, and declared without a default: a default
 # shadows the per-platform value and cross-builds the wrong architecture.
