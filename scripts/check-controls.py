@@ -726,6 +726,16 @@ CONTROLS = [
         "the YAML is malformed",
         expect_output='securityContext',
     ),
+    Control(
+        gate="check-eval-workflow.py",
+        path="charts/operator/templates/eval-runtime/namespace.yaml",
+        before="    pod-security.kubernetes.io/warn-version: {{ . | quote }}",
+        after="    pod-security.kubernetes.io/warn-version-dropped-by-control: {{ . | quote }}",
+        catches="the eval namespace naming a Pod Security version on some of its enforce, audit and "
+        "warn labels and not the others: admission then enforces one release's restricted profile "
+        "while warning and auditing by another's, and the version value still looks applied",
+        expect_output="warn-version",
+    ),
     # The splice this gate exists for: the score step writing its results
     # parameter, which carries model replies, through a single-quoted echo in
     # its script source.

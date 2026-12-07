@@ -40,6 +40,7 @@ The chart's run RBAC is the Kubernetes half, and it is shared by every Platform'
 
 - `evalRuntime.namespace` — must equal the `runner_namespace` that `terraform/components/eval-runtime` publishes to SSM: the operator submits runs and creates each Platform's eval ServiceAccount in the namespace it reads there, and this chart installs the WorkflowTemplate and the run RBAC in this one
 - `evalRuntime.evalReportsBucket` — S3 bucket for eval reports (terraform output, injected per-cluster)
+- `evalRuntime.podSecurity.version` — the Pod Security admission version, such as `v1.36`, that the namespace's enforce, audit and warn labels name. Empty leaves them unversioned, which admission reads as `latest`. Read only when the chart creates the namespace
 - `evalRuntime.rollouts.enabled` — the AnalysisTemplate; **off by default** (needs the Argo Rollouts CRD)
 
 ### operator SLO — not in this chart

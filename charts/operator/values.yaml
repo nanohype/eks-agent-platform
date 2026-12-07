@@ -212,6 +212,12 @@ evalRuntime:
   enabled: true
   # Create the eval-runner namespace. Disable if it is provisioned elsewhere.
   createNamespace: true
+  # The Pod Security admission version the namespace's enforce, audit and warn
+  # labels name, such as v1.36. Empty leaves them unversioned, which admission
+  # reads as latest: the restricted profile then moves with the cluster's
+  # Kubernetes release. Read only when the chart creates the namespace.
+  podSecurity:
+    version: ""
   # Must equal the runner_namespace terraform/components/eval-runtime publishes
   # to SSM: the operator submits runs and creates each Platform's eval
   # ServiceAccount in the namespace it reads there, and this chart installs the
