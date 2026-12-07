@@ -26,12 +26,17 @@ func schedulerPlatform(name string, caps ...platformv1alpha1.Capability) *platfo
 	return platformWithCapabilities(name, caps...)
 }
 
+// scheduleGroupCfg is the operator configuration the schedule-group tests
+// reconcile under: the environment names the group, and the cluster qualifies
+// the PlatformId tag.
+var scheduleGroupCfg = IAMConfig{Environment: "development", ClusterName: "dev-analytics"}
+
 func TestEnsureScheduleGroup_CreatesTheTenantsGroupWhenAbsent(t *testing.T) {
 	f := awsfake.NewScheduler()
 	r := &PlatformReconciler{Scheduler: f}
 
 	p := schedulerPlatform("incident-response", platformv1alpha1.CapabilityEventBridgeScheduler)
-	if err := r.ensureScheduleGroup(context.Background(), p, "development"); err != nil {
+	if err := r.ensureScheduleGroup(context.Background(), p, scheduleGroupCfg); err != nil {
 		t.Fatalf("ensureScheduleGroup: %v", err)
 	}
 
@@ -50,8 +55,20 @@ func TestEnsureScheduleGroup_CreatesTheTenantsGroupWhenAbsent(t *testing.T) {
 	for _, tg := range f.Tags[want] {
 		byKey[aws.ToString(tg.Key)] = aws.ToString(tg.Value)
 	}
-	if byKey["PlatformId"] != "incident-response" || byKey["Environment"] != "development" {
+	if byKey["PlatformId"] != "dev-analytics-incident-response" || byKey["Environment"] != "development" || byKey["ManagedBy"] != roleManagedBy {
 		t.Errorf("group tags do not attribute it to the tenant: %v", byKey)
+	}
+	// The BudgetPolicy reconciler groups the CUR by the tenant role's PlatformId,
+	// so the group's must be the same value or its invocations land under an id
+	// no budget reads.
+	roleID := ""
+	for _, tg := range tenantRoleTags(p, scheduleGroupCfg) {
+		if aws.ToString(tg.Key) == platformIDTagKey {
+			roleID = aws.ToString(tg.Value)
+		}
+	}
+	if roleID == "" || roleID != byKey["PlatformId"] {
+		t.Errorf("group PlatformId %q, tenant role PlatformId %q: cost attribution splits the tenant", byKey["PlatformId"], roleID)
 	}
 }
 
@@ -61,7 +78,7 @@ func TestEnsureScheduleGroup_IsIdempotent(t *testing.T) {
 
 	p := schedulerPlatform("incident-response", platformv1alpha1.CapabilityEventBridgeScheduler)
 	for i := 0; i < 3; i++ {
-		if err := r.ensureScheduleGroup(context.Background(), p, "development"); err != nil {
+		if err := r.ensureScheduleGroup(context.Background(), p, scheduleGroupCfg); err != nil {
 			t.Fatalf("reconcile %d: %v", i, err)
 		}
 	}
@@ -79,7 +96,7 @@ func TestEnsureScheduleGroup_SkipsPlatformsWithoutTheCapability(t *testing.T) {
 		schedulerPlatform("ses-only", platformv1alpha1.CapabilitySES),
 		schedulerPlatform("bare"),
 	} {
-		if err := r.ensureScheduleGroup(context.Background(), p, "development"); err != nil {
+		if err := r.ensureScheduleGroup(context.Background(), p, scheduleGroupCfg); err != nil {
 			t.Fatalf("%s: %v", p.Name, err)
 		}
 	}
@@ -91,7 +108,7 @@ func TestEnsureScheduleGroup_SkipsPlatformsWithoutTheCapability(t *testing.T) {
 func TestEnsureScheduleGroup_NoClientIsNotAnError(t *testing.T) {
 	r := &PlatformReconciler{}
 	p := schedulerPlatform("incident-response", platformv1alpha1.CapabilityEventBridgeScheduler)
-	if err := r.ensureScheduleGroup(context.Background(), p, "development"); err != nil {
+	if err := r.ensureScheduleGroup(context.Background(), p, scheduleGroupCfg); err != nil {
 		t.Errorf("an unwired client must no-op, matching every other client on the reconciler: %v", err)
 	}
 }
@@ -106,7 +123,7 @@ func TestEnsureScheduleGroup_ConflictIsSuccess(t *testing.T) {
 	r := &PlatformReconciler{Scheduler: f}
 
 	p := schedulerPlatform("incident-response", platformv1alpha1.CapabilityEventBridgeScheduler)
-	if err := r.ensureScheduleGroup(context.Background(), p, "development"); err != nil {
+	if err := r.ensureScheduleGroup(context.Background(), p, scheduleGroupCfg); err != nil {
 		t.Errorf("a create conflict means the group exists, which is the postcondition: %v", err)
 	}
 }
@@ -119,7 +136,7 @@ func TestEnsureScheduleGroup_RealFailuresSurface(t *testing.T) {
 		f := awsfake.NewScheduler()
 		f.GetErr = errors.New("AccessDeniedException: not authorized to GetScheduleGroup")
 		r := &PlatformReconciler{Scheduler: f}
-		if err := r.ensureScheduleGroup(context.Background(), schedulerPlatform("ir", platformv1alpha1.CapabilityEventBridgeScheduler), "development"); err == nil {
+		if err := r.ensureScheduleGroup(context.Background(), schedulerPlatform("ir", platformv1alpha1.CapabilityEventBridgeScheduler), scheduleGroupCfg); err == nil {
 			t.Error("a denied GetScheduleGroup must fail the reconcile, not be read as absent")
 		}
 	})
@@ -127,7 +144,7 @@ func TestEnsureScheduleGroup_RealFailuresSurface(t *testing.T) {
 		f := awsfake.NewScheduler()
 		f.CreateErr = errors.New("AccessDeniedException: not authorized to CreateScheduleGroup")
 		r := &PlatformReconciler{Scheduler: f}
-		if err := r.ensureScheduleGroup(context.Background(), schedulerPlatform("ir", platformv1alpha1.CapabilityEventBridgeScheduler), "development"); err == nil {
+		if err := r.ensureScheduleGroup(context.Background(), schedulerPlatform("ir", platformv1alpha1.CapabilityEventBridgeScheduler), scheduleGroupCfg); err == nil {
 			t.Error("a denied CreateScheduleGroup must fail the reconcile")
 		}
 	})
