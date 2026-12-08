@@ -4,7 +4,7 @@ This repo uses [changesets](https://github.com/changesets/changesets) to manage 
 
 ## When to add a changeset
 
-Add a changeset for any PR that touches a published package (`packages/core`, `packages/pricing`, `packages/client`). The `[email protected]` GitHub Action on the release workflow will refuse to publish if a changed published package has no changeset entry covering it.
+Add a changeset for any PR that touches a published package (`packages/core`, `packages/pricing`, `packages/client`). No check enforces it. The release workflow's `sdk-npm` job runs `pnpm changeset publish` on an `sdk-v*` tag, which publishes each package whose version is not on npm yet. A change with no changeset bumps no version and writes no changelog entry, so it reaches npm only when another changeset releases its package, and no release note mentions it.
 
 Skip the changeset for PRs that only touch:
 
