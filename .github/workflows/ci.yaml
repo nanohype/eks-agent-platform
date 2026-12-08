@@ -992,12 +992,13 @@ jobs:
   # This job is the half of that question a commit decides, and the merge gate
   # needs it: every reference names its release by an explicit tag that is not
   # `latest`, the operator's tag is appVersion, and each image repository is
-  # named at one version. Whether a registry serves the reference is a fact
-  # about the world, and a merge that fails because GHCR had an outage teaches
-  # people to bypass the gate rather than to fix anything. That half runs after
-  # the merge: image-refs-registry.yaml on each push to main and weekly, and
-  # chart-drift.yaml weekly. So a chart that names an unpublished image can
-  # merge, and the push to main reports it.
+  # named at one tag. Whether a registry serves the reference is a fact about
+  # the world, and a merge that fails because GHCR had an outage teaches people
+  # to bypass the gate rather than to fix anything, so this job asks no
+  # registry. The registry half runs from image-refs-registry.yaml on each push
+  # to main and weekly, and from chart-drift.yaml weekly. The controls job also
+  # runs it, on the pull request's tree, for its positive control, so through
+  # that job a chart that names an unpublished image fails the merge gate.
   image-refs:
     name: image references are internally consistent
     runs-on: ubuntu-latest
@@ -1005,6 +1006,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
+      - run: ./scripts/check-image-refs.py --self-test
       - run: ./scripts/check-image-refs.py --offline --list
 
   helm:

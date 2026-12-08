@@ -5,7 +5,7 @@
 #
 # The half a commit does control — that every image reference in the chart and
 # the Go source names its release by an explicit tag, that the operator's is
-# appVersion, and that each image is named at one version — is
+# appVersion, and that each image is named at one tag — is
 # `scripts/check-image-refs.py --offline` in ci.yaml, and that one does block
 # merges.
 #

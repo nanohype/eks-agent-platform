@@ -670,15 +670,29 @@ CONTROLS = [
     Control(
         gate="check-image-refs.py",
         path="charts/operator/files/eval-runtime/workflow-template.yaml",
-        # One step's eval-runner literal, edited so the template's rewrite no
-        # longer matches it. The suffix puts it at a version values.yaml cannot
-        # hold, whatever that file says.
+        # One step's eval-runner literal given a tag of its own, so it no longer
+        # holds the template's placeholder and Helm renders it as written. No
+        # release is tagged zzsecond, whatever values.yaml holds.
         anchor=r"(?ms)^    - name: score\n.*?^\s+image: \S+$",
-        rewrite=lambda m: m.group(0) + "-zzsecond",
+        rewrite=lambda m: re.sub(r":[^:/]+$", ":zzsecond", m.group(0)),
         args=["--offline"],
-        catches="a files/ image literal the template no longer rewrites: that step runs the literal "
-        "while the others run values.yaml's image, so one repository is named at two versions",
-        expect_output="eval-runner is named at 2 versions",
+        catches="a files/ image literal that no longer holds the template's placeholder: that step "
+        "runs the literal while the others run values.yaml's image, so one repository is named at "
+        "two tags",
+        expect_output="eval-runner is named at 2 tags",
+    ),
+    Control(
+        gate="check-image-refs.py",
+        path="operators/internal/controller/sandboxpool_reconcile.go",
+        # The tag is a value each sandbox-worker release moves, so the edit is
+        # derived from the constant's shape rather than quoted.
+        anchor=r'(?m)^(const defaultSandboxWorkerImage = "ghcr\.io/[^":]+):[^":/]+"$',
+        rewrite=lambda m: m.group(1) + '"',
+        args=["--offline"],
+        catches="an image constant compiled into the operator that names no tag, which a kubelet "
+        "pulls as latest. The Go scan collects a ghcr.io string with or without a tag, so the "
+        "constant reaches the rule instead of dropping out of the collection",
+        expect_output="sandbox-worker names no release",
     ),
     Control(
         gate="check-crd-instantiation.py",
