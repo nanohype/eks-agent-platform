@@ -11,7 +11,7 @@ overrides:
   form-data: ^4.0.6
   ip-address: ^10.7.4
   js-yaml: ^4.3.2
-  read-yaml-file: ^3.0.0
+  read-yaml-file: ^2.1.0
   fast-uri: ^4.2.3
   minimatch: ^11.0.1
   nanoid: ^6.0.0
@@ -1686,9 +1686,9 @@ packages:
   queue-microtask@1.2.3:
     resolution: {integrity: sha512-NuaNSa6flKT5JaSYQzJok04JzTL1CA6aGhv5rfLW3PgqA+M2ChpZQnAC8h8i4ZFkBS8X5RqkDBHA7r4hej3K9A==}
 
-  read-yaml-file@3.0.0:
-    resolution: {integrity: sha512-7urDNDyx3oJt9NGkymzT3qudju76BoJhT6ICWclx6274zxMeSUOhyiceHscSBk4Lfbs0IYpjOjUwLkaOzrsJdQ==}
-    engines: {node: '>=22.13'}
+  read-yaml-file@2.1.0:
+    resolution: {integrity: sha512-UkRNRIwnhG+y7hpqnycCL/xbTk7+ia9VuVTC0S+zVbwd65DI9eUpRMfsWIGrCWxTU/mi+JW8cHQCrv+zfCbEPQ==}
+    engines: {node: '>=10.13'}
 
   require-from-string@2.0.2:
     resolution: {integrity: sha512-Xf0nWe6RseziFMu+Ap9biiUbmplq6S9/p+7w7YXP/JBHhrUDDUhwa+vANyubuqfZWTveU//DYVGsDG7RKL/vEw==}
@@ -1793,9 +1793,9 @@ packages:
     resolution: {integrity: sha512-yDPMNjp4WyfYBkHnjIRLfca1i6KMyGCtsVgoKe/z1+6vukgaENdgGBZt+ZmKPc4gavvEZ5OgHfHdrazhgNyG7w==}
     engines: {node: '>=12'}
 
-  strip-bom@5.0.0:
-    resolution: {integrity: sha512-p+byADHF7SzEcVnLvc/r3uognM1hUhObuHXxJcgLCfD194XAkaLbjq3Wzb0N5G2tgIjH0dgT708Z51QxMeu60A==}
-    engines: {node: '>=12'}
+  strip-bom@4.0.0:
+    resolution: {integrity: sha512-3xurFv5tEgii33Zi8Jtp55wEIILR9eh34FAW00PZf+JnSsTmV/ioewSgQl97JHvgjoRGwPShsWm+IdrxB35d0w==}
+    engines: {node: '>=8'}
 
   tar-fs@3.1.4:
     resolution: {integrity: sha512-S0lrlrJkynj6otwBGsd+1YHWvbgac42+LeHavSzgokehNdiRg1D4eGFDi1cceiG1fQlSTnnss+agdRQl5Bb1DA==}
@@ -2507,7 +2507,7 @@ snapshots:
       '@manypkg/find-root': 1.1.0
       fs-extra: 8.1.0
       globby: 11.1.0
-      read-yaml-file: 3.0.0
+      read-yaml-file: 2.1.0
 
   '@nodelib/fs.scandir@2.1.5':
     dependencies:
@@ -3374,10 +3374,10 @@ snapshots:
 
   queue-microtask@1.2.3: {}
 
-  read-yaml-file@3.0.0:
+  read-yaml-file@2.1.0:
     dependencies:
       js-yaml: 4.3.2
-      strip-bom: 5.0.0
+      strip-bom: 4.0.0
 
   require-from-string@2.0.2: {}
 
@@ -3490,7 +3490,7 @@ snapshots:
     dependencies:
       ansi-regex: 6.6.0
 
-  strip-bom@5.0.0: {}
+  strip-bom@4.0.0: {}
 
   tar-fs@3.1.4(bare-buffer@3.7.4):
     dependencies:
