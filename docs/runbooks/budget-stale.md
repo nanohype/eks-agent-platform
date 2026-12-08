@@ -1,6 +1,6 @@
-# Runbook — BudgetReconcileLag
+# Runbook — budget evaluation stale
 
-**Severity**: warning. **Pages**: Slack #finance-alerts.
+**Alert**: `AgentBudgetEvaluationStale`, a ticket, planned in eks-gitops. Until it lands, nothing fires for a stale budget.
 
 ## Symptom
 
@@ -66,7 +66,7 @@ primary signal, and the command above is the first thing to run.
 
 ## Recover
 
-`lastReconciled` updates on the next successful tick (default 1h in production, 5m in dev). Alert resolves at the next reading.
+`lastReconciled` updates on the next successful tick (default 1h in production, 5m in dev), and the alert, once eks-gitops defines it, resolves at the next reading.
 
 ## Postmortem
 

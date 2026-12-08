@@ -78,8 +78,9 @@ suspension.
 
 The hold spans two reconcilers, so a wedged Platform reconciler means a decided
 hold that never lands. That failure is loud rather than silent — it is exactly
-what the unobserved counter and its `SLOHoldUnobserved` alert exist to surface —
-and it is preferable to a second writer whose loss is silent and periodic.
+what the unobserved counter, and eks-gitops' `AgentSLOHoldUnobserved` page on the
+SLOPolicy's `holdEngagedAt` and `holdObservedAt`, exist to surface — and it is
+preferable to a second writer whose loss is silent and periodic.
 
 Losing telemetry never releases a hold. An observability outage during a bad
 rollout is when auto-resuming is worst, so the reconciler leaves an engaged hold
