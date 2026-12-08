@@ -71,6 +71,7 @@ import re
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
@@ -246,11 +247,25 @@ def parses_argv_strictly(gate: pathlib.Path, declared: set[str]) -> tuple[bool, 
     return True, ""
 
 
-def git(*args: str) -> bytes:
-    """git's stdout as bytes. `status -z` separates paths with NUL and a path is
-    not always text, which _tooling.run_tool's text mode cannot carry."""
+# The variables that point git at another repository, index or object store
+# than the one its working directory is in.
+GIT_LOCATION_VARS = frozenset(
+    {"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY",
+     "GIT_ALTERNATE_OBJECT_DIRECTORIES"}
+)
+
+
+def git_env() -> dict[str, str]:
+    """This process's environment without GIT_LOCATION_VARS, so git reads the
+    repository its working directory is in, as a hook's environment would not."""
+    return {name: value for name, value in os.environ.items() if name not in GIT_LOCATION_VARS}
+
+
+def git(*args: str, cwd: pathlib.Path = ROOT) -> bytes:
+    """git's stdout as bytes, run in cwd. `status -z` separates paths with NUL and
+    a path is not always text, which _tooling.run_tool's text mode cannot carry."""
     try:
-        p = subprocess.run(["git", *args], cwd=ROOT, capture_output=True, timeout=60, check=False)
+        p = subprocess.run(["git", *args], cwd=cwd, env=git_env(), capture_output=True, timeout=60, check=False)
     except subprocess.TimeoutExpired:
         why = "it did not answer within 60s"
     else:
@@ -294,13 +309,14 @@ def porcelain_entries(listing: bytes) -> list[tuple[str, str]]:
     return entries
 
 
-def tree_state() -> dict[str, str]:
-    """Every path git reports as changed or untracked, with its status and a
-    digest of its content. A gate that changes a clean tracked file changes its
-    status; one that rewrites a file already changed or untracked changes its
-    digest. Ignored paths are left out, so a gate's __pycache__ is not a change."""
-    listing = git("status", "--porcelain=v1", "-z", "--untracked-files=all")
-    return {path: f"{status} {content_digest(ROOT / path)}" for status, path in porcelain_entries(listing)}
+def tree_state(root: pathlib.Path = ROOT) -> dict[str, str]:
+    """Every path git reports as changed or untracked in the repository at root,
+    with its status and a digest of its content. A gate that changes a clean
+    tracked file changes its status; one that rewrites a file already changed or
+    untracked changes its digest. Ignored paths are left out, so a gate's
+    __pycache__ is not a change."""
+    listing = git("status", "--porcelain=v1", "-z", "--untracked-files=all", cwd=root)
+    return {path: f"{status} {content_digest(root / path)}" for status, path in porcelain_entries(listing)}
 
 
 def tree_changes(before: dict[str, str], after: dict[str, str]) -> list[str]:
@@ -502,12 +518,44 @@ def self_test() -> int:
         ok = False
 
     # A staged rename, a rename in the worktree's column as git reports one for
-    # a file added with --intent-to-add, and an untracked file. Each source path
-    # follows its entry and is not an entry itself.
-    listing = b"R  moved\0was-moved\0 R added\0was-added\0?? untracked\0"
+    # a file added with --intent-to-add, a staged copy, a modified file and an
+    # untracked file. Each source path follows its entry and is not an entry
+    # itself. The copy's source starts with R, so a parser that reads it as an
+    # entry also takes its R for a rename and swallows the entry after it.
+    listing = b"R  moved\0was-moved\0 R added\0was-added\0C  copied\0README.md\0 M kept\0?? untracked\0"
     read = [path for _, path in porcelain_entries(listing)]
-    if read != ["moved", "added", "untracked"]:
-        print(f"self-test: git's porcelain listing was read as {read}, not as its three entries", file=sys.stderr)
+    if read != ["moved", "added", "copied", "kept", "untracked"]:
+        print(f"self-test: git's porcelain listing was read as {read}, not as its five entries", file=sys.stderr)
+        ok = False
+
+    # The same shapes from git itself, read by tree_state: a repository holding
+    # a staged rename, a worktree rename and an untracked file.
+    with tempfile.TemporaryDirectory() as scratch:
+        repo = pathlib.Path(scratch)
+
+        def fixture_git(*args: str) -> None:
+            subprocess.run(["git", *args], cwd=repo, env=git_env(), capture_output=True, timeout=60, check=True)
+
+        try:
+            fixture_git("init", "-q")
+            fixture_git("config", "status.renames", "true")
+            (repo / "was-moved").write_text("moved\n")
+            (repo / "was-added").write_text("added\n")
+            fixture_git("add", ".")
+            fixture_git(
+                "-c", "user.name=check-gates", "-c", "user.email=check-gates@example.invalid",
+                "-c", "commit.gpgsign=false", "commit", "--no-verify", "-q", "-m", "fixture",
+            )
+            fixture_git("mv", "was-moved", "moved")
+            (repo / "was-added").rename(repo / "added")
+            fixture_git("add", "-N", "added")
+            (repo / "untracked").write_text("untracked\n")
+        except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as err:
+            print(f"self-test: could not build its git fixture: {err}", file=sys.stderr)
+            return EXIT_CANNOT_EVALUATE
+        state = sorted(tree_state(repo))
+    if state != ["added", "moved", "untracked"]:
+        print(f"self-test: tree_state read a repository holding two renames and an untracked file as {state}", file=sys.stderr)
         ok = False
 
     if not ok:
@@ -516,7 +564,7 @@ def self_test() -> int:
         "✓ check-gates self-test: the probe reads exit status only, cannot be satisfied by a gate that "
         "merely claims to reject, stops a gate still working at its window with an interrupt its "
         "finally block runs on, even when started with SIGINT ignored, names every file an "
-        "interrupted gate creates or rewrites, and reads a rename in either status column as one path"
+        "interrupted gate creates or rewrites, and reads a rename or copy in either status column as one path"
     )
     return 0
 
