@@ -647,6 +647,40 @@ CONTROLS = [
         expect_output='zzsynthetic-absent-image',
     ),
     Control(
+        gate="check-image-refs.py",
+        path="charts/operator/values.yaml",
+        # The tag is a value each eval-runner release moves, so the edit is
+        # derived from the block's shape rather than quoted.
+        anchor=r'(?m)^(    repository: ghcr\.io/nanohype/eks-agent-platform/eval-runner\n    tag: )"[^"]*"$',
+        rewrite=lambda m: m.group(1) + '"latest"',
+        args=["--offline"],
+        catches="an image pinned to latest, which names whatever was pushed last rather than a release",
+        expect_output="eval-runner:latest names no release",
+    ),
+    Control(
+        gate="check-image-refs.py",
+        path="charts/operator/values.yaml",
+        before='  tag: "" # defaults to .Chart.AppVersion if empty',
+        after='  tag: "zz-not-appversion" # defaults to .Chart.AppVersion if empty',
+        args=["--offline"],
+        catches="the operator image tag set to something other than appVersion, so the chart runs an "
+        "operator other than the release its appVersion names",
+        expect_output="operator:zz-not-appversion is not appVersion",
+    ),
+    Control(
+        gate="check-image-refs.py",
+        path="charts/operator/files/eval-runtime/workflow-template.yaml",
+        # One step's eval-runner literal, edited so the template's rewrite no
+        # longer matches it. The suffix puts it at a version values.yaml cannot
+        # hold, whatever that file says.
+        anchor=r"(?ms)^    - name: score\n.*?^\s+image: \S+$",
+        rewrite=lambda m: m.group(0) + "-zzsecond",
+        args=["--offline"],
+        catches="a files/ image literal the template no longer rewrites: that step runs the literal "
+        "while the others run values.yaml's image, so one repository is named at two versions",
+        expect_output="eval-runner is named at 2 versions",
+    ),
+    Control(
         gate="check-crd-instantiation.py",
         # SandboxPool, not Platform. Renaming Platform plants TWO violations —
         # the kind stops being instantiated AND every platformRef in the render
