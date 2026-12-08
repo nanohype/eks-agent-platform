@@ -211,9 +211,7 @@ func (r *PlatformReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 				return ctrl.Result{}, fmt.Errorf("remove finalizer: %w", err)
 			}
 		}
-		// Drop the Platform's series so a deleted Platform leaves no stale
-		// count behind.
-		scheduleGroupTagsUnconvergedTotal.DeleteLabelValues(platform.Namespace, platform.Name)
+		forgetPlatformSeries(platform.Namespace, platform.Name)
 		return ctrl.Result{}, nil
 	}
 
@@ -326,12 +324,7 @@ func (r *PlatformReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 	// phase nor drops this pass's status write; the periodic requeue every
 	// IAM-wired pass ends with retries it.
 	evalOutcome, evalErr := r.ensureEvalIdentity(ctx, platform)
-	if evalErr != nil {
-		logger.Error(evalErr, "ensureEvalIdentity failed; reported on EvalIdentityReady")
-		r.recordWarning(platform, "EvalIdentityNotBound", "ReconcileEvalIdentity",
-			"eval identity not bound, so no eval run is submitted: %s", evalErr.Error())
-	}
-	r.setEvalIdentityCondition(platform, evalOutcome, evalErr)
+	r.reportEvalIdentity(ctx, platform, evalOutcome, evalErr)
 
 	// Update status. status.phase = Suspended when the kill-switch tag is
 	// set; otherwise Ready.

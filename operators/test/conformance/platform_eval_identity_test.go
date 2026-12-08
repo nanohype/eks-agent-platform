@@ -424,11 +424,18 @@ func TestPlatformReconciler_EvalIdentityFailureLeavesThePlatformReady(t *testing
 	if _, ok := eksFake.BoundRole(evalRuntimeNs, controller.EvalServiceAccountName(p)); ok {
 		t.Error("an association was created for a role that was never minted")
 	}
+	failed, ok := platformCounter(t, "agents_eval_identity_unbound_total", p)
+	if !ok || failed < 1 {
+		t.Errorf("a failed eval identity must count on agents_eval_identity_unbound_total: %v (series held: %v)", failed, ok)
+	}
 
 	iamFake.CreateErr = nil
 	reconcileIAM(ctx, t, r, p)
 	assertEvalIdentityCondition(ctx, t, p, metav1.ConditionTrue, "Bound", evalRoleFor(p))
 	assertEvalPolicy(t, iamFake, p, evalBucket)
+	if bound, _ := platformCounter(t, "agents_eval_identity_unbound_total", p); bound != failed {
+		t.Errorf("a bound eval identity must count nothing more: %v -> %v", failed, bound)
+	}
 }
 
 // TestPlatformReconciler_EvalIdentityFailureKeepsSuspensionReported: the
