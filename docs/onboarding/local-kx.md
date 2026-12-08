@@ -23,6 +23,12 @@ Verify the CRDs landed:
 kubectl get crd aigatewayroutes.aigateway.envoyproxy.io gateways.gateway.networking.k8s.io scaledobjects.keda.sh workflows.argoproj.io
 ```
 
+The ModelGateway reconciler's guardrail placement is built against Envoy AI Gateway v1.3.0. Its `AIGatewayRoute` backend references carry `headerMutation` and `bodyMutation`, and its extproc applies the body mutation after translating a call for Bedrock and before signing it, sending on unchanged a body it fails to rewrite (`internal/extproc/processor_impl.go` and `internal/extproc/util.go` at v1.3.0). On an AI Gateway whose `AIGatewayRoute` has no `bodyMutation`, the API server drops the field, and a Converse chat route serves without its guardrail while `GuardrailUnenforced` does not name it. Check that the field is there:
+
+```bash
+kubectl explain aigatewayroute.spec.rules.backendRefs.bodyMutation
+```
+
 `kx up` should already have given you `cert-manager`, `ArgoCD`, `prometheus-operator-crds` from `stack/core/`.
 
 ## k8s-only mode

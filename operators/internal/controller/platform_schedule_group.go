@@ -14,6 +14,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/scheduler"
 	schedulertypes "github.com/aws/aws-sdk-go-v2/service/scheduler/types"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	platformv1alpha1 "github.com/nanohype/eks-agent-platform/operators/api/platform/v1alpha1"
@@ -50,12 +51,19 @@ func scheduleGroupName(env string, p *platformv1alpha1.Platform) string {
 // for. A schedule's invocations are billed against the group's tags, so a bare
 // Platform name here would put them under an id no budget reads. A group that
 // already exists has its managed tags converged to these values.
-func (r *PlatformReconciler) ensureScheduleGroup(ctx context.Context, p *platformv1alpha1.Platform, cfg IAMConfig) error {
+//
+// A tag read or write that fails is returned in the result rather than as the
+// error. The group serves the tenant's schedules whatever its tags say, and
+// only the cost id its schedules' invocations bill under depends on them, so a
+// failure there is reported on the Platform's ScheduleGroupTagged condition
+// and retried by the next reconcile, rather than holding back the tenant's
+// secrets policy, key policy and Pod Identity steps that follow this one.
+func (r *PlatformReconciler) ensureScheduleGroup(ctx context.Context, p *platformv1alpha1.Platform, cfg IAMConfig) (scheduleGroupResult, error) {
 	if !hasCapability(p, platformv1alpha1.CapabilityEventBridgeScheduler) {
-		return nil
+		return scheduleGroupResult{}, nil
 	}
 	if r.Scheduler == nil {
-		return nil
+		return scheduleGroupResult{}, nil
 	}
 
 	name := scheduleGroupName(cfg.Environment, p)
@@ -63,11 +71,14 @@ func (r *PlatformReconciler) ensureScheduleGroup(ctx context.Context, p *platfor
 
 	group, err := r.Scheduler.GetScheduleGroup(ctx, &scheduler.GetScheduleGroupInput{Name: aws.String(name)})
 	if err == nil {
-		return r.convergeScheduleGroupTags(ctx, name, aws.ToString(group.Arn), tags)
+		return scheduleGroupResult{
+			Managed: true,
+			TagsErr: r.convergeScheduleGroupTags(ctx, name, aws.ToString(group.Arn), tags),
+		}, nil
 	}
 	var notFound *schedulertypes.ResourceNotFoundException
 	if !errors.As(err, &notFound) {
-		return fmt.Errorf("get schedule group %s: %w", name, err)
+		return scheduleGroupResult{}, fmt.Errorf("get schedule group %s: %w", name, err)
 	}
 
 	_, err = r.Scheduler.CreateScheduleGroup(ctx, &scheduler.CreateScheduleGroupInput{
@@ -79,11 +90,66 @@ func (r *PlatformReconciler) ensureScheduleGroup(ctx context.Context, p *platfor
 		// group existing is the whole postcondition, so that is success.
 		var conflict *schedulertypes.ConflictException
 		if errors.As(err, &conflict) {
-			return nil
+			return scheduleGroupResult{Managed: true}, nil
 		}
-		return fmt.Errorf("create schedule group %s: %w", name, err)
+		return scheduleGroupResult{}, fmt.Errorf("create schedule group %s: %w", name, err)
 	}
-	return nil
+	return scheduleGroupResult{Managed: true}, nil
+}
+
+// scheduleGroupResult is what ensureScheduleGroup reconciled.
+type scheduleGroupResult struct {
+	// Managed is true when the Platform declares eventBridgeScheduler and this
+	// pass made its schedule group exist.
+	Managed bool
+	// TagsErr is why the group's managed tags were not read or set this pass,
+	// nil when they were.
+	TagsErr error
+}
+
+// reportScheduleGroup puts the schedule-group step's tag outcome on the
+// Platform: the ScheduleGroupTagged condition, and a warning event while the
+// tags are not converged. A Platform whose group this pass did not manage keeps
+// whatever condition it had.
+func (r *PlatformReconciler) reportScheduleGroup(ctx context.Context, p *platformv1alpha1.Platform, group scheduleGroupResult) {
+	if !group.Managed {
+		return
+	}
+	upsertCondition(&p.Status.Conditions, scheduleGroupTaggedCondition(p, group.TagsErr))
+	if group.TagsErr == nil {
+		return
+	}
+	log.FromContext(ctx).Error(group.TagsErr, "schedule group tags not converged; reported on "+conditionScheduleGroupTagged)
+	r.recordWarning(p, "ScheduleGroupTagsNotConverged", "ReconcileScheduleGroup",
+		"schedule group tags not read or set, so its schedules' invocations bill under whatever PlatformId it carries: %s",
+		group.TagsErr.Error())
+}
+
+// conditionScheduleGroupTagged reports whether a Platform's schedule group
+// carries the tags the operator manages on it.
+const conditionScheduleGroupTagged = "ScheduleGroupTagged"
+
+// scheduleGroupTaggedCondition is the ScheduleGroupTagged condition for a pass
+// whose tag convergence ended with tagsErr. False does not fail the Platform:
+// its schedules run whatever the group's tags say, and the condition says
+// which cost id their invocations may bill under instead.
+func scheduleGroupTaggedCondition(p *platformv1alpha1.Platform, tagsErr error) metav1.Condition {
+	cond := metav1.Condition{
+		Type:               conditionScheduleGroupTagged,
+		LastTransitionTime: metav1.Now(),
+		ObservedGeneration: p.Generation,
+	}
+	if tagsErr == nil {
+		cond.Status = metav1.ConditionTrue
+		cond.Reason = "Converged"
+		cond.Message = "the schedule group carries the PlatformId, Environment and ManagedBy tags the operator manages"
+		return cond
+	}
+	cond.Status = metav1.ConditionFalse
+	cond.Reason = "NotConverged"
+	cond.Message = "the schedule group's managed tags were not read or set, so its schedules' invocations " +
+		"bill under whatever PlatformId it carries until a reconcile sets them: " + tagsErr.Error()
+	return cond
 }
 
 // scheduleGroupTags are the tags the operator manages on a tenant's schedule

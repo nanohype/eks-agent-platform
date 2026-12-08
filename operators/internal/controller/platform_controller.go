@@ -461,6 +461,9 @@ func (r *PlatformReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 					strings.Join(names, ", "))
 			}
 		}
+		// The schedule group's tags, reported rather than failing the IAM step.
+		// The periodic requeue every IAM-wired pass ends with retries a failure.
+		r.reportScheduleGroup(ctx, platform, susp.ScheduleGroup)
 		upsertCondition(&platform.Status.Conditions, metav1.Condition{
 			Type:               "NamespaceReady",
 			Status:             metav1.ConditionTrue,

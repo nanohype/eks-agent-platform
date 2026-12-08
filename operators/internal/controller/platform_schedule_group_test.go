@@ -14,6 +14,11 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	schedulertypes "github.com/aws/aws-sdk-go-v2/service/scheduler/types"
+	"github.com/aws/smithy-go"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/tools/events"
+
 	platformv1alpha1 "github.com/nanohype/eks-agent-platform/operators/api/platform/v1alpha1"
 	"github.com/nanohype/eks-agent-platform/operators/test/awsfake"
 )
@@ -37,8 +42,12 @@ func TestEnsureScheduleGroup_CreatesTheTenantsGroupWhenAbsent(t *testing.T) {
 	r := &PlatformReconciler{Scheduler: f}
 
 	p := schedulerPlatform("incident-response", platformv1alpha1.CapabilityEventBridgeScheduler)
-	if err := r.ensureScheduleGroup(context.Background(), p, scheduleGroupCfg); err != nil {
+	res, err := r.ensureScheduleGroup(context.Background(), p, scheduleGroupCfg)
+	if err != nil {
 		t.Fatalf("ensureScheduleGroup: %v", err)
+	}
+	if !res.Managed || res.TagsErr != nil {
+		t.Errorf("a group created with its tags is managed and tagged: %+v", res)
 	}
 
 	// The name the grant scopes to and the chart derives. If this diverges, every
@@ -79,7 +88,7 @@ func TestEnsureScheduleGroup_IsIdempotent(t *testing.T) {
 
 	p := schedulerPlatform("incident-response", platformv1alpha1.CapabilityEventBridgeScheduler)
 	for i := 0; i < 3; i++ {
-		if err := r.ensureScheduleGroup(context.Background(), p, scheduleGroupCfg); err != nil {
+		if _, err := r.ensureScheduleGroup(context.Background(), p, scheduleGroupCfg); err != nil {
 			t.Fatalf("reconcile %d: %v", i, err)
 		}
 	}
@@ -109,8 +118,9 @@ func TestEnsureScheduleGroup_ConvergesTagsThatDiffer(t *testing.T) {
 
 	p := schedulerPlatform("incident-response", platformv1alpha1.CapabilityEventBridgeScheduler)
 	for i := 0; i < 2; i++ {
-		if err := r.ensureScheduleGroup(context.Background(), p, scheduleGroupCfg); err != nil {
-			t.Fatalf("reconcile %d: %v", i, err)
+		res, err := r.ensureScheduleGroup(context.Background(), p, scheduleGroupCfg)
+		if err != nil || res.TagsErr != nil {
+			t.Fatalf("reconcile %d: %v, tags: %v", i, err, res.TagsErr)
 		}
 	}
 
@@ -150,8 +160,8 @@ func TestEnsureScheduleGroup_AddsAMissingManagedTag(t *testing.T) {
 	r := &PlatformReconciler{Scheduler: f}
 
 	p := schedulerPlatform("incident-response", platformv1alpha1.CapabilityEventBridgeScheduler)
-	if err := r.ensureScheduleGroup(context.Background(), p, scheduleGroupCfg); err != nil {
-		t.Fatalf("ensureScheduleGroup: %v", err)
+	if res, err := r.ensureScheduleGroup(context.Background(), p, scheduleGroupCfg); err != nil || res.TagsErr != nil {
+		t.Fatalf("ensureScheduleGroup: %v, tags: %v", err, res.TagsErr)
 	}
 	if len(f.TagCalls) != 1 || len(f.TagCalls[0].Tags) != 1 ||
 		aws.ToString(f.TagCalls[0].Tags[0].Key) != "ManagedBy" || aws.ToString(f.TagCalls[0].Tags[0].Value) != roleManagedBy {
@@ -168,8 +178,12 @@ func TestEnsureScheduleGroup_SkipsPlatformsWithoutTheCapability(t *testing.T) {
 		schedulerPlatform("ses-only", platformv1alpha1.CapabilitySES),
 		schedulerPlatform("bare"),
 	} {
-		if err := r.ensureScheduleGroup(context.Background(), p, scheduleGroupCfg); err != nil {
+		res, err := r.ensureScheduleGroup(context.Background(), p, scheduleGroupCfg)
+		if err != nil {
 			t.Fatalf("%s: %v", p.Name, err)
+		}
+		if res.Managed {
+			t.Errorf("%s: a Platform without the capability has no group to report on", p.Name)
 		}
 	}
 	if len(f.Gets) != 0 || len(f.Creates) != 0 || len(f.ListTags) != 0 || len(f.TagCalls) != 0 {
@@ -181,8 +195,8 @@ func TestEnsureScheduleGroup_SkipsPlatformsWithoutTheCapability(t *testing.T) {
 func TestEnsureScheduleGroup_NoClientIsNotAnError(t *testing.T) {
 	r := &PlatformReconciler{}
 	p := schedulerPlatform("incident-response", platformv1alpha1.CapabilityEventBridgeScheduler)
-	if err := r.ensureScheduleGroup(context.Background(), p, scheduleGroupCfg); err != nil {
-		t.Errorf("an unwired client must no-op, matching every other client on the reconciler: %v", err)
+	if res, err := r.ensureScheduleGroup(context.Background(), p, scheduleGroupCfg); err != nil || res.Managed {
+		t.Errorf("an unwired client must no-op, matching every other client on the reconciler: %v, %+v", err, res)
 	}
 }
 
@@ -196,8 +210,8 @@ func TestEnsureScheduleGroup_ConflictIsSuccess(t *testing.T) {
 	r := &PlatformReconciler{Scheduler: f}
 
 	p := schedulerPlatform("incident-response", platformv1alpha1.CapabilityEventBridgeScheduler)
-	if err := r.ensureScheduleGroup(context.Background(), p, scheduleGroupCfg); err != nil {
-		t.Errorf("a create conflict means the group exists, which is the postcondition: %v", err)
+	if res, err := r.ensureScheduleGroup(context.Background(), p, scheduleGroupCfg); err != nil || !res.Managed {
+		t.Errorf("a create conflict means the group exists, which is the postcondition: %v, %+v", err, res)
 	}
 }
 
@@ -209,7 +223,7 @@ func TestEnsureScheduleGroup_RealFailuresSurface(t *testing.T) {
 		f := awsfake.NewScheduler()
 		f.GetErr = errors.New("AccessDeniedException: not authorized to GetScheduleGroup")
 		r := &PlatformReconciler{Scheduler: f}
-		if err := r.ensureScheduleGroup(context.Background(), schedulerPlatform("ir", platformv1alpha1.CapabilityEventBridgeScheduler), scheduleGroupCfg); err == nil {
+		if _, err := r.ensureScheduleGroup(context.Background(), schedulerPlatform("ir", platformv1alpha1.CapabilityEventBridgeScheduler), scheduleGroupCfg); err == nil {
 			t.Error("a denied GetScheduleGroup must fail the reconcile, not be read as absent")
 		}
 	})
@@ -217,31 +231,50 @@ func TestEnsureScheduleGroup_RealFailuresSurface(t *testing.T) {
 		f := awsfake.NewScheduler()
 		f.CreateErr = errors.New("AccessDeniedException: not authorized to CreateScheduleGroup")
 		r := &PlatformReconciler{Scheduler: f}
-		if err := r.ensureScheduleGroup(context.Background(), schedulerPlatform("ir", platformv1alpha1.CapabilityEventBridgeScheduler), scheduleGroupCfg); err == nil {
+		if _, err := r.ensureScheduleGroup(context.Background(), schedulerPlatform("ir", platformv1alpha1.CapabilityEventBridgeScheduler), scheduleGroupCfg); err == nil {
 			t.Error("a denied CreateScheduleGroup must fail the reconcile")
 		}
 	})
-	// An existing group whose tags cannot be read or set keeps whatever
-	// attribution it has, so the reconcile says so rather than reporting the
-	// group done.
-	t.Run("list tags", func(t *testing.T) {
-		f := awsfake.NewScheduler("development-ir")
-		f.ListTagsErr = errors.New("AccessDeniedException: not authorized to ListTagsForResource")
-		r := &PlatformReconciler{Scheduler: f}
-		err := r.ensureScheduleGroup(context.Background(), schedulerPlatform("ir", platformv1alpha1.CapabilityEventBridgeScheduler), scheduleGroupCfg)
-		if err == nil || !strings.Contains(err.Error(), "list tags on schedule group development-ir") {
-			t.Errorf("a denied ListTagsForResource must fail the reconcile, naming the group: %v", err)
-		}
-	})
-	t.Run("tag", func(t *testing.T) {
-		f := awsfake.NewScheduler("development-ir")
-		f.TagErr = errors.New("AccessDeniedException: not authorized to TagResource")
-		r := &PlatformReconciler{Scheduler: f}
-		err := r.ensureScheduleGroup(context.Background(), schedulerPlatform("ir", platformv1alpha1.CapabilityEventBridgeScheduler), scheduleGroupCfg)
-		if err == nil || !strings.Contains(err.Error(), "tag schedule group development-ir") {
-			t.Errorf("a denied TagResource must fail the reconcile, naming the group: %v", err)
-		}
-	})
+}
+
+// schedulerDenied is EventBridge Scheduler refusing a call for want of a grant,
+// as the SDK hands it back.
+func schedulerDenied(action string) error {
+	return &smithy.GenericAPIError{Code: "AccessDeniedException", Message: "not authorized to perform: scheduler:" + action}
+}
+
+// A tag read or write that is refused does not fail the step: the group exists
+// and serves the tenant's schedules whatever its tags say. The refusal comes
+// back in the result, typed and naming the group, for the Platform to report.
+func TestEnsureScheduleGroup_TagRefusalsAreReportedNotFatal(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		deny   func(*awsfake.Scheduler)
+		action string
+	}{
+		{"list tags", func(f *awsfake.Scheduler) { f.ListTagsErr = schedulerDenied("ListTagsForResource") }, "list tags on schedule group development-ir"},
+		{"tag", func(f *awsfake.Scheduler) { f.TagErr = schedulerDenied("TagResource") }, "tag schedule group development-ir"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := awsfake.NewScheduler("development-ir")
+			tc.deny(f)
+			r := &PlatformReconciler{Scheduler: f}
+			res, err := r.ensureScheduleGroup(context.Background(), schedulerPlatform("ir", platformv1alpha1.CapabilityEventBridgeScheduler), scheduleGroupCfg)
+			if err != nil {
+				t.Fatalf("a refused tag call must not fail the step: %v", err)
+			}
+			if !res.Managed {
+				t.Error("the group exists, so the step manages it")
+			}
+			var apiErr smithy.APIError
+			if !errors.As(res.TagsErr, &apiErr) || apiErr.ErrorCode() != "AccessDeniedException" {
+				t.Fatalf("the refusal must come back typed, as AccessDeniedException: %v", res.TagsErr)
+			}
+			if !strings.Contains(res.TagsErr.Error(), tc.action) {
+				t.Errorf("the refusal must name the call and the group: %v", res.TagsErr)
+			}
+		})
+	}
 }
 
 // The two paths through ensureIamRole — role already exists, role freshly
@@ -286,6 +319,102 @@ func TestEnsureIamRole_ScheduleGroupFailureFailsTheReconcile(t *testing.T) {
 		}
 		if got.RoleARN == "" {
 			t.Error("the newly-created role ARN must still be reported")
+		}
+	})
+}
+
+// A refused tag read on the group comes after the group step and before the
+// tenant's secrets policy, key policy and Pod Identity steps. On both paths
+// through ensureIamRole the refusal must leave those steps to run: a tenant
+// whose cost tags cannot be read is still bound to its role.
+func TestEnsureIamRole_ScheduleGroupTagRefusalLetsLaterStepsRun(t *testing.T) {
+	cfg := IAMConfig{
+		TenantBaselinePolicyARN: "arn:aws:iam::aws:policy/EksAgentBaseline",
+		Environment:             "development",
+		ClusterName:             "development-platform",
+	}
+	p := platformWithCapabilities("incident-response", platformv1alpha1.CapabilityEventBridgeScheduler)
+	p.Spec.Tenant = "reliability"
+	role := tenantRoleName(cfg.ClusterName, p)
+
+	for _, tc := range []struct {
+		name string
+		seed func(*awsfake.IAM)
+	}{
+		{"role already exists", func(fi *awsfake.IAM) { fi.SeedRole(role, "arn:aws:iam::123456789012:role/"+role) }},
+		{"role freshly created", func(*awsfake.IAM) {}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fi, fe := awsfake.NewIAM(), awsfake.NewEKS()
+			tc.seed(fi)
+			fs := awsfake.NewScheduler("development-incident-response")
+			fs.ListTagsErr = schedulerDenied("ListTagsForResource")
+
+			r := &PlatformReconciler{IAM: fi, EKS: fe, Scheduler: fs}
+			got, err := r.ensureIamRole(context.Background(), p, cfg)
+			if err != nil {
+				t.Fatalf("a refused tag read must not fail the IAM step: %v", err)
+			}
+			var apiErr smithy.APIError
+			if !got.ScheduleGroup.Managed || !errors.As(got.ScheduleGroup.TagsErr, &apiErr) || apiErr.ErrorCode() != "AccessDeniedException" {
+				t.Errorf("the refusal must reach the caller on the result: %+v", got.ScheduleGroup)
+			}
+			if got.PodIdentity == nil || len(fe.CreateCalls) == 0 {
+				t.Errorf("the tenant's Pod Identity must still be bound after the refusal: binding %+v, associations created %d",
+					got.PodIdentity, len(fe.CreateCalls))
+			}
+		})
+	}
+}
+
+// The Platform reports what the group step did with its tags: converged, or
+// not, with the refusal and a warning event. A Platform whose group the step
+// did not manage gains no condition.
+func TestReportScheduleGroup(t *testing.T) {
+	tagged := func(p *platformv1alpha1.Platform) *metav1.Condition {
+		return apimeta.FindStatusCondition(p.Status.Conditions, conditionScheduleGroupTagged)
+	}
+
+	t.Run("not managed", func(t *testing.T) {
+		rec := events.NewFakeRecorder(4)
+		p := schedulerPlatform("bare")
+		(&PlatformReconciler{Recorder: rec}).reportScheduleGroup(context.Background(), p, scheduleGroupResult{})
+		if c := tagged(p); c != nil {
+			t.Errorf("no group, no condition: %+v", c)
+		}
+		if len(rec.Events) != 0 {
+			t.Errorf("no group, no event: %d recorded", len(rec.Events))
+		}
+	})
+
+	t.Run("converged", func(t *testing.T) {
+		rec := events.NewFakeRecorder(4)
+		p := schedulerPlatform("ir", platformv1alpha1.CapabilityEventBridgeScheduler)
+		(&PlatformReconciler{Recorder: rec}).reportScheduleGroup(context.Background(), p, scheduleGroupResult{Managed: true})
+		if c := tagged(p); c == nil || c.Status != metav1.ConditionTrue || c.Reason != "Converged" {
+			t.Errorf("tags in place read True, Converged: %+v", c)
+		}
+		if len(rec.Events) != 0 {
+			t.Errorf("converged tags raise no warning: %d recorded", len(rec.Events))
+		}
+	})
+
+	t.Run("refused", func(t *testing.T) {
+		rec := events.NewFakeRecorder(4)
+		p := schedulerPlatform("ir", platformv1alpha1.CapabilityEventBridgeScheduler)
+		refusal := schedulerDenied("ListTagsForResource")
+		(&PlatformReconciler{Recorder: rec}).reportScheduleGroup(context.Background(), p, scheduleGroupResult{Managed: true, TagsErr: refusal})
+		c := tagged(p)
+		if c == nil || c.Status != metav1.ConditionFalse || c.Reason != "NotConverged" || !strings.Contains(c.Message, "AccessDeniedException") {
+			t.Errorf("a refusal reads False, NotConverged, and carries the refusal: %+v", c)
+		}
+		select {
+		case ev := <-rec.Events:
+			if !strings.Contains(ev, "Warning") || !strings.Contains(ev, "ScheduleGroupTagsNotConverged") || !strings.Contains(ev, "AccessDeniedException") {
+				t.Errorf("the event must be a warning naming the reason and the refusal: %q", ev)
+			}
+		default:
+			t.Error("a refusal must raise a warning event")
 		}
 	})
 }

@@ -365,6 +365,10 @@ const (
 	// gapEmbeddings: Bedrock applies no guardrail to an embedding model and
 	// refuses a call that names one, so an embeddings route carries none.
 	gapEmbeddings
+	// gapEmbeddingModelAsChat: the route is left at task chat but its model is
+	// an embedding model, so it carries no guardrail either, and is reported
+	// until it declares task embeddings.
+	gapEmbeddingModelAsChat
 )
 
 // guardrailGaps is the order the condition message lists the gaps in, with
@@ -375,8 +379,20 @@ var guardrailGaps = []struct {
 }{
 	{gapImportedModel, "an imported model: Bedrock applies an inline guardrail to foundation models only, so enforcing one needs ApplyGuardrail"},
 	{gapEmbeddings, "an embedding model: Bedrock applies no guardrail to one and refuses a call that names one, so enforcing one needs ApplyGuardrail"},
+	{gapEmbeddingModelAsChat, "an embedding model left at task chat: Bedrock refuses a call naming a guardrail on one, so none is set until the route declares task embeddings"},
 	{gapNoGuardrail, "no guardrail resolved: no route or gateway guardrailRef, and no cluster baseline"},
 	{gapUnversioned, "its guardrail names no numbered version (the cluster baseline published as its draft, or a ref stored without a version), so none is applied"},
+}
+
+// embeddingModel matches the foundation-model and inference-profile ids of
+// Bedrock's embedding models in the families a route can name: Titan
+// Embeddings, Nova multimodal embeddings and Cohere Embed.
+var embeddingModel = regexp.MustCompile(`^([a-z-]+\.)?(amazon\.titan-embed-|amazon\.nova-[a-z0-9-]*embeddings|cohere\.embed-)`)
+
+// isEmbeddingModel reports whether a foundation route's model, or the
+// inference profile it resolves to, is one of Bedrock's embedding models.
+func isEmbeddingModel(route agentsv1alpha1.ModelRouteSpec) bool {
+	return embeddingModel.MatchString(route.ModelID) || embeddingModel.MatchString(effectiveModelID(route))
 }
 
 // routeTask is what a route's model does. Unset reads as chat, the value the
@@ -410,7 +426,8 @@ type converseGuardrail struct {
 // translated for Bedrock, before signing it (internal/extproc/processor_impl.go),
 // and writes a value that parses as JSON as raw JSON (internal/bodymutator), so
 // the value is guardrailConfig's object, encoded. The mutation reaches every
-// request the route carries, its embeddings and token-count calls included.
+// request the route carries, its count_tokens and tokenize calls included,
+// which go to Bedrock's CountTokens, whose request defines no guardrailConfig.
 func guardrailBody(g guardrail) map[string]any {
 	// Marshalling a struct of two strings cannot fail.
 	value, _ := json.Marshal(converseGuardrail{Identifier: g.id, Version: g.version})
@@ -652,6 +669,10 @@ func (r *ModelGatewayReconciler) ensureGatewayResources(ctx context.Context, mg 
 			// Naming a guardrail on an embedding model's call fails the call, so
 			// the route carries none rather than a guardrail that breaks it.
 			unguarded = append(unguarded, unguardedRoute{route: route.Name, gap: gapEmbeddings})
+		case isEmbeddingModel(route):
+			// The same model left at task chat. guardrailConfig in its
+			// InvokeModel body would fail every call it serves.
+			unguarded = append(unguarded, unguardedRoute{route: route.Name, gap: gapEmbeddingModelAsChat})
 		case gap != gapNone:
 			unguarded = append(unguarded, unguardedRoute{route: route.Name, gap: gap})
 		case backendSchemaFor(route) == schemaAWSAnthropic:
