@@ -5,8 +5,14 @@
   "description": "Bedrock model pricing tables (per-million-token) for cost estimation. Refreshed from the AWS Pricing API via scripts/refresh-pricing.mjs.",
   "license": "Apache-2.0",
   "author": "stxkxs",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/nanohype/eks-agent-platform.git",
+    "directory": "packages/pricing"
+  },
   "publishConfig": {
-    "access": "public"
+    "access": "public",
+    "registry": "https://registry.npmjs.org/"
   },
   "main": "./dist/index.js",
   "module": "./dist/index.js",
