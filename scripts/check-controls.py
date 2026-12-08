@@ -356,7 +356,7 @@ CONTROLS = [
         catches="a public package that names no repository, which the registry refuses to publish "
         "with provenance. The rename leaves the object in place and takes away only the key the "
         "registry reads",
-        expect_output="@eks-agent/pricing (packages/pricing)\n    names no repository",
+        expect_output="@eks-agent/pricing (packages/pricing)\n    repository is None",
     ),
     Control(
         gate="check-npm-packages.py",
