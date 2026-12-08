@@ -53,10 +53,11 @@ One IAM policy attached to this cluster's operator role:
 `GenerateDataKey` is not optional. The workgroup enforces SSE-KMS results, so `Decrypt` alone leaves
 every query failing at the **write** step, which the reconciler records as unreadable spend rather
 than as access denied. The budget is then never evaluated and the kill switch cannot fire — but it is
-not silent: the BudgetPolicy goes `BudgetReconciled=False` / `ReconcileFailed`, and
-`agents_budget_spend_unreadable_total` drives the critical `BudgetSpendUnreadable` alert, which was
-added for precisely this shape (a policy whose every tick has failed since it was created, so there
-is no `lastReconciled` series for a lag alert to key on).
+not silent: the BudgetPolicy goes `BudgetReconciled=False` / `ReconcileFailed`, and the tick counts
+on `agents_budget_spend_unreadable_total`. The counter exists for precisely this shape: a policy
+whose every tick has failed since it was created has no `lastReconciled` series for a lag alert to
+key on. Alert rules for the operator's metrics live in eks-gitops, not in this repository, so a page
+on any increase of the counter is an eks-gitops rule.
 
 ## Why there is no scan ceiling
 
@@ -148,8 +149,9 @@ per-cluster resource that has to be created, tagged and destroyed for nobody.
 The workgroup key and the `AthenaQuery` grant ship together on purpose. Publishing the account
 workgroup while the policy permits only this one is AccessDenied on every tick; creating this one
 while the handle still names the account's hands the operator a workgroup its policy does not cover.
-Either half alone produces stale budgets and a kill switch that never fires — loudly, on the same
-`BudgetSpendUnreadable` path as the KMS failure above, but only once a tick has run.
+Either half alone produces stale budgets and a kill switch that never fires. It shows as the KMS
+failure above does, as `BudgetReconciled=False` and a count on
+`agents_budget_spend_unreadable_total`, but only once a tick has run.
 
 ## Consumed by
 
