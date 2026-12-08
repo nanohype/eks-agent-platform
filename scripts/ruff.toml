@@ -6,5 +6,12 @@
 # rules (E4, E7, E9), so it carries no style opinion. RUF100 fails a noqa
 # directive none of these rules uses, so a suppression is never left in place
 # for a rule that is not checked.
+# The oldest Python the scripts are written to run on. CI runs them on its
+# runner's python3 and a developer on whatever python3 is installed, which is
+# why check-chart-version-bump.py keeps a path for interpreters older than
+# 3.12. ruff reports syntax this version cannot parse, so a construct newer
+# than the floor fails here instead of on the oldest interpreter that runs it.
+target-version = "py39"
+
 [lint]
 select = ["E4", "E7", "E9", "F", "RUF100"]
