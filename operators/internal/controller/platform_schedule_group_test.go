@@ -9,6 +9,7 @@ package controller
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -73,7 +74,7 @@ func TestEnsureScheduleGroup_CreatesTheTenantsGroupWhenAbsent(t *testing.T) {
 }
 
 func TestEnsureScheduleGroup_IsIdempotent(t *testing.T) {
-	f := awsfake.NewScheduler("development-incident-response")
+	f := awsfake.NewScheduler()
 	r := &PlatformReconciler{Scheduler: f}
 
 	p := schedulerPlatform("incident-response", platformv1alpha1.CapabilityEventBridgeScheduler)
@@ -82,8 +83,79 @@ func TestEnsureScheduleGroup_IsIdempotent(t *testing.T) {
 			t.Fatalf("reconcile %d: %v", i, err)
 		}
 	}
+	if len(f.Creates) != 1 {
+		t.Errorf("an existing group must not be recreated, got creates=%v", f.Creates)
+	}
+	// The tags it was created with are the ones it should carry, so the
+	// reconciles after the first read them and write nothing.
+	if len(f.ListTags) != 2 || len(f.TagCalls) != 0 {
+		t.Errorf("a group carrying its managed tags must be read, not re-tagged: listed %v, tagged %v", f.ListTags, f.TagCalls)
+	}
+}
+
+// A group whose PlatformId is the bare Platform name bills its schedules under
+// an id no budget reads until the tag converges. Only the differing tag is
+// sent, and a tag the operator does not manage stays.
+func TestEnsureScheduleGroup_ConvergesTagsThatDiffer(t *testing.T) {
+	const group = "development-incident-response"
+	f := awsfake.NewScheduler(group)
+	f.Tags[group] = []schedulertypes.Tag{
+		{Key: aws.String("PlatformId"), Value: aws.String("incident-response")},
+		{Key: aws.String("Environment"), Value: aws.String("development")},
+		{Key: aws.String("ManagedBy"), Value: aws.String(roleManagedBy)},
+		{Key: aws.String("Owner"), Value: aws.String("reliability")},
+	}
+	r := &PlatformReconciler{Scheduler: f}
+
+	p := schedulerPlatform("incident-response", platformv1alpha1.CapabilityEventBridgeScheduler)
+	for i := 0; i < 2; i++ {
+		if err := r.ensureScheduleGroup(context.Background(), p, scheduleGroupCfg); err != nil {
+			t.Fatalf("reconcile %d: %v", i, err)
+		}
+	}
+
 	if len(f.Creates) != 0 {
 		t.Errorf("an existing group must not be recreated, got creates=%v", f.Creates)
+	}
+	if len(f.ListTags) != 2 || f.ListTags[0] != awsfake.ScheduleGroupARN(group) {
+		t.Errorf("each reconcile must read the tags of the group it found, by its ARN: %v", f.ListTags)
+	}
+	if len(f.TagCalls) != 1 || f.TagCalls[0].Group != group {
+		t.Fatalf("the drifted tag must be set on %s once and then left alone, got %v", group, f.TagCalls)
+	}
+	sent := map[string]string{}
+	for _, tg := range f.TagCalls[0].Tags {
+		sent[aws.ToString(tg.Key)] = aws.ToString(tg.Value)
+	}
+	if len(sent) != 1 || sent["PlatformId"] != "dev-analytics-incident-response" {
+		t.Errorf("only the differing managed tag may be sent, got %v", sent)
+	}
+	held := map[string]string{}
+	for _, tg := range f.Tags[group] {
+		held[aws.ToString(tg.Key)] = aws.ToString(tg.Value)
+	}
+	if held["PlatformId"] != "dev-analytics-incident-response" || held["Owner"] != "reliability" || len(held) != 4 {
+		t.Errorf("the group must carry the tenant role's PlatformId and keep its other tags, got %v", held)
+	}
+}
+
+// A group missing a managed tag altogether gets it.
+func TestEnsureScheduleGroup_AddsAMissingManagedTag(t *testing.T) {
+	const group = "development-incident-response"
+	f := awsfake.NewScheduler(group)
+	f.Tags[group] = []schedulertypes.Tag{
+		{Key: aws.String("PlatformId"), Value: aws.String("dev-analytics-incident-response")},
+		{Key: aws.String("Environment"), Value: aws.String("development")},
+	}
+	r := &PlatformReconciler{Scheduler: f}
+
+	p := schedulerPlatform("incident-response", platformv1alpha1.CapabilityEventBridgeScheduler)
+	if err := r.ensureScheduleGroup(context.Background(), p, scheduleGroupCfg); err != nil {
+		t.Fatalf("ensureScheduleGroup: %v", err)
+	}
+	if len(f.TagCalls) != 1 || len(f.TagCalls[0].Tags) != 1 ||
+		aws.ToString(f.TagCalls[0].Tags[0].Key) != "ManagedBy" || aws.ToString(f.TagCalls[0].Tags[0].Value) != roleManagedBy {
+		t.Errorf("the missing ManagedBy tag must be set, and only it: %v", f.TagCalls)
 	}
 }
 
@@ -100,8 +172,9 @@ func TestEnsureScheduleGroup_SkipsPlatformsWithoutTheCapability(t *testing.T) {
 			t.Fatalf("%s: %v", p.Name, err)
 		}
 	}
-	if len(f.Gets) != 0 || len(f.Creates) != 0 {
-		t.Errorf("a Platform without the capability must make no Scheduler call, got gets=%v creates=%v", f.Gets, f.Creates)
+	if len(f.Gets) != 0 || len(f.Creates) != 0 || len(f.ListTags) != 0 || len(f.TagCalls) != 0 {
+		t.Errorf("a Platform without the capability must make no Scheduler call, got gets=%v creates=%v listed=%v tagged=%v",
+			f.Gets, f.Creates, f.ListTags, f.TagCalls)
 	}
 }
 
@@ -146,6 +219,27 @@ func TestEnsureScheduleGroup_RealFailuresSurface(t *testing.T) {
 		r := &PlatformReconciler{Scheduler: f}
 		if err := r.ensureScheduleGroup(context.Background(), schedulerPlatform("ir", platformv1alpha1.CapabilityEventBridgeScheduler), scheduleGroupCfg); err == nil {
 			t.Error("a denied CreateScheduleGroup must fail the reconcile")
+		}
+	})
+	// An existing group whose tags cannot be read or set keeps whatever
+	// attribution it has, so the reconcile says so rather than reporting the
+	// group done.
+	t.Run("list tags", func(t *testing.T) {
+		f := awsfake.NewScheduler("development-ir")
+		f.ListTagsErr = errors.New("AccessDeniedException: not authorized to ListTagsForResource")
+		r := &PlatformReconciler{Scheduler: f}
+		err := r.ensureScheduleGroup(context.Background(), schedulerPlatform("ir", platformv1alpha1.CapabilityEventBridgeScheduler), scheduleGroupCfg)
+		if err == nil || !strings.Contains(err.Error(), "list tags on schedule group development-ir") {
+			t.Errorf("a denied ListTagsForResource must fail the reconcile, naming the group: %v", err)
+		}
+	})
+	t.Run("tag", func(t *testing.T) {
+		f := awsfake.NewScheduler("development-ir")
+		f.TagErr = errors.New("AccessDeniedException: not authorized to TagResource")
+		r := &PlatformReconciler{Scheduler: f}
+		err := r.ensureScheduleGroup(context.Background(), schedulerPlatform("ir", platformv1alpha1.CapabilityEventBridgeScheduler), scheduleGroupCfg)
+		if err == nil || !strings.Contains(err.Error(), "tag schedule group development-ir") {
+			t.Errorf("a denied TagResource must fail the reconcile, naming the group: %v", err)
 		}
 	})
 }

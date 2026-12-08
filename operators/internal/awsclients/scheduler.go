@@ -22,13 +22,16 @@ import (
 // spans any tenant whose name is a hyphen-prefix of another's, and Platform names
 // are DNS-1123 labels with nothing forbidding that pair.
 //
-// Create and read only. Deleting a schedule group deletes every schedule in it,
-// and those are written by the tenant at runtime, not by this operator — the same
-// reason the operator holds no delete on any datastore. A group outlives its
-// Platform.
+// Create, read and tag only. Deleting a schedule group deletes every schedule in
+// it, and those are written by the tenant at runtime, not by this operator — the
+// same reason the operator holds no delete on any datastore. A group outlives its
+// Platform. Tags are read and set so the group's cost attribution converges, and
+// never removed: a tag the operator does not manage is left as it is.
 type Scheduler interface {
 	GetScheduleGroup(ctx context.Context, params *scheduler.GetScheduleGroupInput, optFns ...func(*scheduler.Options)) (*scheduler.GetScheduleGroupOutput, error)
 	CreateScheduleGroup(ctx context.Context, params *scheduler.CreateScheduleGroupInput, optFns ...func(*scheduler.Options)) (*scheduler.CreateScheduleGroupOutput, error)
+	ListTagsForResource(ctx context.Context, params *scheduler.ListTagsForResourceInput, optFns ...func(*scheduler.Options)) (*scheduler.ListTagsForResourceOutput, error)
+	TagResource(ctx context.Context, params *scheduler.TagResourceInput, optFns ...func(*scheduler.Options)) (*scheduler.TagResourceOutput, error)
 }
 
 var _ Scheduler = (*scheduler.Client)(nil)

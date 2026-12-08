@@ -34,7 +34,8 @@ Licensed under the Apache License, Version 2.0 (the "License");
 // with any parameter changed. EventBridge refuses a PutEvents call outside
 // 1-10 entries and fails each entry missing its Source, DetailType or a
 // JSON-object Detail. Scheduler refuses to create a schedule group that
-// already exists and answers ResourceNotFound for one it does not hold.
+// already exists and answers ResourceNotFound for one it does not hold, and
+// refuses a tag call by an ARN that names no schedule group.
 // CloudWatch answers GetMetricData from a script and refuses nothing.
 //
 // Strictness is the default; the exported knob fields inject what a test needs
