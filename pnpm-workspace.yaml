@@ -15,8 +15,12 @@ minimumReleaseAge: 4320
 
 # Force patched transitive versions to clear known advisories. ws, form-data and
 # ip-address ship at runtime via @kubernetes/client-node inside @eks-agent/client;
-# the rest are dev-tree (vitest/tsx, changesets). read-yaml-file is bumped to v2 so
-# it pulls js-yaml 4 and the vulnerable js-yaml 3.x line drops out entirely.
+# the rest are dev-tree (vitest/tsx, changesets). read-yaml-file is held on v2 so it
+# pulls js-yaml 4 and the vulnerable js-yaml 3.x line drops out entirely. It stops
+# at v2 because v3 is ESM-only: @manypkg/get-packages, through which every changesets
+# command reads the workspace, loads it with require, and on v3 every command fails
+# at startup. renovate.json holds it below 3, and CI's `pnpm changeset version`
+# rehearsal fails a change that breaks the release toolchain again.
 #
 # The dev-tree entries are load-bearing rather than cosmetic: a build-time package
 # executes in CI with this repo's credentials, so it is in scope for the same gate
@@ -29,7 +33,7 @@ overrides:
   form-data: "^4.0.6" # CVE-2026-12143 (CRLF header injection)
   ip-address: "^10.7.4" # CVE-2026-69192 (leading-zero octets parsed as decimal, splitting SSRF filters from resolvers), GHSA-rxp7-6hxx-x8q5
   js-yaml: "^4.3.2" # CVE-2026-53550 (merge-key quadratic DoS), CVE-2026-59869 (crafted-document DoS), CVE-2026-59870 (!!omap quadratic DoS), GHSA-2883-xcg3-v3hh (4.3.2)
-  read-yaml-file: "^3.0.0"
+  read-yaml-file: "^2.1.0"
   fast-uri: "^4.2.3" # GHSA-7p8r-x3mc-p8w7 (backslash authority introducer parsed as host), GHSA-333x-w4r6-6crp, GHSA-w74x-v6f9-j3xg, GHSA-wjr9-j795-jxcr, GHSA-xhq7-xmqj-769h
   # GHSA-g3hv-75wg-m249 (globparts amplification DoS), fixed only in minimatch 11.
   # minimatch reaches this tree only through typedoc, which declares ^10.2.5 and
