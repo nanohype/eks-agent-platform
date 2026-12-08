@@ -348,6 +348,25 @@ CONTROLS = [
         "types, which is the one difference between the rule that splits the lockfile and the one "
         "that does not",
     ),
+    Control(
+        gate="check-npm-packages.py",
+        path="packages/pricing/package.json",
+        before='  "repository": {',
+        after='  "repositoryRemovedByControl": {',
+        catches="a public package that names no repository, which the registry refuses to publish "
+        "with provenance. The rename leaves the object in place and takes away only the key the "
+        "registry reads",
+        expect_output="@eks-agent/pricing (packages/pricing)\n    names no repository",
+    ),
+    Control(
+        gate="check-npm-packages.py",
+        path="packages/client/package.json",
+        before='"registry": "https://registry.npmjs.org/"',
+        after='"registry": "https://npm.pkg.github.com/"',
+        catches="a public package that publishes to a registry other than npm's, where neither "
+        "trusted publishing nor its provenance applies",
+        expect_output="publishConfig.registry is 'https://npm.pkg.github.com/'",
+    ),
     # The scope gate's verdict is its exit status, as with `git diff --quiet`:
     # 1 means a changed path is an image input and the image has to be built. It
     # reads the working tree against HEAD by default, so the mutation IS the
