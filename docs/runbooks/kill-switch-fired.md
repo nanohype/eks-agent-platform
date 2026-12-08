@@ -57,7 +57,7 @@ Cause: tenant code bug (out of scope — hand back to tenant). Most useful here:
 
 ## Failure mode: kill-switch fired but the platform never suspended
 
-**Trigger**: `AgentKillSwitchUnrouted`, a page, planned in eks-gitops. Until it lands, the BudgetPolicy's `KillSwitchUnrouted` condition is the only signal. A budget breach published a kill-switch event, but the tenant is _still spending_ — the suspension never landed. This is the dangerous case: the spend ceiling is not being enforced.
+**Trigger**: `AgentKillSwitchUnrouted`, a page, planned in eks-gitops. Until it lands, the BudgetPolicy's `KillSwitchUnrouted` condition and the operator's `agents_killswitch_unrouted_total` counter are the signals. A budget breach published a kill-switch event, but the tenant is _still spending_ — the suspension never landed. This is the dangerous case: the spend ceiling is not being enforced.
 
 The path is: budget reconciler `PutEvents` → EventBridge rule (`<cluster>-killswitch-breach`) → Step Functions (`<cluster>-killswitch`) detaches the tenant's Bedrock baseline policy and tags the tenant role `platform.nanohype.dev/suspended=true` → the PlatformReconciler observes the tag and flips the Platform to `Suspended`. A break anywhere in that chain leaves `BudgetPolicy.status.killSwitchFiredAt` set while the Platform stays `Ready`. The reconciler detects this after a grace window (default 3 budget ticks), sets `KillSwitchUnrouted=True` on the BudgetPolicy, emits `agents_killswitch_unrouted_total`, and re-publishes the breach on a bounded exponential backoff — so a transient EventBridge/SFN blip self-heals, but a real misconfiguration pages.
 

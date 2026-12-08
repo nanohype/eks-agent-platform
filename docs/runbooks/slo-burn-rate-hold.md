@@ -1,6 +1,7 @@
 # Runbook — SLO burn-rate hold
 
-**Triggers**: eks-gitops' `AgentSLOHoldUnobserved` page (a hold was engaged but never observed), or a
+**Triggers**: eks-gitops' `AgentSLOHoldUnobserved` page (a hold was engaged but never observed), its
+`AgentSLOEvaluationStale` ticket (an SLOPolicy not evaluated for 30 minutes), or a
 tenant reporting "ArgoCD says my app is blocked by a sync window".
 
 Two different problems share this page. Find out which one you have first.

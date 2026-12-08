@@ -1,10 +1,10 @@
 # Runbook — reconcile error rate
 
-**Alert**: eks-gitops' `OperatorReconcileErrorRateHigh`, a page. eks-gitops plans error-budget burn rules to replace it.
+**Alert**: eks-gitops' `OperatorReconcileErrorRateHigh`, a page. eks-gitops has proposed error-budget burn rules to replace it.
 
 ## Symptom
 
-`sum(rate(controller_runtime_reconcile_errors_total{namespace="eks-agent-platform"}[5m])) / sum(rate(controller_runtime_reconcile_total{namespace="eks-agent-platform"}[5m])) > 0.05` for 15 minutes — 1-in-20 reconciles are failing.
+`sum(rate(controller_runtime_reconcile_errors_total{namespace="eks-agent-platform"}[5m])) / clamp_min(sum(rate(controller_runtime_reconcile_total{namespace="eks-agent-platform"}[5m])), 0.001) > 0.05` for 15 minutes — 1-in-20 reconciles are failing.
 
 ## Diagnose
 

@@ -109,7 +109,7 @@ var sloHoldUnobservedTotal = prometheus.NewCounterVec(
 // on the CR and returns nil, so it never reaches
 // controller_runtime_reconcile_errors_total, and eks-gitops' OperatorReconcileErrorRateHigh,
 // which reads that counter, cannot see it. Nor can a staleness alert on lastReconciled
-// (eks-gitops plans AgentBudgetEvaluationStale) say why a budget went unevaluated:
+// (eks-gitops has proposed AgentBudgetEvaluationStale) say why a budget went unevaluated:
 // lastReconciled is written only on the success path, so it stops moving without
 // naming the failed spend read.
 //

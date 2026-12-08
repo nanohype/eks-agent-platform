@@ -110,7 +110,7 @@ Or cut a release: `git tag charts-v0.1.0 && git push origin charts-v0.1.0` (trig
 3. The kill-switch Step Functions state machine detaches the baseline policy from the tenant IAM role AND tags the role with `platform.nanohype.dev/suspended=true`.
 4. On its next reconcile (≤60s), the operator's `PlatformReconciler` sees the suspension tag, sets `Platform.status.phase = Suspended`, and `AgentFleetReconciler` tears down the agent Deployments + KEDA ScaledObject so no pods can serve traffic.
 5. eks-gitops' `AgentKillSwitchFired` pages from the moment the reconciler records the breach (step 2) until the kill switch is re-armed.
-6. Recovery: ops removes the IAM tag; next reconcile sees the cleared tag, reattaches the baseline, fleet scales back up. No CR mutation required.
+6. Recovery: ops removes the IAM tag; the next reconcile sees the cleared tag and reattaches the baseline, and the fleet scales back up. Then re-arm the kill switch by clearing the BudgetPolicy's `status.killSwitchFiredAt` (see [platform-suspended.md](docs/runbooks/platform-suspended.md#un-suspend-manual-recovery)). The operator sets it and never clears it, so until it is cleared the switch cannot fire again for that policy and `AgentKillSwitchFired` keeps firing.
 
 Full sequence + recovery in [`docs/runbooks/platform-suspended.md`](./docs/runbooks/platform-suspended.md). Threat model: [`docs/adr/0003-threat-model.md`](./docs/adr/0003-threat-model.md).
 

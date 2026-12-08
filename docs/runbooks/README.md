@@ -1,10 +1,10 @@
 # Runbooks
 
-Operational playbooks for the eks-agent-platform. Each is referenced by `runbook_url` on the Grafana-managed alert rules in `eks-gitops/dashboards/base/alerting/`, so a page links directly to the relevant doc. (The catalog installs the prometheus-operator CRDs and no ruler, so a chart-shipped `PrometheusRule` would be applied everywhere and evaluated nowhere — alert rules belong in eks-gitops, not in this repo's charts.)
+Operational playbooks for the eks-agent-platform. The alert-triggered ones are linked by `runbook_url` from the Grafana-managed alert rules in `eks-gitops/dashboards/base/alerting/`, or will be once a planned rule lands, so a page links directly to the relevant doc. (The catalog installs the prometheus-operator CRDs and no ruler, so a chart-shipped `PrometheusRule` would be applied everywhere and evaluated nowhere — alert rules belong in eks-gitops, not in this repo's charts.)
 
 ## Alert-triggered
 
-The catalog routes on severity alone: a `page` or a `ticket`. A rule marked planned is one eks-gitops has proposed and not yet defined, so nothing fires for it until it lands.
+The catalog routes on severity alone: a `page` or a `ticket`. A rule marked planned is one eks-gitops has proposed and not yet decided or defined, so nothing fires for it until it lands.
 
 | Runbook                                          | Catalog rule in eks-gitops                                                     | Severity |
 | ------------------------------------------------ | ------------------------------------------------------------------------------ | -------- |
@@ -13,6 +13,7 @@ The catalog routes on severity alone: a `page` or a `ticket`. A rule marked plan
 | [reconcile-errors.md](./reconcile-errors.md)     | `OperatorReconcileErrorRateHigh`                                               | page     |
 | [operator-down.md](./operator-down.md)           | `OperatorMetricsAbsent`                                                        | page     |
 | [slo-burn-rate-hold.md](./slo-burn-rate-hold.md) | `AgentSLOHoldUnobserved`                                                       | page     |
+| [slo-burn-rate-hold.md](./slo-burn-rate-hold.md) | `AgentSLOEvaluationStale`                                                      | ticket   |
 | [kill-switch-fired.md](./kill-switch-fired.md)   | `AgentKillSwitchUnrouted`, planned in eks-gitops                               | page     |
 | [budget-stale.md](./budget-stale.md)             | `AgentBudgetEvaluationStale`, planned in eks-gitops                            | ticket   |
 | [vcluster-down.md](./vcluster-down.md)           | `AgentVClusterNotReady`, planned in eks-gitops                                 | ticket   |

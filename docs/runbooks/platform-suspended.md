@@ -47,6 +47,12 @@ aws iam untag-role --role-name "$ROLE_NAME" \
 # Wait for the operator to detect (≤60s with the production reconciler
 # requeue interval). Phase flips to Ready.
 kubectl get platform <platform-name> -w
+
+# Re-arm the kill switch. The operator sets status.killSwitchFiredAt when it
+# publishes the breach and never clears it: until it is cleared the switch
+# cannot fire again for this policy, and AgentKillSwitchFired keeps firing.
+kubectl patch budgetpolicy <name> -n <ns> --subresource=status --type=json \
+  -p '[{"op":"remove","path":"/status/killSwitchFiredAt"}]'
 ```
 
 The next operator reconcile sees the cleared tag, reattaches the baseline policy, resumes reconciling the tenant-key policy + bucket policy, AgentFleet scales back up. **No CR mutation required for recovery.**
