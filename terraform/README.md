@@ -11,7 +11,6 @@ what they own has exactly one instance per account. The rest are per-cluster.
 | ------------------- | ------- | ------------------------------------------------------------------------------------------------------------ |
 | `bedrock-account`   | account | Bedrock model-invocation logging: the account+region singleton, its Object Lock S3 destination, the CloudWatch log group and the delivery role. See [its README](components/bedrock-account/) before a first apply — the configuration is a blind put |
 | `cost-pipeline`     | account | Athena workgroup + Glue database over landing-zone's CUR 2.0 export, the estimates bucket and table, the invocation-cost publisher, the spend-reconciliation view |
-| `bedrock`           | cluster | baseline Guardrail (a guardrail is a named resource, so an account holds many)                              |
 | `cost-access`       | cluster | this cluster's Athena workgroup + the operator's cost-read grant, and the SSM republish the operator reads |
 | `agent-egress`      | cluster | VPC interface + gateway endpoints + optional WAF on the model gateway ALB                                  |
 | `kill-switch`       | cluster | EventBridge bus + Step Functions state machine for budget-breach detach                                    |
@@ -20,6 +19,12 @@ what they own has exactly one instance per account. The rest are per-cluster.
 There is no `model-artifacts` component in this tree. The buckets are owned by landing-zone's
 `agent-iam`, which is their sole writer; components here read their ARNs from the per-cluster SSM
 contract (`/eks-agent-platform/<cluster>/model-artifacts/*`) rather than from a sibling state.
+
+There is no guardrail component in this tree either. A model route that names no guardrail falls
+back to the cluster's baseline guardrail, which is the environment's: landing-zone's
+`bedrock-guardrail`, one per environment. landing-zone's `agent-iam` publishes its id and numbered
+version at `/eks-agent-platform/<cluster>/agent-iam/guardrail_id` and `guardrail_version`. The
+operator reads them at startup, so a new version reaches gateways once the operator restarts.
 
 ## Dependency graph
 
@@ -32,8 +37,8 @@ eval-runtime  → agent-iam          (eval-reports bucket, landing-zone's contra
 ```
 
 The cost path runs account-first: `bedrock-account`, then `cost-pipeline`, then each cluster's
-`cost-access`. Everything else (`bedrock`, `agent-egress`, `kill-switch`)
-applies independently.
+`cost-access`. Everything else (`agent-egress`, `kill-switch`) applies
+independently.
 
 Every edge here is expressed through SSM rather than a terragrunt `dependency` block. That is
 deliberate: terragrunt resolves `dependency` at **parse** time, so a per-cluster leaf pointing at an
@@ -76,7 +81,15 @@ under the cluster prefix rather than the operator reaching across.
 
 Consumers:
 
-- **Operator pod** reads SSM at startup for `agent-iam.operator_role_arn` (its own role), `agent-iam.tenant_iam_path`, `agent-iam.tenant_baseline_policy_arn` (the `agent-iam.*` params are landing-zone's contract, not this tree's), `kill-switch.event_bus_name`, `cost-pipeline.athena_workgroup`, `cost-pipeline.athena_database`, `bedrock.baseline_guardrail_id`, `model-artifacts.bucket_name`.
+- **Operator pod** reads, at startup, the keys it decodes under `/eks-agent-platform/<cluster>/`:
+  - landing-zone's contract, not this tree's: `agent-iam.operator_role_arn` (its own role),
+    `agent-iam.tenant_iam_path`, `agent-iam.tenant_baseline_policy_arn`,
+    `agent-iam.tenant_permissions_boundary_arn`, `agent-iam.guardrail_id`,
+    `agent-iam.guardrail_version`, `model-artifacts.bucket_name` and, where managed monitoring is on,
+    `managed-monitoring.amp_endpoint`;
+  - this tree's: `kill-switch.event_bus_name`, the `cost-pipeline.athena_workgroup`,
+    `cost-pipeline.athena_database` and `cost-pipeline.cur_table_name` that `cost-access`
+    republishes, and `eval-runtime.runner_namespace` and `eval-runtime.eval_reports_bucket`.
 
 ## Backends
 
@@ -97,9 +110,9 @@ aws s3api put-bucket-encryption --bucket "eks-agent-platform-tfstate-${ACCOUNT_I
 
 ```bash
 task tofu:validate
-task tofu:plan ENVIRONMENT=dev COMPONENT=bedrock
-task tofu:apply ENVIRONMENT=dev COMPONENT=bedrock
+task tofu:plan CLUSTER=development-platform COMPONENT=kill-switch
+task tofu:apply CLUSTER=development-platform COMPONENT=kill-switch
 
 # Or, run-all:
-task tofu:apply ENVIRONMENT=dev COMPONENT=all
+task tofu:apply CLUSTER=development-platform COMPONENT=all
 ```

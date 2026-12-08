@@ -477,29 +477,27 @@ CONTROLS = [
     ),
     Control(
         gate="check-ssm-contract.py",
-        path="terraform/components/bedrock/main.tf",
+        path="terraform/components/kill-switch/main.tf",
         # The WHOLE resource, not just its `name` line. Commenting one line
         # leaves an aws_ssm_parameter with no resolvable name, which the gate
         # correctly refuses to evaluate — a different property from the one
         # under test here, and it exits 3 rather than rejecting.
-        before="""resource "aws_ssm_parameter" "baseline_guardrail_id" {
-  count = local.enable_guardrail ? 1 : 0
-  name  = "/eks-agent-platform/${var.cluster_name}/bedrock/baseline_guardrail_id"
+        before="""resource "aws_ssm_parameter" "event_bus_name" {
+  name  = "/eks-agent-platform/${var.cluster_name}/kill-switch/event_bus_name"
   type  = "String"
-  value = aws_bedrock_guardrail.baseline[0].guardrail_id
+  value = aws_cloudwatch_event_bus.killswitch.name
   tags  = local.tags
 }""",
-        after="""# resource "aws_ssm_parameter" "baseline_guardrail_id" {
-#   count = local.enable_guardrail ? 1 : 0
-#   name  = "/eks-agent-platform/${var.cluster_name}/bedrock/baseline_guardrail_id"
+        after="""# resource "aws_ssm_parameter" "event_bus_name" {
+#   name  = "/eks-agent-platform/${var.cluster_name}/kill-switch/event_bus_name"
 #   type  = "String"
-#   value = aws_bedrock_guardrail.baseline[0].guardrail_id
+#   value = aws_cloudwatch_event_bus.killswitch.name
 #   tags  = local.tags
 # }""",
         catches="an SSM producer read from a COMMENT. A commented-out publisher counted as "
         "publishing, so a parameter nobody writes read as written and the gate reported the "
         "contract whole",
-        expect_output="baseline_guardrail_id",
+        expect_output="kill-switch/event_bus_name",
     ),
     Control(
         gate="check-shell-portability.py",
@@ -762,21 +760,32 @@ CONTROLS = [
     ),
     Control(
         gate="check-ssm-contract.py",
-        path="terraform/components/bedrock/main.tf",
-        before="/eks-agent-platform/${var.cluster_name}/bedrock/baseline_guardrail_id",
-        after="/eks-agent-platform/${var.cluster_name}/bedrock/baseline_guardrail_id_orphan",
+        path="terraform/components/kill-switch/main.tf",
+        # A parameter ADDED beside the others, not one renamed. Renaming a
+        # published key also leaves the operator decoding a key nothing writes,
+        # and the gate reports that first and stops, so the rename never reaches
+        # the orphan check this control exists for.
+        before='resource "aws_ssm_parameter" "event_bus_name" {',
+        after='resource "aws_ssm_parameter" "zzsynthetic_orphan" {\n'
+              '  name  = "/eks-agent-platform/${var.cluster_name}/kill-switch/zzsynthetic_orphan"\n'
+              '  type  = "String"\n'
+              '  value = aws_cloudwatch_event_bus.killswitch.name\n'
+              '}\n\n'
+              'resource "aws_ssm_parameter" "event_bus_name" {',
         catches="an SSM parameter published under a name no consumer reads — the operator ignores "
         "keys it does not recognise, so an orphaned contract looks exactly like a working one",
-        expect_output='baseline_guardrail_id',
+        expect_output="kill-switch/zzsynthetic_orphan",
     ),
     Control(
         gate="check-leaf-input-parity.py",
-        path="terraform/live/development-platform/bedrock/terragrunt.hcl",
-        before="  enable_guardrails_baseline = true",
-        after="",
+        path="terraform/live/development-platform/agent-egress/terragrunt.hcl",
+        # Derived: the input's value is each environment's to move, and the
+        # property under test is that the input is set at all.
+        anchor=r"(?m)^  enable_waf +=[^\n]*\n",
+        rewrite=lambda m: "",
         catches="one environment dropping an input its siblings set — three environments run the same "
         "component, so a decision one of them makes is a decision all of them have to make",
-        expect_output='enable_guardrails_baseline',
+        expect_output='enable_waf',
     ),
     Control(
         gate="check-vcluster-chart.py",
@@ -845,15 +854,18 @@ CONTROLS = [
     # opener and 130 lines of live Terraform vanished — three published
     # parameters with them, while the gate reported the contract whole. The
     # property under test is that a comment mentioning a slash-star does not
-    # remove the resources under it.
+    # remove the resources under it. --verbose lists every parameter the gate
+    # accounted for, and the expected one is the file's last, below the planted
+    # comment.
     Control(
         gate="check-ssm-contract.py",
-        path="terraform/components/bedrock/main.tf",
-        before='resource "aws_ssm_parameter" "baseline_guardrail_id" {',
+        path="terraform/components/kill-switch/main.tf",
+        before='resource "aws_ssm_parameter" "event_bus_name" {',
         after='# reports/{platform}/manifests/* are written beside this\n'
-              'resource "aws_ssm_parameter" "baseline_guardrail_id" {',
+              'resource "aws_ssm_parameter" "event_bus_name" {',
+        args=["--verbose"],
         catches="a hash comment containing a slash-star erasing the resources below it",
-        expect_output="21 parameters published",
+        expect_output="kill-switch/state_machine_arn",
         expect_reject=False,
     ),
     # Per FEATURE, not per spelling: -n is the same absence as -A, and the table

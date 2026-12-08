@@ -9,7 +9,7 @@
 #        /eks-agent-platform/<cluster>/…
 #      not the bare environment token. model-import is the one landing-zone
 #      component that keys on environment; its docs may say so explicitly.
-#      Everything else (agent-iam, kill-switch, bedrock, …) is cluster-keyed.
+#      Everything else (agent-iam, kill-switch, eval-runtime, …) is cluster-keyed.
 #
 # Sibling to scripts/no-placeholders.sh — same "prose is a contract" idea.
 set -euo pipefail
@@ -84,7 +84,7 @@ if [ -n "$hits" ]; then
   echo "SSM contract is cluster-keyed — use the EKS cluster name, not an environment:"
   echo "$hits"
   echo
-  echo "Operator + agent-iam + kill-switch + bedrock + … all key on cluster name."
+  echo "Operator + agent-iam + kill-switch + eval-runtime + … all key on cluster name."
   echo "model-import is the documented environment-keyed exception."
   fail=1
 fi

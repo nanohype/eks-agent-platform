@@ -73,8 +73,8 @@ func TestLoad_DecodesEveryKnownKeyAcrossPages(t *testing.T) {
 			"agent-iam/tenant_baseline_policy_arn":      "arn:baseline",
 			"agent-iam/tenant_permissions_boundary_arn": "arn:boundary",
 			"model-artifacts/bucket_name":               "artifacts",
-			"bedrock/baseline_guardrail_id":             "gr-1",
-			"bedrock/baseline_guardrail_version":        "3",
+			"agent-iam/guardrail_id":                    "gr-1",
+			"agent-iam/guardrail_version":               "3",
 			"kill-switch/event_bus_name":                "bus",
 			"cost-pipeline/athena_workgroup":            "wg",
 			"cost-pipeline/athena_database":             "db",
@@ -91,25 +91,27 @@ func TestLoad_DecodesEveryKnownKeyAcrossPages(t *testing.T) {
 	if f.pageCalls < 2 {
 		t.Errorf("expected pagination to make two calls, got %d", f.pageCalls)
 	}
-	checks := map[string]string{
-		"ClusterName":                  cfg.ClusterName,
-		"OperatorRoleARN":              cfg.OperatorRoleARN,
-		"TenantIAMPath":                cfg.TenantIAMPath,
-		"TenantBaselinePolicyARN":      cfg.TenantBaselinePolicyARN,
-		"TenantPermissionsBoundaryARN": cfg.TenantPermissionsBoundaryARN,
-		"ArtifactsBucketName":          cfg.ArtifactsBucketName,
-		"BaselineGuardrailID":          cfg.BaselineGuardrailID,
-		"BaselineGuardrailVersion":     cfg.BaselineGuardrailVersion,
-		"KillSwitchEventBusName":       cfg.KillSwitchEventBusName,
-		"AthenaWorkgroup":              cfg.AthenaWorkgroup,
-		"AthenaDatabase":               cfg.AthenaDatabase,
-		"CURTableName":                 cfg.CURTableName,
-		"EvalRunnerNamespace":          cfg.EvalRunnerNamespace,
-		"EvalReportsBucket":            cfg.EvalReportsBucket,
+	// Each field must hold the value its own key carried. The values are
+	// distinct, so a case arm that assigns into a sibling's field fails here.
+	checks := []struct{ field, got, want string }{
+		{"ClusterName", cfg.ClusterName, "dev-analytics"},
+		{"OperatorRoleARN", cfg.OperatorRoleARN, "arn:op"},
+		{"TenantIAMPath", cfg.TenantIAMPath, "/agents/"},
+		{"TenantBaselinePolicyARN", cfg.TenantBaselinePolicyARN, "arn:baseline"},
+		{"TenantPermissionsBoundaryARN", cfg.TenantPermissionsBoundaryARN, "arn:boundary"},
+		{"ArtifactsBucketName", cfg.ArtifactsBucketName, "artifacts"},
+		{"BaselineGuardrailID", cfg.BaselineGuardrailID, "gr-1"},
+		{"BaselineGuardrailVersion", cfg.BaselineGuardrailVersion, "3"},
+		{"KillSwitchEventBusName", cfg.KillSwitchEventBusName, "bus"},
+		{"AthenaWorkgroup", cfg.AthenaWorkgroup, "wg"},
+		{"AthenaDatabase", cfg.AthenaDatabase, "db"},
+		{"CURTableName", cfg.CURTableName, "cur_table"},
+		{"EvalRunnerNamespace", cfg.EvalRunnerNamespace, "evals"},
+		{"EvalReportsBucket", cfg.EvalReportsBucket, "eval-reports"},
 	}
-	for field, got := range checks {
-		if got == "" {
-			t.Errorf("Config.%s not populated from SSM", field)
+	for _, c := range checks {
+		if c.got != c.want {
+			t.Errorf("Config.%s: got %q, want %q from SSM", c.field, c.got, c.want)
 		}
 	}
 	if cfg.Environment != "development" || cfg.Region != "us-west-2" {
