@@ -107,10 +107,11 @@ var sloHoldUnobservedTotal = prometheus.NewCounterVec(
 //
 // It exists because the failure is otherwise invisible. Reconcile records the error
 // on the CR and returns nil, so it never reaches
-// controller_runtime_reconcile_errors_total and the four ReconcileErrorBudget*Burn
-// alerts cannot see it. BudgetReconcileLag cannot cover it either: lastReconciled is
-// written only on the success path, so a BudgetPolicy that has never once succeeded
-// has no series at all and the lag expression yields an empty vector.
+// controller_runtime_reconcile_errors_total, and eks-gitops' OperatorReconcileErrorRateHigh,
+// which reads that counter, cannot see it. Nor can a staleness alert on lastReconciled
+// (eks-gitops plans AgentBudgetEvaluationStale) say why a budget went unevaluated:
+// lastReconciled is written only on the success path, so it stops moving without
+// naming the failed spend read.
 //
 // A tenant whose query fails on every tick from day one is a tenant with no budget
 // enforcement, and before this the only evidence was a condition on one CR. Zero is

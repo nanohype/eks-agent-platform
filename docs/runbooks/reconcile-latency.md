@@ -1,10 +1,10 @@
-# Runbook — ReconcileLatencyHigh
+# Runbook — reconcile latency
 
-**Severity**: warning. **Pages**: Slack #oncall only (no PagerDuty).
+**Alerts**: eks-gitops' `OperatorReconcileLatencyFastBurn` and `OperatorReconcileLatencySlowBurn` page; `OperatorReconcileLatencyTicketBurn1d` and `OperatorReconcileLatencyTicketBurn3d` open tickets.
 
 ## Symptom
 
-Operator's reconcile p99 has been above 1s for 10 minutes sustained, for a specific controller (Platform / ModelGateway / AgentFleet / Budget / Eval / Tenant).
+The operator's latency objective is 99% of reconciles within 1s, across every controller (Platform / ModelGateway / AgentFleet / Budget / Eval / Tenant). The four rules fire on how fast that budget burns, each over a long and a short window: 2% of it in an hour (`FastBurn`), 5% in six hours (`SlowBurn`), and 10% in a day or in three days (the two ticket burns).
 
 ## Diagnose
 
@@ -36,7 +36,7 @@ Each controller has typical bottlenecks:
 
 ## Recover
 
-p99 should fall below 1s within 1-2 reconcile cycles after the bottleneck clears. The alert resolves automatically when 10m of healthy latency reads.
+p99 should fall below 1s within 1-2 reconcile cycles after the bottleneck clears. Each rule fires only while both of its windows burn, so it resolves once its shorter window recovers.
 
 ## Postmortem (optional)
 

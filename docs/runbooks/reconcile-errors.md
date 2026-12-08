@@ -1,10 +1,10 @@
-# Runbook — ReconcileErrorRateHigh
+# Runbook — reconcile error rate
 
-**Severity**: critical. **Pages**: PagerDuty + Slack #incidents.
+**Alert**: eks-gitops' `OperatorReconcileErrorRateHigh`, a page. eks-gitops plans error-budget burn rules to replace it.
 
 ## Symptom
 
-`agents:reconcile_error_rate:5m > 0.05` for 15 minutes — 1-in-20 reconciles are failing.
+`sum(rate(controller_runtime_reconcile_errors_total{namespace="eks-agent-platform"}[5m])) / sum(rate(controller_runtime_reconcile_total{namespace="eks-agent-platform"}[5m])) > 0.05` for 15 minutes — 1-in-20 reconciles are failing.
 
 ## Diagnose
 
@@ -35,7 +35,7 @@ aws cloudtrail lookup-events \
 
 ## Recover
 
-Error rate falls within 1-2 reconcile cycles once the root cause is addressed. Alert resolves at 15m of healthy reads.
+Error rate falls within 1-2 reconcile cycles once the root cause is addressed, and the alert resolves once the five-minute ratio is back under 5%.
 
 ## Postmortem
 

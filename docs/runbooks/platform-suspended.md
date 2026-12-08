@@ -1,6 +1,6 @@
-# Runbook — PlatformSuspended
+# Runbook — a Platform is suspended
 
-**Severity**: critical. **Pages**: PagerDuty + Slack #incidents + the tenant's persona channel.
+**Alert**: none of its own. eks-gitops' `AgentKillSwitchFired` pages as soon as the BudgetPolicy records the breach, stays firing until the kill switch is re-armed, and links eks-gitops' own runbook.
 
 ## Symptom
 
