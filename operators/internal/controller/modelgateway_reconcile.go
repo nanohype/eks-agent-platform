@@ -835,9 +835,10 @@ func routeLabels(platformName, modelFamily string) map[string]string {
 // ensureGatewayResources creates. Tolerates NoKindMatch (data-plane CRDs not
 // installed) and NotFound.
 //
-// The Gateway goes last. Deleting it first would tear down the Envoy Deployment
-// while routes still pointed at it, so in-flight requests would fail rather than
-// drain.
+// The Gateway goes after everything that routes through it, and only the
+// EnvoyProxy it names follows. Deleting it first would tear down the Envoy
+// Deployment while routes still pointed at it, so in-flight requests would fail
+// rather than drain.
 func (r *ModelGatewayReconciler) cleanupGatewayResources(ctx context.Context, mg *agentsv1alpha1.ModelGateway) error {
 	platform, err := r.resolvePlatform(ctx, mg)
 	if err != nil {

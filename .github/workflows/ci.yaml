@@ -1118,7 +1118,8 @@ jobs:
       # make coverage-check runs the envtest + unit suite over a merged
       # -coverpkg=./internal/... profile, then enforces the org coverage floor
       # per package (75%), a per-file 100% on the security-critical IAM, S3
-      # bucket-policy and RBAC files, and documented lower floors for
+      # bucket-policy and RBAC files and on the model gateway reconciler that
+      # applies each route's guardrail, and documented lower floors for
       # agentctl/awsclients. A drop below any floor fails here rather than
       # shipping an unproven control.
       # promtool executes the PromQL the SLO reconciler builds against synthetic

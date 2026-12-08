@@ -54,12 +54,14 @@ import (
 // file it detects rendering one has no entry at 100.
 //
 // One file is here for what it enforces rather than what it authorizes: the
-// model gateway reconciler. It sets each model route's Bedrock guardrail where
-// the route's upstream call reads it, removes the caller's guardrail
-// configuration from every guarded anthropic-family route, and names every
-// route served without a guardrail in GuardrailUnenforced. That is the
-// content-safety boundary in front of every model call. The detector does not
-// recognise it, so its entry is kept by hand.
+// model gateway reconciler. It sets the Bedrock guardrail where each guarded
+// route's upstream call reads it, removes the caller's guardrail configuration
+// from every guarded anthropic-family route, and names in GuardrailUnenforced
+// each route it renders without a guardrail. That is the content-safety
+// boundary in front of every model call.
+// TestGuardrailAppliersCarryTheFileFloor holds every file under internal/ that
+// writes a backend reference's header or body mutation, where a route's
+// guardrail goes, at 100.
 //
 // The list below is the authority; this paragraph describes it. Adding an entry
 // without extending the description leaves a reader counting one set and the

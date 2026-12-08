@@ -51,24 +51,27 @@ func renderedRouteExists(t *testing.T, cl client.Client) bool {
 func TestModelGatewayRenderStopsAtAFailedWrite(t *testing.T) {
 	s := mgwScheme(t)
 	ctx := context.Background()
+	gateway, backend, route := ctrlTestPlatform+"-gateway", ctrlTestPlatform+"-bedrock", ctrlTestPlatform+"-chat"
 	for _, tc := range []struct {
 		kind string
+		// object is how the error names the write: verb, kind and name.
+		object string
 		// deleted: the write is the delete of the rate-limit policy, which the
 		// render makes when no route sets a limit.
 		deleted bool
 		// routeWritten: the AIGatewayRoute goes on before this write.
 		routeWritten bool
 	}{
-		{kind: "EnvoyProxy"},
-		{kind: "Gateway"},
-		{kind: "ClientTrafficPolicy"},
-		{kind: "Backend"},
-		{kind: "BackendTLSPolicy"},
-		{kind: "AIServiceBackend"},
-		{kind: "BackendSecurityPolicy"},
-		{kind: "AIGatewayRoute"},
-		{kind: "BackendTrafficPolicy", routeWritten: true},
-		{kind: "BackendTrafficPolicy", deleted: true, routeWritten: true},
+		{kind: "EnvoyProxy", object: "ensure EnvoyProxy " + gateway},
+		{kind: "Gateway", object: "ensure Gateway " + gateway},
+		{kind: "ClientTrafficPolicy", object: "ensure ClientTrafficPolicy " + gateway + "-buffer"},
+		{kind: "Backend", object: "ensure Backend " + backend},
+		{kind: "BackendTLSPolicy", object: "ensure BackendTLSPolicy " + backend + "-tls"},
+		{kind: "AIServiceBackend", object: "ensure AIServiceBackend " + route},
+		{kind: "BackendSecurityPolicy", object: "ensure BackendSecurityPolicy " + route},
+		{kind: "AIGatewayRoute", object: "ensure AIGatewayRoute " + gateway},
+		{kind: "BackendTrafficPolicy", object: "ensure BackendTrafficPolicy " + gateway + "-ratelimit", routeWritten: true},
+		{kind: "BackendTrafficPolicy", object: "delete BackendTrafficPolicy " + gateway + "-ratelimit", deleted: true, routeWritten: true},
 	} {
 		name := tc.kind
 		if tc.deleted {
@@ -98,8 +101,8 @@ func TestModelGatewayRenderStopsAtAFailedWrite(t *testing.T) {
 				}
 			}
 			res, err := r.reconcileSelf(ctx, mg)
-			if !errors.Is(err, errAPIServer) || !strings.Contains(err.Error(), tc.kind) {
-				t.Fatalf("got %v, want the failed %s write, named", err, tc.kind)
+			if !errors.Is(err, errAPIServer) || !strings.Contains(err.Error(), tc.object+":") {
+				t.Fatalf("got %v, want the failed write named as %q", err, tc.object)
 			}
 			if res.phase != "" || res.endpoint != "" || len(res.routes) != 0 {
 				t.Errorf("a failed render reported phase %q, endpoint %q and routes %v", res.phase, res.endpoint, res.routes)
@@ -205,7 +208,8 @@ func TestModelGatewayDataPlaneReadsOnlyProgrammed(t *testing.T) {
 
 // TestCleanupGatewayResourcesStopsAtAFailedDelete: a delete or read the API
 // server refuses is returned, so the finalizer stays and the next pass tries
-// again. The Gateway, deleted last so in-flight requests drain, is still there.
+// again. The Gateway, deleted after everything that routes through it, is still
+// there.
 func TestCleanupGatewayResourcesStopsAtAFailedDelete(t *testing.T) {
 	s := mgwScheme(t)
 	ctx := context.Background()
