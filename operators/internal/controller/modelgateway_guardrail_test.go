@@ -99,8 +99,8 @@ func TestModelGatewayDraftBaselineIsNotApplied(t *testing.T) {
 // headers. A chat route on any other family goes through Converse, so it
 // carries it in the request body. An embeddings route carries none, because
 // Bedrock refuses a call naming a guardrail on an embedding model, and neither
-// does an imported route or a route nothing resolves a guardrail for. Those
-// three are reported.
+// does an embedding model left at task chat, an imported route or a route
+// nothing resolves a guardrail for. Those four are reported.
 func TestModelGatewayGuardrailGaps(t *testing.T) {
 	s := mgwScheme(t)
 	cl := readyPlatform(t, s)
@@ -115,6 +115,8 @@ func TestModelGatewayGuardrailGaps(t *testing.T) {
 				{Name: "claude", ModelFamily: "anthropic", ModelID: "anthropic.claude-sonnet-4-6-v1:0", GuardrailRef: routeRef},
 				{Name: "nova", ModelFamily: "amazon-nova", ModelID: "amazon.nova-pro-v1:0", GuardrailRef: routeRef},
 				{Name: "embed", ModelFamily: "amazon-titan", ModelID: "amazon.titan-embed-text-v2:0", Task: agentsv1alpha1.RouteTaskEmbeddings, GuardrailRef: routeRef},
+				// The same kind of model, left at the default task.
+				{Name: "titan", ModelFamily: "amazon-titan", ModelID: "amazon.titan-embed-text-v2:0", GuardrailRef: routeRef},
 				{Name: "oss", ModelSource: agentsv1alpha1.ModelSourceImported, ModelID: "arn:aws:bedrock:us-west-2:123456789012:imported-model/abc123", GuardrailRef: routeRef},
 				// No ref, no gateway default and no baseline on this reconciler.
 				{Name: "bare", ModelFamily: "anthropic", ModelID: "anthropic.claude-haiku-4-5-v1:0"},
@@ -129,6 +131,7 @@ func TestModelGatewayGuardrailGaps(t *testing.T) {
 
 	want := []unguardedRoute{
 		{route: "embed", gap: gapEmbeddings},
+		{route: "titan", gap: gapEmbeddingModelAsChat},
 		{route: "oss", gap: gapImportedModel},
 		{route: "bare", gap: gapNoGuardrail},
 	}
@@ -151,7 +154,7 @@ func TestModelGatewayGuardrailGaps(t *testing.T) {
 	if got := backendRefHeaders(t, nova); len(got) != 0 {
 		t.Errorf("Converse does not read the guardrail headers, so a Converse route must not carry them, got %v", got)
 	}
-	for _, route := range []string{"embed", "oss", "bare"} {
+	for _, route := range []string{"embed", "titan", "oss", "bare"} {
 		rule := ruleFor(t, rules, route)
 		if h, b := backendRefHeaders(t, rule), backendRefBody(t, rule); len(h) != 0 || len(b) != 0 {
 			t.Errorf("route %s carries no guardrail, so it must carry no guardrail headers or body, got %v and %v", route, h, b)
@@ -165,7 +168,7 @@ func TestModelGatewayGuardrailGaps(t *testing.T) {
 	// One clause per gap, in a fixed order, so the message reads the same on
 	// every pass and names each route beside why it is unguarded.
 	clauses := strings.Split(strings.TrimPrefix(cond.Message, "served without a guardrail on every call: "), "; ")
-	wantPrefixes := []string{"oss (an imported model", "embed (an embedding model", "bare (no guardrail resolved"}
+	wantPrefixes := []string{"oss (an imported model", "embed (an embedding model:", "titan (an embedding model left at task chat", "bare (no guardrail resolved"}
 	if len(clauses) != len(wantPrefixes) {
 		t.Fatalf("message %q: got %d clauses want %d", cond.Message, len(clauses), len(wantPrefixes))
 	}
@@ -260,5 +263,41 @@ func TestModelGatewayGuardedRoutesReportNone(t *testing.T) {
 	cond := guardrailCondition(mg, res.routesRendered(), res.unguarded)
 	if cond.Status != metav1.ConditionFalse || cond.Reason != "AllRoutesGuarded" {
 		t.Errorf("condition: got %s/%s want False/AllRoutesGuarded", cond.Status, cond.Reason)
+	}
+}
+
+// TestIsEmbeddingModel: the embedding models of the families a route can name,
+// by foundation-model id or inference-profile id, and none of their chat or
+// text siblings.
+func TestIsEmbeddingModel(t *testing.T) {
+	for _, tc := range []struct {
+		route agentsv1alpha1.ModelRouteSpec
+		want  bool
+	}{
+		{agentsv1alpha1.ModelRouteSpec{ModelID: "amazon.titan-embed-text-v2:0"}, true},
+		{agentsv1alpha1.ModelRouteSpec{ModelID: "amazon.titan-embed-image-v1"}, true},
+		{agentsv1alpha1.ModelRouteSpec{ModelID: "amazon.titan-embed-g1-text-02"}, true},
+		{agentsv1alpha1.ModelRouteSpec{ModelID: "amazon.nova-2-multimodal-embeddings-v1:0"}, true},
+		{agentsv1alpha1.ModelRouteSpec{ModelID: "cohere.embed-english-v3"}, true},
+		{agentsv1alpha1.ModelRouteSpec{ModelID: "cohere.embed-v4:0"}, true},
+		{agentsv1alpha1.ModelRouteSpec{ModelID: "us.cohere.embed-v4:0"}, true},
+		// The model called is the inference profile's when the route sets one.
+		{agentsv1alpha1.ModelRouteSpec{ModelID: "cohere.embed-v4:0", CrossRegionProfile: "global.cohere.embed-v4:0"}, true},
+		{agentsv1alpha1.ModelRouteSpec{ModelID: "anthropic.claude-sonnet-4-6-v1:0", CrossRegionProfile: "us.cohere.embed-v4:0"}, true},
+		{agentsv1alpha1.ModelRouteSpec{ModelID: "amazon.titan-embed-text-v2:0", CrossRegionProfile: "us.anthropic.claude-sonnet-4-6"}, false},
+		// A profile ARN may name an application inference profile, whose ARN
+		// names no model, so the route's modelId stands for the model then.
+		{agentsv1alpha1.ModelRouteSpec{ModelID: "cohere.embed-v4:0", CrossRegionProfile: "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/a1b2c3d4e5f6"}, true},
+		{agentsv1alpha1.ModelRouteSpec{ModelID: "anthropic.claude-sonnet-4-6-v1:0", CrossRegionProfile: "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/a1b2c3d4e5f6"}, false},
+		{agentsv1alpha1.ModelRouteSpec{ModelID: "amazon.titan-text-premier-v1:0"}, false},
+		{agentsv1alpha1.ModelRouteSpec{ModelID: "amazon.nova-pro-v1:0"}, false},
+		{agentsv1alpha1.ModelRouteSpec{ModelID: "amazon.nova-pro-v1:0", CrossRegionProfile: "us.amazon.nova-pro-v1:0"}, false},
+		{agentsv1alpha1.ModelRouteSpec{ModelID: "cohere.command-r-plus-v1:0"}, false},
+		{agentsv1alpha1.ModelRouteSpec{ModelID: "cohere.rerank-v3-5:0"}, false},
+		{agentsv1alpha1.ModelRouteSpec{ModelID: "anthropic.claude-sonnet-4-6-v1:0"}, false},
+	} {
+		if got := isEmbeddingModel(tc.route); got != tc.want {
+			t.Errorf("isEmbeddingModel(%s, profile %q) = %v, want %v", tc.route.ModelID, tc.route.CrossRegionProfile, got, tc.want)
+		}
 	}
 }

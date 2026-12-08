@@ -1043,6 +1043,16 @@ func TestEvalIdentityCondition(t *testing.T) {
 		t.Errorf("failed pass: %+v", c)
 	}
 
+	// A failed AWS call reads without the ID AWS gave the request, so a
+	// failure that persists writes the same message on every pass.
+	refused := sdkError("IAM", "CreateRole", "7f1e-request", &smithy.GenericAPIError{Code: "AccessDenied", Message: "not authorized to perform: iam:CreateRole"})
+	r.setEvalIdentityCondition(p, evalIdentityUnmanaged, fmt.Errorf("iam CreateRole production-cluster-analytics-eval: %w", refused))
+	c = get()
+	if c == nil || c.Status != metav1.ConditionFalse || c.Reason != "ReconcileFailed" || strings.Contains(c.Message, "7f1e-request") ||
+		!strings.Contains(c.Message, "IAM CreateRole: AccessDenied: not authorized to perform: iam:CreateRole") {
+		t.Errorf("failed AWS call: %+v", c)
+	}
+
 	r.setEvalIdentityCondition(p, evalIdentityDeferred, nil)
 	c = get()
 	if c == nil || c.Status != metav1.ConditionFalse || c.Reason != "RuntimeNamespaceAbsent" || !strings.Contains(c.Message, "namespace evals") {

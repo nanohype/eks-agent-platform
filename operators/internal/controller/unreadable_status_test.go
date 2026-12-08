@@ -87,6 +87,7 @@ var stateNamedConditions = map[string]bool{
 	"NamespaceReady":      true,
 	"VClusterReady":       true,
 	"RoutesReconciled":    true,
+	"ScheduleGroupTagged": true,
 	"SessionReconciled":   true,
 	"SLOEvaluated":        true,
 	"WorkersReconciled":   true,

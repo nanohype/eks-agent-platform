@@ -123,6 +123,23 @@ var budgetSpendUnreadableTotal = prometheus.NewCounterVec(
 	[]string{"namespace", "budgetpolicy", "platform"},
 )
 
+// scheduleGroupTagsUnconvergedTotal counts reconciles where a Platform's
+// schedule group exists but its managed tags were not read or set, so its
+// schedules' invocations may bill under a PlatformId no budget reads.
+//
+// It exists for the same reason as budgetSpendUnreadableTotal. The schedule
+// group step reports a tag failure on the Platform's ScheduleGroupTagged
+// condition and lets the rest of the IAM step run, so the failure never
+// reaches controller_runtime_reconcile_errors_total. Zero is the healthy value,
+// and the series goes when its Platform does.
+var scheduleGroupTagsUnconvergedTotal = prometheus.NewCounterVec(
+	prometheus.CounterOpts{
+		Name: "agents_schedule_group_tags_unconverged_total",
+		Help: "Reconciles where a Platform's schedule group tags were not read or set, so its schedules' invocations may bill under a PlatformId no budget reads.",
+	},
+	[]string{"namespace", "platform"},
+)
+
 // forgetSLOPolicySeries drops every series an SLOPolicy owns. Called when the CR
 // is gone so a deleted objective does not leave a stale burn rate on a dashboard
 // forever — the same cleanup fleetReadyAgents and evalSuiteScore do on delete.
@@ -137,6 +154,6 @@ func init() {
 	ctrlmetrics.Registry.MustRegister(
 		killSwitchUnroutedTotal, fleetReadyAgents, evalSuiteScore,
 		sloBurnRate, sloHoldActive, sloHoldUnobservedTotal,
-		budgetSpendUnreadableTotal,
+		budgetSpendUnreadableTotal, scheduleGroupTagsUnconvergedTotal,
 	)
 }

@@ -211,6 +211,9 @@ func (r *PlatformReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 				return ctrl.Result{}, fmt.Errorf("remove finalizer: %w", err)
 			}
 		}
+		// Drop the Platform's series so a deleted Platform leaves no stale
+		// count behind.
+		scheduleGroupTagsUnconvergedTotal.DeleteLabelValues(platform.Namespace, platform.Name)
 		return ctrl.Result{}, nil
 	}
 
@@ -461,6 +464,9 @@ func (r *PlatformReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 					strings.Join(names, ", "))
 			}
 		}
+		// The schedule group's tags, reported rather than failing the IAM step.
+		// The periodic requeue every IAM-wired pass ends with retries a failure.
+		r.reportScheduleGroup(ctx, platform, susp.ScheduleGroup)
 		upsertCondition(&platform.Status.Conditions, metav1.Condition{
 			Type:               "NamespaceReady",
 			Status:             metav1.ConditionTrue,
