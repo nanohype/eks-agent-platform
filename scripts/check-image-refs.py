@@ -70,8 +70,10 @@ OPERATORS = ROOT / "operators"
 # nothing ever asked the registry about it.
 #
 # Anchored on the registry rather than on a variable name, so a second one added
-# later is caught without editing a list.
-GO_IMAGE_REF = re.compile(r'"(ghcr\.io/[^"\s]+:[^"\s]+)"')
+# later is caught without editing a list. It requires no tag: a constant that
+# names none is still a reference, one that names no release, and requiring the
+# colon here would hide exactly that one from the check.
+GO_IMAGE_REF = re.compile(r'"(ghcr\.io/[^"\s]+)"')
 
 # How a template pulls in a files/ tree, and the string rewrites it applies on
 # the way out.
