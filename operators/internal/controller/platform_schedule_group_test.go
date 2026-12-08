@@ -13,8 +13,10 @@ import (
 	"testing"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/scheduler"
 	schedulertypes "github.com/aws/aws-sdk-go-v2/service/scheduler/types"
 	"github.com/aws/smithy-go"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/tools/events"
@@ -200,18 +202,62 @@ func TestEnsureScheduleGroup_NoClientIsNotAnError(t *testing.T) {
 	}
 }
 
-// A concurrent reconcile of the same Platform can lose the create race. The
-// postcondition is that the group exists, so the conflict is success — not an
-// error that would fail the whole IAM reconcile and leave the tenant role
-// half-written.
-func TestEnsureScheduleGroup_ConflictIsSuccess(t *testing.T) {
+// racedScheduler is a Scheduler whose group someone else creates, with tags of
+// their own, between the reconciler's GetScheduleGroup and its
+// CreateScheduleGroup, so the create conflicts.
+type racedScheduler struct {
+	*awsfake.Scheduler
+	tags []schedulertypes.Tag
+}
+
+func (s racedScheduler) CreateScheduleGroup(ctx context.Context, in *scheduler.CreateScheduleGroupInput, opts ...func(*scheduler.Options)) (*scheduler.CreateScheduleGroupOutput, error) {
+	s.Lock()
+	s.Existing[aws.ToString(in.Name)] = true
+	s.Tags[aws.ToString(in.Name)] = s.tags
+	s.Unlock()
+	return s.Scheduler.CreateScheduleGroup(ctx, in, opts...)
+}
+
+// The group can be created between the step's read and its create, by another
+// replica's reconcile of the same Platform or out of band. The postcondition is
+// that the group exists, so the conflict is success, not an error that would
+// fail the whole IAM reconcile and leave the tenant role half-written. The
+// group carries whatever tags its creator gave it, so the step reads it again
+// and converges them, as for any group that exists.
+func TestEnsureScheduleGroup_ConflictConvergesTheCreatorsTags(t *testing.T) {
 	f := awsfake.NewScheduler()
-	f.CreateErr = &schedulertypes.ConflictException{}
-	r := &PlatformReconciler{Scheduler: f}
+	r := &PlatformReconciler{Scheduler: racedScheduler{Scheduler: f, tags: []schedulertypes.Tag{
+		{Key: aws.String(platformIDTagKey), Value: aws.String("incident-response")},
+	}}}
 
 	p := schedulerPlatform("incident-response", platformv1alpha1.CapabilityEventBridgeScheduler)
-	if res, err := r.ensureScheduleGroup(context.Background(), p, scheduleGroupCfg); err != nil || !res.Managed {
-		t.Errorf("a create conflict means the group exists, which is the postcondition: %v, %+v", err, res)
+	res, err := r.ensureScheduleGroup(context.Background(), p, scheduleGroupCfg)
+	if err != nil || !res.Managed || res.TagsErr != nil {
+		t.Fatalf("a create conflict means the group exists, which is the postcondition: %v, %+v", err, res)
+	}
+	if len(f.Gets) != 2 || len(f.ListTags) != 1 {
+		t.Errorf("the group must be read again after the conflict and its tags listed: gets %v, tag reads %v", f.Gets, f.ListTags)
+	}
+	held := map[string]string{}
+	for _, tg := range f.Tags["development-incident-response"] {
+		held[aws.ToString(tg.Key)] = aws.ToString(tg.Value)
+	}
+	if want := platformCostID(scheduleGroupCfg.ClusterName, p.Name); held[platformIDTagKey] != want {
+		t.Errorf("the creator's PlatformId must be converged to %q: %v", want, held)
+	}
+}
+
+// A conflict whose group no read then finds fails the step, as a failed first
+// read does, and the next pass reads it again.
+func TestEnsureScheduleGroup_ConflictWithNoGroupToReadFails(t *testing.T) {
+	f := awsfake.NewScheduler()
+	f.CreateErr = &schedulertypes.ConflictException{Message: aws.String("Schedule group development-incident-response already exists.")}
+	r := &PlatformReconciler{Scheduler: f}
+
+	_, err := r.ensureScheduleGroup(context.Background(), schedulerPlatform("incident-response", platformv1alpha1.CapabilityEventBridgeScheduler), scheduleGroupCfg)
+	var notFound *schedulertypes.ResourceNotFoundException
+	if !errors.As(err, &notFound) || !strings.Contains(err.Error(), "after its create conflicted") {
+		t.Errorf("a group the conflict says exists but no read finds must fail the step, naming the conflict: %v", err)
 	}
 }
 
@@ -221,7 +267,7 @@ func TestEnsureScheduleGroup_ConflictIsSuccess(t *testing.T) {
 func TestEnsureScheduleGroup_RealFailuresSurface(t *testing.T) {
 	t.Run("get", func(t *testing.T) {
 		f := awsfake.NewScheduler()
-		f.GetErr = errors.New("AccessDeniedException: not authorized to GetScheduleGroup")
+		f.GetErr = schedulerDenied("GetScheduleGroup")
 		r := &PlatformReconciler{Scheduler: f}
 		if _, err := r.ensureScheduleGroup(context.Background(), schedulerPlatform("ir", platformv1alpha1.CapabilityEventBridgeScheduler), scheduleGroupCfg); err == nil {
 			t.Error("a denied GetScheduleGroup must fail the reconcile, not be read as absent")
@@ -229,7 +275,7 @@ func TestEnsureScheduleGroup_RealFailuresSurface(t *testing.T) {
 	})
 	t.Run("create", func(t *testing.T) {
 		f := awsfake.NewScheduler()
-		f.CreateErr = errors.New("AccessDeniedException: not authorized to CreateScheduleGroup")
+		f.CreateErr = schedulerDenied("CreateScheduleGroup")
 		r := &PlatformReconciler{Scheduler: f}
 		if _, err := r.ensureScheduleGroup(context.Background(), schedulerPlatform("ir", platformv1alpha1.CapabilityEventBridgeScheduler), scheduleGroupCfg); err == nil {
 			t.Error("a denied CreateScheduleGroup must fail the reconcile")
@@ -323,10 +369,10 @@ func TestEnsureIamRole_ScheduleGroupFailureFailsTheReconcile(t *testing.T) {
 	})
 }
 
-// A refused tag read on the group comes after the group step and before the
-// tenant's secrets policy, key policy and Pod Identity steps. On both paths
-// through ensureIamRole the refusal must leave those steps to run: a tenant
-// whose cost tags cannot be read is still bound to its role.
+// The group step reads the group's tags before the tenant's secrets policy,
+// key policy and Pod Identity steps run. On both paths through ensureIamRole a
+// refused tag read must leave those steps to run: a tenant whose cost tags
+// cannot be read is still bound to its role.
 func TestEnsureIamRole_ScheduleGroupTagRefusalLetsLaterStepsRun(t *testing.T) {
 	cfg := IAMConfig{
 		TenantBaselinePolicyARN: "arn:aws:iam::aws:policy/EksAgentBaseline",
@@ -368,19 +414,23 @@ func TestEnsureIamRole_ScheduleGroupTagRefusalLetsLaterStepsRun(t *testing.T) {
 }
 
 // The Platform reports what the group step did with its tags: converged, or
-// not, with the refusal and a warning event. A Platform whose group the step
-// did not manage gains no condition.
+// not, with the refusal, a warning event and a count. A pass that managed no
+// group removes the condition an earlier pass wrote.
 func TestReportScheduleGroup(t *testing.T) {
 	tagged := func(p *platformv1alpha1.Platform) *metav1.Condition {
 		return apimeta.FindStatusCondition(p.Status.Conditions, conditionScheduleGroupTagged)
+	}
+	unconverged := func(p *platformv1alpha1.Platform) float64 {
+		return testutil.ToFloat64(scheduleGroupTagsUnconvergedTotal.WithLabelValues(p.Namespace, p.Name))
 	}
 
 	t.Run("not managed", func(t *testing.T) {
 		rec := events.NewFakeRecorder(4)
 		p := schedulerPlatform("bare")
+		p.Status.Conditions = []metav1.Condition{scheduleGroupTaggedCondition(p, nil)}
 		(&PlatformReconciler{Recorder: rec}).reportScheduleGroup(context.Background(), p, scheduleGroupResult{})
 		if c := tagged(p); c != nil {
-			t.Errorf("no group, no condition: %+v", c)
+			t.Errorf("a pass that managed no group must remove the condition an earlier pass wrote: %+v", c)
 		}
 		if len(rec.Events) != 0 {
 			t.Errorf("no group, no event: %d recorded", len(rec.Events))
@@ -390,28 +440,62 @@ func TestReportScheduleGroup(t *testing.T) {
 	t.Run("converged", func(t *testing.T) {
 		rec := events.NewFakeRecorder(4)
 		p := schedulerPlatform("ir", platformv1alpha1.CapabilityEventBridgeScheduler)
+		p.Generation = 3
+		before := unconverged(p)
 		(&PlatformReconciler{Recorder: rec}).reportScheduleGroup(context.Background(), p, scheduleGroupResult{Managed: true})
-		if c := tagged(p); c == nil || c.Status != metav1.ConditionTrue || c.Reason != "Converged" {
-			t.Errorf("tags in place read True, Converged: %+v", c)
+		if c := tagged(p); c == nil || c.Status != metav1.ConditionTrue || c.Reason != "Converged" || c.ObservedGeneration != 3 {
+			t.Errorf("tags in place read True, Converged, at the Platform's generation: %+v", c)
 		}
 		if len(rec.Events) != 0 {
 			t.Errorf("converged tags raise no warning: %d recorded", len(rec.Events))
+		}
+		if after := unconverged(p); after != before {
+			t.Errorf("converged tags count nothing: %v -> %v", before, after)
 		}
 	})
 
 	t.Run("refused", func(t *testing.T) {
 		rec := events.NewFakeRecorder(4)
-		p := schedulerPlatform("ir", platformv1alpha1.CapabilityEventBridgeScheduler)
+		p := schedulerPlatform("ir-refused", platformv1alpha1.CapabilityEventBridgeScheduler)
+		p.Generation = 3
+		before := unconverged(p)
 		refusal := schedulerDenied("ListTagsForResource")
 		(&PlatformReconciler{Recorder: rec}).reportScheduleGroup(context.Background(), p, scheduleGroupResult{Managed: true, TagsErr: refusal})
 		c := tagged(p)
-		if c == nil || c.Status != metav1.ConditionFalse || c.Reason != "NotConverged" || !strings.Contains(c.Message, "AccessDeniedException") {
-			t.Errorf("a refusal reads False, NotConverged, and carries the refusal: %+v", c)
+		if c == nil || c.Status != metav1.ConditionFalse || c.Reason != "NotConverged" || c.ObservedGeneration != 3 ||
+			!strings.Contains(c.Message, "AccessDeniedException") {
+			t.Errorf("a refusal reads False, NotConverged, at the Platform's generation, and carries the refusal: %+v", c)
 		}
 		select {
 		case ev := <-rec.Events:
 			if !strings.Contains(ev, "Warning") || !strings.Contains(ev, "ScheduleGroupTagsNotConverged") || !strings.Contains(ev, "AccessDeniedException") {
 				t.Errorf("the event must be a warning naming the reason and the refusal: %q", ev)
+			}
+		default:
+			t.Error("a refusal must raise a warning event")
+		}
+		if after := unconverged(p); after != before+1 {
+			t.Errorf("a refusal counts once on agents_schedule_group_tags_unconverged_total: %v -> %v", before, after)
+		}
+	})
+
+	// A status write that changes the message re-enqueues the Platform at
+	// once, so a refusal whose every call carries a new request ID would
+	// reconcile the Platform as fast as AWS answers.
+	t.Run("a persisting refusal writes one message", func(t *testing.T) {
+		rec := events.NewFakeRecorder(4)
+		p := schedulerPlatform("ir-persisting", platformv1alpha1.CapabilityEventBridgeScheduler)
+		r := &PlatformReconciler{Recorder: rec}
+		r.reportScheduleGroup(context.Background(), p, scheduleGroupResult{Managed: true, TagsErr: sdkTagsRefusal("9a3c-first")})
+		first := tagged(p).Message
+		r.reportScheduleGroup(context.Background(), p, scheduleGroupResult{Managed: true, TagsErr: sdkTagsRefusal("51d7-second")})
+		if second := tagged(p).Message; second != first || strings.Contains(first, "9a3c-first") {
+			t.Errorf("a refusal that persists must write one message, without its request ID:\n%q\n%q", first, second)
+		}
+		select {
+		case ev := <-rec.Events:
+			if !strings.Contains(ev, "9a3c-first") {
+				t.Errorf("the warning event carries the full error, request ID included: %q", ev)
 			}
 		default:
 			t.Error("a refusal must raise a warning event")

@@ -174,10 +174,11 @@ type ModelRouteSpec struct {
 	// embeddings for an embedding model. It decides where the gateway puts the
 	// route's guardrail, so declare what the model is. An embeddings route
 	// carries no guardrail, so a chat model declared as one serves its chat
-	// calls without one. An embedding model left at chat, recognized by its
-	// Titan Embeddings, Nova multimodal embeddings or Cohere Embed model id,
-	// carries no guardrail either, and the GuardrailUnenforced condition names
-	// it until it is declared embeddings. Defaults to chat.
+	// calls without one. An embedding model left at chat, recognized by the
+	// Titan Embeddings, Nova multimodal embeddings or Cohere Embed model or
+	// inference profile it calls, carries no guardrail either, and the
+	// GuardrailUnenforced condition names it as an embedding model left at
+	// chat. Defaults to chat.
 	// +kubebuilder:default=chat
 	// +optional
 	Task RouteTask `json:"task,omitempty"`

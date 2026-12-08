@@ -29,6 +29,8 @@ The ModelGateway reconciler's guardrail placement is built against Envoy AI Gate
 kubectl explain aigatewayroute.spec.rules.backendRefs.bodyMutation
 ```
 
+It prints the field's description. `error: field "bodyMutation" does not exist` means this AI Gateway has no such field.
+
 `kx up` should already have given you `cert-manager`, `ArgoCD`, `prometheus-operator-crds` from `stack/core/`.
 
 ## k8s-only mode

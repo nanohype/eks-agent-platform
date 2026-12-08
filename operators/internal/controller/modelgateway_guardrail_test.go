@@ -281,7 +281,14 @@ func TestIsEmbeddingModel(t *testing.T) {
 		{agentsv1alpha1.ModelRouteSpec{ModelID: "cohere.embed-english-v3"}, true},
 		{agentsv1alpha1.ModelRouteSpec{ModelID: "cohere.embed-v4:0"}, true},
 		{agentsv1alpha1.ModelRouteSpec{ModelID: "us.cohere.embed-v4:0"}, true},
+		// The model called is the inference profile's when the route sets one.
 		{agentsv1alpha1.ModelRouteSpec{ModelID: "cohere.embed-v4:0", CrossRegionProfile: "global.cohere.embed-v4:0"}, true},
+		{agentsv1alpha1.ModelRouteSpec{ModelID: "anthropic.claude-sonnet-4-6-v1:0", CrossRegionProfile: "us.cohere.embed-v4:0"}, true},
+		{agentsv1alpha1.ModelRouteSpec{ModelID: "amazon.titan-embed-text-v2:0", CrossRegionProfile: "us.anthropic.claude-sonnet-4-6"}, false},
+		// A profile ARN may name an application inference profile, whose ARN
+		// names no model, so the route's modelId stands for the model then.
+		{agentsv1alpha1.ModelRouteSpec{ModelID: "cohere.embed-v4:0", CrossRegionProfile: "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/a1b2c3d4e5f6"}, true},
+		{agentsv1alpha1.ModelRouteSpec{ModelID: "anthropic.claude-sonnet-4-6-v1:0", CrossRegionProfile: "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/a1b2c3d4e5f6"}, false},
 		{agentsv1alpha1.ModelRouteSpec{ModelID: "amazon.titan-text-premier-v1:0"}, false},
 		{agentsv1alpha1.ModelRouteSpec{ModelID: "amazon.nova-pro-v1:0"}, false},
 		{agentsv1alpha1.ModelRouteSpec{ModelID: "amazon.nova-pro-v1:0", CrossRegionProfile: "us.amazon.nova-pro-v1:0"}, false},

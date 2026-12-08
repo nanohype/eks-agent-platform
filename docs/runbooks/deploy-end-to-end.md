@@ -89,6 +89,16 @@ Confirm addons converge: `kubectl --context <cluster> get applications -n argocd
 gpu-operator, nvidia-dra-driver, neuron-device-plugin, the operator + its
 eval-runtime, … Synced/Healthy).
 
+Confirm Envoy AI Gateway's `AIGatewayRoute` has the backend reference's
+`bodyMutation` field, which carries a Converse chat route's guardrail:
+`kubectl --context <cluster> explain aigatewayroute.spec.rules.backendRefs.bodyMutation`
+prints the field's description. `error: field "bodyMutation" does not exist`
+means this AI Gateway has no such field. The API server then drops it from every
+route the operator writes, so a Converse chat route serves without its
+guardrail, and `GuardrailUnenforced` does not name the route. Move the AI Gateway
+to v1.3.0, the version the operator is built against, before a tenant's
+ModelGateway serves a Converse chat route.
+
 ### B1b. Agent-platform AWS substrate (`eks-agent-platform/terraform`)
 
 Apply once `agent-iam` (B1 step 5) and the cluster exist. This tree is the
@@ -222,6 +232,21 @@ lacks its IAM or EKS client. An eval run's pods carry
 eval ServiceAccount and submits every run in `runner_namespace`, the chart
 installs the `eval-runner` WorkflowTemplate in `evalRuntime.namespace`, and a run
 resolves its template only in its own namespace.
+
+Verify the schedule group of each Platform that declares the
+`eventBridgeScheduler` capability carries its tags. Its `ScheduleGroupTagged`
+condition is `True` with reason `Converged`:
+`kubectl --context <cluster> get platform <name> -n <namespace> -o jsonpath='{.status.conditions[?(@.type=="ScheduleGroupTagged")].reason}'`
+→ `Converged`. `NotConverged`, with `False`, names the refused call in the
+condition's message, and `agents_schedule_group_tags_unconverged_total` counts
+each pass that leaves the tags unset. An `AccessDeniedException` there means the
+operator's role lacks the `TenantScheduleGroup` grant of landing-zone's
+`agent-iam`, as an operator rolled out before that apply does: apply
+`agent-iam`, and the next reconcile sets the tags. Until then the Platform is
+still Ready and its schedules still run, but their invocations bill under
+whatever `PlatformId` the group carries. A Platform with no `ScheduleGroupTagged`
+condition declares no `eventBridgeScheduler`, or is reconciled by an operator
+without its IAM or Scheduler client.
 
 ### B4. Validate
 

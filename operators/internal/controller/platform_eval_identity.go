@@ -297,8 +297,10 @@ func (r *PlatformReconciler) patchEvalRecord(ctx context.Context, p *platformv1a
 // setEvalIdentityCondition records one ensureEvalIdentity pass on the
 // Platform's EvalIdentityReady condition. True only for a pass that bound the
 // identity end to end; False, with the reason, for a deferred or failed one.
-// A reconciler that mints no eval identity removes the condition, since the
-// Platform then has no eval identity to report on.
+// A failed pass's message renders its error through conditionErrorText, so a
+// failure that persists writes the same message on every pass. A reconciler
+// that mints no eval identity removes the condition, since the Platform then
+// has no eval identity to report on.
 func (r *PlatformReconciler) setEvalIdentityCondition(p *platformv1alpha1.Platform, outcome evalIdentityOutcome, err error) {
 	if err == nil && outcome == evalIdentityUnmanaged {
 		apimeta.RemoveStatusCondition(&p.Status.Conditions, conditionEvalIdentityReady)
@@ -314,7 +316,7 @@ func (r *PlatformReconciler) setEvalIdentityCondition(p *platformv1alpha1.Platfo
 	switch {
 	case err != nil:
 		cond.Reason = "ReconcileFailed"
-		cond.Message = err.Error() + "; no eval run is submitted until the identity is bound"
+		cond.Message = conditionErrorText(err) + "; no eval run is submitted until the identity is bound"
 	case outcome == evalIdentityDeferred:
 		cond.Reason = "RuntimeNamespaceAbsent"
 		cond.Message = fmt.Sprintf("eval runtime namespace %s does not exist; no eval run is submitted until it does and the identity is minted in it", ns)

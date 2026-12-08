@@ -211,6 +211,9 @@ func (r *PlatformReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 				return ctrl.Result{}, fmt.Errorf("remove finalizer: %w", err)
 			}
 		}
+		// Drop the Platform's series so a deleted Platform leaves no stale
+		// count behind.
+		scheduleGroupTagsUnconvergedTotal.DeleteLabelValues(platform.Namespace, platform.Name)
 		return ctrl.Result{}, nil
 	}
 
