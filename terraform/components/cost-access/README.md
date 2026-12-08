@@ -149,9 +149,9 @@ per-cluster resource that has to be created, tagged and destroyed for nobody.
 The workgroup key and the `AthenaQuery` grant ship together on purpose. Publishing the account
 workgroup while the policy permits only this one is AccessDenied on every tick; creating this one
 while the handle still names the account's hands the operator a workgroup its policy does not cover.
-Either half alone produces stale budgets and a kill switch that never fires. It shows as the KMS
-failure above does, as `BudgetReconciled=False` and a count on
-`agents_budget_spend_unreadable_total`, but only once a tick has run.
+Either half alone produces stale budgets and a kill switch that never fires. Like the KMS failure
+above, it shows as `BudgetReconciled=False` and a count on `agents_budget_spend_unreadable_total`,
+but only once a tick has run.
 
 ## Consumed by
 
