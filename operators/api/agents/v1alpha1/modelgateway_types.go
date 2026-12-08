@@ -24,7 +24,8 @@ type ModelGatewaySpec struct {
 
 	// DefaultGuardrailRef applies to every route that does not set its own
 	// guardrailRef. A route with neither falls back to the cluster's baseline
-	// guardrail, when the cluster publishes one.
+	// guardrail, when the cluster publishes one. Imported and embeddings routes
+	// carry no guardrail whatever resolves: see ModelRouteSpec.GuardrailRef.
 	// +optional
 	DefaultGuardrailRef *GuardrailRef `json:"defaultGuardrailRef,omitempty"`
 }
@@ -91,6 +92,28 @@ const (
 	RouteAPIOpenAI RouteAPI = "OpenAI"
 )
 
+// RouteTask is what a route's model does, which decides where the gateway puts
+// the route's guardrail.
+//
+//   - chat: a text or chat model, called with chat completions or Anthropic
+//     messages. The guardrail goes where the upstream call reads it: in the
+//     request headers on an anthropic-family route, whose calls are all
+//     InvokeModel, and in the Converse request body on every other foundation
+//     route.
+//   - embeddings: an embedding model, called with embeddings. Bedrock applies
+//     no guardrail to an embedding model and refuses a call that names one, so
+//     the route carries none, and the GuardrailUnenforced condition names it.
+//
+// +kubebuilder:validation:Enum=chat;embeddings
+type RouteTask string
+
+const (
+	// RouteTaskChat is a text or chat model's route.
+	RouteTaskChat RouteTask = "chat"
+	// RouteTaskEmbeddings is an embedding model's route.
+	RouteTaskEmbeddings RouteTask = "embeddings"
+)
+
 // ModelRouteSpec is a single named route.
 //
 // +kubebuilder:validation:XValidation:rule="self.modelSource != 'foundation' || has(self.modelFamily)",message="modelFamily is required for a foundation route"
@@ -98,6 +121,7 @@ const (
 // +kubebuilder:validation:XValidation:rule="self.modelSource != 'imported' || !has(self.modelFamily)",message="modelFamily does not apply to an imported route and must be omitted"
 // +kubebuilder:validation:XValidation:rule="self.modelSource != 'imported' || !has(self.crossRegionProfile)",message="crossRegionProfile does not apply to an imported route and must be omitted"
 // +kubebuilder:validation:XValidation:rule="self.modelSource != 'imported' || self.modelId.startsWith('arn:')",message="an imported route's modelId must be the imported-model ARN"
+// +kubebuilder:validation:XValidation:rule="!has(self.task) || self.task != 'embeddings' || !has(self.modelFamily) || self.modelFamily != 'anthropic'",message="task embeddings is not available on an anthropic-family route: Bedrock's Anthropic models are chat models"
 type ModelRouteSpec struct {
 	Name string `json:"name"`
 
@@ -146,19 +170,29 @@ type ModelRouteSpec struct {
 	// +optional
 	API RouteAPI `json:"api,omitempty"`
 
+	// Task is what the route's model does: chat for a text or chat model,
+	// embeddings for an embedding model. It decides where the gateway puts the
+	// route's guardrail, so declare what the model is: an embeddings route
+	// carries no guardrail, and a chat model declared as one would serve its
+	// chat calls without one. Defaults to chat.
+	// +kubebuilder:default=chat
+	// +optional
+	Task RouteTask `json:"task,omitempty"`
+
 	// RateLimit caps requests per minute (not tokens) on this route. The
 	// operator renders it into a local rate-limit rule on the gateway's
 	// BackendTrafficPolicy; 0 or unset disables rate limiting for the route.
 	// +optional
 	RateLimit int32 `json:"rateLimit,omitempty"`
 
-	// GuardrailRef overrides the gateway's default guardrail. The gateway sets
-	// it as the guardrail headers Bedrock's InvokeModel reads, overwriting any
-	// the caller sent. Those headers reach every call on an anthropic-family
-	// foundation route, and the InvokeModel calls, such as embeddings, on any
-	// other foundation route. That route's chat calls go through Converse,
-	// which reads a guardrail only from the request body, so they run without
-	// it. An imported route carries none, because Bedrock applies an inline
+	// GuardrailRef overrides the gateway's default guardrail on a chat route.
+	// On an anthropic-family foundation route the gateway sets it as the
+	// guardrail headers Bedrock's InvokeModel reads; on any other foundation
+	// route, whose chat calls go through Converse, it sets it as the request
+	// body's guardrailConfig. Either way it overwrites whatever guardrail the
+	// caller sent. An embeddings route carries none, because Bedrock applies no
+	// guardrail to an embedding model and refuses a call that names one, and
+	// neither does an imported route, because Bedrock applies an inline
 	// guardrail to foundation models only. The GuardrailUnenforced condition
 	// names every route served without a guardrail on every call.
 	// +optional
@@ -243,11 +277,9 @@ type ModelGatewayStatus struct {
 	//	                                  means no Gateway was applied
 	//	GuardrailUnenforced               whether any route is served without a
 	//	                                  guardrail on every call: an imported
-	//	                                  route, a route no guardrail resolves
-	//	                                  for, a route whose guardrail names no
-	//	                                  numbered version, or a route whose chat
-	//	                                  calls go through Converse, which the
-	//	                                  guardrail headers do not reach
+	//	                                  route, an embeddings route, a route no
+	//	                                  guardrail resolves for, or a route whose
+	//	                                  guardrail names no numbered version
 	//
 	// Endpoint and Routes are published only while DataPlaneProgrammed is True.
 	//
