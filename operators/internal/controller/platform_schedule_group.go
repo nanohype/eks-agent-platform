@@ -46,7 +46,9 @@ func scheduleGroupName(env string, p *platformv1alpha1.Platform) string {
 // The group's PlatformId tag is the tenant role's: the cluster-qualified
 // platformCostID, which is what the BudgetPolicy reconciler queries the CUR
 // for. A schedule's invocations are billed against the group's tags, so a bare
-// Platform name here would put them under an id no budget reads.
+// Platform name here would put them under an id no budget reads. A group that
+// already exists has its managed tags converged, so one created under an
+// earlier rule takes the current values.
 func (r *PlatformReconciler) ensureScheduleGroup(ctx context.Context, p *platformv1alpha1.Platform, cfg IAMConfig) error {
 	if !hasCapability(p, platformv1alpha1.CapabilityEventBridgeScheduler) {
 		return nil
@@ -56,10 +58,11 @@ func (r *PlatformReconciler) ensureScheduleGroup(ctx context.Context, p *platfor
 	}
 
 	name := scheduleGroupName(cfg.Environment, p)
+	tags := scheduleGroupTags(cfg, p)
 
-	_, err := r.Scheduler.GetScheduleGroup(ctx, &scheduler.GetScheduleGroupInput{Name: aws.String(name)})
+	group, err := r.Scheduler.GetScheduleGroup(ctx, &scheduler.GetScheduleGroupInput{Name: aws.String(name)})
 	if err == nil {
-		return nil
+		return r.convergeScheduleGroupTags(ctx, name, aws.ToString(group.Arn), tags)
 	}
 	var notFound *schedulertypes.ResourceNotFoundException
 	if !errors.As(err, &notFound) {
@@ -68,11 +71,7 @@ func (r *PlatformReconciler) ensureScheduleGroup(ctx context.Context, p *platfor
 
 	_, err = r.Scheduler.CreateScheduleGroup(ctx, &scheduler.CreateScheduleGroupInput{
 		Name: aws.String(name),
-		Tags: []schedulertypes.Tag{
-			{Key: aws.String(platformIDTagKey), Value: aws.String(platformCostID(cfg.ClusterName, p.Name))},
-			{Key: aws.String("Environment"), Value: aws.String(cfg.Environment)},
-			{Key: aws.String("ManagedBy"), Value: aws.String(roleManagedBy)},
-		},
+		Tags: tags,
 	})
 	if err != nil {
 		// A concurrent reconcile of the same Platform can win the race. The
@@ -82,6 +81,46 @@ func (r *PlatformReconciler) ensureScheduleGroup(ctx context.Context, p *platfor
 			return nil
 		}
 		return fmt.Errorf("create schedule group %s: %w", name, err)
+	}
+	return nil
+}
+
+// scheduleGroupTags are the tags the operator manages on a tenant's schedule
+// group.
+func scheduleGroupTags(cfg IAMConfig, p *platformv1alpha1.Platform) []schedulertypes.Tag {
+	return []schedulertypes.Tag{
+		{Key: aws.String(platformIDTagKey), Value: aws.String(platformCostID(cfg.ClusterName, p.Name))},
+		{Key: aws.String("Environment"), Value: aws.String(cfg.Environment)},
+		{Key: aws.String("ManagedBy"), Value: aws.String(roleManagedBy)},
+	}
+}
+
+// convergeScheduleGroupTags sets every managed tag an existing group lacks or
+// carries with another value. Tags given at creation are never written again
+// otherwise, so a group created before its PlatformId was cluster-qualified
+// would go on billing its schedules under the bare Platform name. Only the
+// differing tags are sent, and none is removed: a tag the operator does not
+// manage is left as it is.
+func (r *PlatformReconciler) convergeScheduleGroupTags(ctx context.Context, name, arn string, want []schedulertypes.Tag) error {
+	out, err := r.Scheduler.ListTagsForResource(ctx, &scheduler.ListTagsForResourceInput{ResourceArn: aws.String(arn)})
+	if err != nil {
+		return fmt.Errorf("list tags on schedule group %s: %w", name, err)
+	}
+	have := make(map[string]string, len(out.Tags))
+	for _, t := range out.Tags {
+		have[aws.ToString(t.Key)] = aws.ToString(t.Value)
+	}
+	var drift []schedulertypes.Tag
+	for _, t := range want {
+		if v, ok := have[aws.ToString(t.Key)]; !ok || v != aws.ToString(t.Value) {
+			drift = append(drift, t)
+		}
+	}
+	if len(drift) == 0 {
+		return nil
+	}
+	if _, err := r.Scheduler.TagResource(ctx, &scheduler.TagResourceInput{ResourceArn: aws.String(arn), Tags: drift}); err != nil {
+		return fmt.Errorf("tag schedule group %s: %w", name, err)
 	}
 	return nil
 }
