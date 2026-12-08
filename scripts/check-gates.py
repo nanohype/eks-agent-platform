@@ -184,7 +184,9 @@ def run_within(gate: pathlib.Path, args: list[str], limit: float) -> int | None:
     Output goes nowhere: only the exit status is read, and a pipe nobody drains
     stalls a gate that writes more than the pipe holds.
     """
-    proc = subprocess.Popen(
+    # preexec_fn rather than process_group: the reset of SIGINT needs it, and
+    # this script runs no threads for it to be unsafe with.
+    proc = subprocess.Popen(  # noqa: PLW1509
         [sys.executable, str(gate), *args],
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         cwd=ROOT, preexec_fn=_lead_own_group,
@@ -234,7 +236,7 @@ def parses_argv_strictly(gate: pathlib.Path, declared: set[str]) -> tuple[bool, 
     # check-controls.py runs every gate once per control, so waiting made the
     # floor as slow as the slowest gate.
     if declared:
-        flag = sorted(declared)[0]
+        flag = min(declared)
         window = max(ACCEPT_WINDOW_FLOOR, ACCEPT_WINDOW_FACTOR * took)
         if run_within(gate, [flag], window) == ARGPARSE_USAGE_EXIT:
             return False, f"it declares {flag} but refuses it as a usage error, so the flag is unreachable"
@@ -242,7 +244,7 @@ def parses_argv_strictly(gate: pathlib.Path, declared: set[str]) -> tuple[bool, 
 
 
 def git(*args: str) -> bytes:
-    p = subprocess.run(["git", *args], cwd=ROOT, capture_output=True, timeout=60)
+    p = subprocess.run(["git", *args], cwd=ROOT, capture_output=True, timeout=60, check=False)
     if p.returncode != 0:
         print(
             f"check-gates: `git {' '.join(args)}` failed, so whether probing a gate changed the "
