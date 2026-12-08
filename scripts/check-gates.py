@@ -186,10 +186,10 @@ def run_within(gate: pathlib.Path, args: list[str], limit: float) -> int | None:
     """
     # preexec_fn rather than process_group: the reset of SIGINT needs it, and
     # this script runs no threads for it to be unsafe with.
-    proc = subprocess.Popen(  # noqa: PLW1509
+    proc = subprocess.Popen(
         [sys.executable, str(gate), *args],
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-        cwd=ROOT, preexec_fn=_lead_own_group,
+        cwd=ROOT, preexec_fn=_lead_own_group,  # noqa: PLW1509
     )
     try:
         return proc.wait(timeout=limit)
