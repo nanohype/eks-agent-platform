@@ -1,4 +1,7 @@
 {{- if .Values.networkPolicy.enabled -}}
+{{- if not .Values.networkPolicy.metricsScrapers }}
+{{- fail "networkPolicy.metricsScrapers names no scraper. The metrics rule would render with no source, which admits every source, so list at least one namespace." }}
+{{- end }}
 {{- if eq .Values.networkPolicy.engine "cilium" }}
 # CiliumNetworkPolicy — the cilium-native expression of the operator's
 # ingress/egress. Required because a vanilla NetworkPolicy cannot allow
@@ -16,10 +19,15 @@ spec:
   endpointSelector:
     matchLabels: {{- include "operator.selectorLabels" . | nindent 6 }}
   ingress:
-    # Prometheus scrape from the monitoring namespace.
+    # Metrics scrape, from the pods networkPolicy.metricsScrapers names.
     - fromEndpoints:
+        {{- range .Values.networkPolicy.metricsScrapers }}
         - matchLabels:
-            k8s:io.kubernetes.pod.namespace: monitoring
+            k8s:io.kubernetes.pod.namespace: {{ .namespace | quote }}
+            {{- range $key, $value := .podLabels }}
+            k8s:{{ $key }}: {{ $value | quote }}
+            {{- end }}
+        {{- end }}
       toPorts:
         - ports:
             - port: "{{ .Values.metrics.port }}"
@@ -85,11 +93,17 @@ spec:
     - Ingress
     - Egress
   ingress:
-    # Prometheus scrape
+    # Metrics scrape, from the pods networkPolicy.metricsScrapers names.
     - from:
+        {{- range .Values.networkPolicy.metricsScrapers }}
         - namespaceSelector:
             matchLabels:
-              kubernetes.io/metadata.name: monitoring
+              kubernetes.io/metadata.name: {{ .namespace | quote }}
+          {{- with .podLabels }}
+          podSelector:
+            matchLabels: {{- toYaml . | nindent 14 }}
+          {{- end }}
+        {{- end }}
       ports:
         - port: metrics
           protocol: TCP
