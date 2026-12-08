@@ -5,9 +5,10 @@ Licensed under the Apache License, Version 2.0 (the "License");
 */
 
 // Package operatorconfig loads runtime configuration from SSM Parameter
-// Store at operator startup. Outputs from terraform/components/* are
-// published to /eks-agent-platform/<cluster-name>/<component>/<key>; this package
-// fetches them once and caches them in the Config struct.
+// Store at operator startup. The components that build the platform, in
+// terraform/components here and in landing-zone, publish their outputs to
+// /eks-agent-platform/<cluster-name>/<component>/<key>; this package fetches
+// them once and caches them in the Config struct.
 package operatorconfig
 
 import (
@@ -47,10 +48,10 @@ type Config struct {
 	// model-artifacts outputs
 	ArtifactsBucketName string
 
-	// bedrock outputs. The invocation log group and its bucket are deliberately
-	// absent: the operator neither reads Bedrock invocation logs nor addresses the
-	// bucket. The log group's consumer is cost-pipeline's subscription filter, which
-	// reads it from the account contract at /eks-agent-platform/org/bedrock-account/.
+	// The cluster's baseline guardrail, which a model route falls back to when
+	// neither it nor its gateway names a guardrail: the environment's guardrail,
+	// whose id and numbered version landing-zone's agent-iam publishes under the
+	// cluster's prefix. Empty when agent-iam publishes none.
 	BaselineGuardrailID      string
 	BaselineGuardrailVersion string
 
@@ -138,9 +139,11 @@ func (c *Config) assign(suffix, value string) {
 	// ssm-producer: landing-zone's agent-iam component, which owns this prefix.
 	case "model-artifacts/bucket_name":
 		c.ArtifactsBucketName = value
-	case "bedrock/baseline_guardrail_id":
+	// ssm-producer: landing-zone's agent-iam component, which owns this prefix.
+	case "agent-iam/guardrail_id":
 		c.BaselineGuardrailID = value
-	case "bedrock/baseline_guardrail_version":
+	// ssm-producer: landing-zone's agent-iam component, which owns this prefix.
+	case "agent-iam/guardrail_version":
 		c.BaselineGuardrailVersion = value
 	case "kill-switch/event_bus_name":
 		c.KillSwitchEventBusName = value

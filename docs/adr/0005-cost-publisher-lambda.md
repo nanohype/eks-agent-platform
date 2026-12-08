@@ -6,7 +6,7 @@ Accepted (2026-05-16).
 
 ## Context
 
-The `BudgetReconciler` needs to estimate Bedrock spend incurred since the last CUR partition (~24h lag). CloudWatch metric filters can pattern-match log events and emit metrics, which is the standard AWS pattern for this kind of thing. The Bedrock invocation log group is already populated by `terraform/components/bedrock`.
+The `BudgetReconciler` needs to estimate Bedrock spend incurred since the last CUR partition (~24h lag). CloudWatch metric filters can pattern-match log events and emit metrics, which is the standard AWS pattern for this kind of thing. The Bedrock invocation log group is already populated by `terraform/components/bedrock-account`.
 
 Three options for the in-flight cost signal:
 

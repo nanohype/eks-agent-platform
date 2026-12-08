@@ -77,9 +77,12 @@ From `landing-zone/live/aws/<account>/<region>/<env>/`, `terragrunt apply` each:
    cluster: `addons-ai-platform` (Envoy AI Gateway), `addons-argo-platform`
    (argo-workflows/rollouts/events), and `addons-agent-operator` (the operator
    itself).
-5. `agent-iam` — the operator IRSA role (path-scoped, boundary-gated), the tenant
-   permissions boundary + baseline policies, and the SSM params the operator
-   reads (`/eks-agent-platform/<cluster>/agent-iam/*`).
+5. `bedrock-guardrail`, then `agent-iam`. `bedrock-guardrail` is the
+   environment's Bedrock guardrail, which `agent-iam` reads at apply.
+   `agent-iam` is the operator IRSA role (path-scoped, boundary-gated), the
+   tenant permissions boundary + baseline policies, and the SSM params the
+   operator reads (`/eks-agent-platform/<cluster>/agent-iam/*`), among them the
+   guardrail's id and numbered version.
 6. `tenant-substrate` — the datastores every tenant declared in its Platform's
    `spec.datastores`, provisioned from that declaration by one generic
    component. There is no per-app component to add for a new tenant.
@@ -92,10 +95,10 @@ eval-runtime, … Synced/Healthy).
 ### B1b. Agent-platform AWS substrate (`eks-agent-platform/terraform`)
 
 Apply once `agent-iam` (B1 step 5) and the cluster exist. This tree is the
-operator's own AWS substrate — `bedrock`, `agent-egress`, `eval-runtime`,
+operator's own AWS substrate — `agent-egress`, `eval-runtime`,
 `cost-access`, `kill-switch` — and writes the
 SSM parameters the operator loads at startup
-(`/eks-agent-platform/<cluster>/{bedrock,kill-switch,cost-pipeline,eval-runtime}/*`). `agent-iam` is **not** here — landing-zone owns it (B1 step
+(`/eks-agent-platform/<cluster>/{kill-switch,cost-pipeline,eval-runtime}/*`). `agent-iam` is **not** here — landing-zone owns it (B1 step
 5), and it is also the sole owner of the model-artifacts + eval-reports buckets
 and their `/eks-agent-platform/<cluster>/model-artifacts/*` SSM keys; this tree reads
 the operator role, tenant baseline, and the eval-reports/model-artifacts buckets
@@ -303,6 +306,7 @@ does — upgrade it.
    `task tofu:destroy CLUSTER=<cluster> COMPONENT=all` (the B1b tree). Then from
    `landing-zone/live/aws/<account>/<region>/<env>/`,
    `terragrunt destroy` `tenant-substrate`, then `agent-iam`, then
+   `bedrock-guardrail`, then
    `cluster-bootstrap` (uninstalls cilium/argocd — do it while the cluster's up),
    then `managed-monitoring`, then `cluster`, then `network`.
 3. Confirm zero billable resources: `aws eks list-clusters`,
@@ -314,6 +318,24 @@ does — upgrade it.
 
 ## Gotchas (fixed-forward, or watch for)
 
+- **A per-cluster `<cluster>-bedrock-baseline` guardrail:** this tree no longer
+  creates one; the operator's baseline guardrail is the environment's, which
+  landing-zone's `agent-iam` publishes. A cluster that still holds that
+  guardrail, or `/eks-agent-platform/<cluster>/bedrock/baseline_guardrail_id`
+  and `baseline_guardrail_version`, has them from the `bedrock` unit this tree
+  carried through cb87d5e, which `COMPONENT=all` no longer reaches. The operator
+  reads its keys once, at startup, and an operator that finds no baseline serves
+  those routes without one, so retire the unit in this order:
+  1. Apply landing-zone's `bedrock-guardrail`, then `agent-iam` (B1 step 5).
+  2. Roll out an operator release that reads the `agent-iam` keys.
+  3. Check that no ModelGateway names a route as unguarded for want of a
+     baseline: `kubectl get modelgateways -A -o jsonpath='{range .items[*]}{.metadata.namespace}/{.metadata.name}: {.status.conditions[?(@.type=="GuardrailUnenforced")].message}{"\n"}{end}'`
+     prints no `no guardrail resolved`.
+  4. Destroy the unit from that commit:
+     `git worktree add ../eap-bedrock cb87d5e && (cd ../eap-bedrock && task tofu:destroy CLUSTER=<cluster> COMPONENT=bedrock)`.
+
+  An operator release older than this change, run after step 4, finds no
+  baseline either.
 - **cilium + NetworkPolicy:** the operator (and any apiserver-egress workload)
   needs `networkPolicy.engine=cilium`; a vanilla NetworkPolicy can't allow
   kube-apiserver egress under cilium. (Fixed in the chart.)
