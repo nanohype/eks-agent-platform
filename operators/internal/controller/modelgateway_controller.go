@@ -40,8 +40,9 @@ type ModelGatewayReconciler struct {
 	Scheme      *runtime.Scheme
 	Concurrency int
 
-	// The environment's guardrail, from operatorconfig: the id and numbered
-	// version landing-zone's agent-iam publishes. Empty when it publishes none.
+	// The cluster's baseline guardrail, from operatorconfig: the id and
+	// numbered version of the environment's guardrail, which landing-zone's
+	// agent-iam publishes. Empty when it publishes none.
 	GuardrailID      string
 	GuardrailVersion string
 

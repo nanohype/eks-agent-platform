@@ -318,6 +318,24 @@ does — upgrade it.
 
 ## Gotchas (fixed-forward, or watch for)
 
+- **A per-cluster `<cluster>-bedrock-baseline` guardrail:** this tree no longer
+  creates one; the operator's baseline guardrail is the environment's, which
+  landing-zone's `agent-iam` publishes. A cluster that still holds that
+  guardrail, or `/eks-agent-platform/<cluster>/bedrock/baseline_guardrail_id`
+  and `baseline_guardrail_version`, has them from the `bedrock` unit this tree
+  carried through cb87d5e, which `COMPONENT=all` no longer reaches. The operator
+  reads its keys once, at startup, and an operator that finds no baseline serves
+  those routes without one, so retire the unit in this order:
+  1. Apply landing-zone's `bedrock-guardrail`, then `agent-iam` (B1 step 5).
+  2. Roll out an operator release that reads the `agent-iam` keys.
+  3. Check that no ModelGateway names a route as unguarded for want of a
+     baseline: `kubectl get modelgateways -A -o jsonpath='{range .items[*]}{.metadata.namespace}/{.metadata.name}: {.status.conditions[?(@.type=="GuardrailUnenforced")].message}{"\n"}{end}'`
+     prints no `no guardrail resolved`.
+  4. Destroy the unit from that commit:
+     `git worktree add ../eap-bedrock cb87d5e && (cd ../eap-bedrock && task tofu:destroy CLUSTER=<cluster> COMPONENT=bedrock)`.
+
+  An operator release older than this change, run after step 4, finds no
+  baseline either.
 - **cilium + NetworkPolicy:** the operator (and any apiserver-egress workload)
   needs `networkPolicy.engine=cilium`; a vanilla NetworkPolicy can't allow
   kube-apiserver egress under cilium. (Fixed in the chart.)

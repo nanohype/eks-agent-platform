@@ -20,10 +20,11 @@ There is no `model-artifacts` component in this tree. The buckets are owned by l
 `agent-iam`, which is their sole writer; components here read their ARNs from the per-cluster SSM
 contract (`/eks-agent-platform/<cluster>/model-artifacts/*`) rather than from a sibling state.
 
-There is no guardrail component in this tree either. The guardrail a model route falls back to is
-landing-zone's `bedrock-guardrail`, one per environment, and landing-zone's `agent-iam` publishes its
-id and numbered version at `/eks-agent-platform/<cluster>/agent-iam/guardrail_id` and
-`guardrail_version`, where the operator reads them.
+There is no guardrail component in this tree either. A model route that names no guardrail falls
+back to the cluster's baseline guardrail, which is the environment's: landing-zone's
+`bedrock-guardrail`, one per environment. landing-zone's `agent-iam` publishes its id and numbered
+version at `/eks-agent-platform/<cluster>/agent-iam/guardrail_id` and `guardrail_version`. The
+operator reads them at startup, so a new version reaches gateways once the operator restarts.
 
 ## Dependency graph
 
@@ -80,7 +81,15 @@ under the cluster prefix rather than the operator reaching across.
 
 Consumers:
 
-- **Operator pod** reads SSM at startup for `agent-iam.operator_role_arn` (its own role), `agent-iam.tenant_iam_path`, `agent-iam.tenant_baseline_policy_arn`, `agent-iam.guardrail_id`, `agent-iam.guardrail_version` (the `agent-iam.*` params are landing-zone's contract, not this tree's), `kill-switch.event_bus_name`, `cost-pipeline.athena_workgroup`, `cost-pipeline.athena_database`, `model-artifacts.bucket_name`.
+- **Operator pod** reads, at startup, the keys it decodes under `/eks-agent-platform/<cluster>/`:
+  - landing-zone's contract, not this tree's: `agent-iam.operator_role_arn` (its own role),
+    `agent-iam.tenant_iam_path`, `agent-iam.tenant_baseline_policy_arn`,
+    `agent-iam.tenant_permissions_boundary_arn`, `agent-iam.guardrail_id`,
+    `agent-iam.guardrail_version`, `model-artifacts.bucket_name` and, where managed monitoring is on,
+    `managed-monitoring.amp_endpoint`;
+  - this tree's: `kill-switch.event_bus_name`, the `cost-pipeline.athena_workgroup`,
+    `cost-pipeline.athena_database` and `cost-pipeline.cur_table_name` that `cost-access`
+    republishes, and `eval-runtime.runner_namespace` and `eval-runtime.eval_reports_bucket`.
 
 ## Backends
 

@@ -5,9 +5,10 @@ Licensed under the Apache License, Version 2.0 (the "License");
 */
 
 // Package operatorconfig loads runtime configuration from SSM Parameter
-// Store at operator startup. Outputs from terraform/components/* are
-// published to /eks-agent-platform/<cluster-name>/<component>/<key>; this package
-// fetches them once and caches them in the Config struct.
+// Store at operator startup. The components that build the platform, in
+// terraform/components here and in landing-zone, publish their outputs to
+// /eks-agent-platform/<cluster-name>/<component>/<key>; this package fetches
+// them once and caches them in the Config struct.
 package operatorconfig
 
 import (
@@ -47,9 +48,10 @@ type Config struct {
 	// model-artifacts outputs
 	ArtifactsBucketName string
 
-	// The environment's guardrail: the id and numbered version landing-zone's
-	// agent-iam publishes, which a model route falls back to when neither it
-	// nor its gateway names a guardrail. Empty when agent-iam publishes none.
+	// The cluster's baseline guardrail, which a model route falls back to when
+	// neither it nor its gateway names a guardrail: the environment's guardrail,
+	// whose id and numbered version landing-zone's agent-iam publishes under the
+	// cluster's prefix. Empty when agent-iam publishes none.
 	BaselineGuardrailID      string
 	BaselineGuardrailVersion string
 

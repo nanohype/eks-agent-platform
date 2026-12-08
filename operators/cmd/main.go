@@ -501,7 +501,8 @@ func main() {
 		}
 		setupLog.Info("reconcilers registered against the operator substrate",
 			"clusterName", opConfig.ClusterName, "environment", opConfig.Environment, "region", opConfig.Region,
-			"operatorRoleARN", opConfig.OperatorRoleARN, "tenantIAMPath", opConfig.TenantIAMPath)
+			"operatorRoleARN", opConfig.OperatorRoleARN, "tenantIAMPath", opConfig.TenantIAMPath,
+			"baselineGuardrailID", opConfig.BaselineGuardrailID, "baselineGuardrailVersion", opConfig.BaselineGuardrailVersion)
 		return nil
 	}
 

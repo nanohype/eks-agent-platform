@@ -2,7 +2,6 @@ version: "3"
 
 vars:
   CLUSTER: '{{.CLUSTER | default "development-platform"}}'
-  REGION: '{{.REGION | default "us-west-2"}}'
   COMPONENT: '{{.COMPONENT | default "all"}}'
 
 tasks:
@@ -82,7 +81,7 @@ tasks:
         echo "All components valid."
 
   tofu:plan:
-    desc: "Plan a component (vars: CLUSTER, REGION, COMPONENT)"
+    desc: "Plan a component (vars: CLUSTER, COMPONENT)"
     cmds:
       - |
         if [ "{{.COMPONENT}}" = "all" ]; then
@@ -92,7 +91,7 @@ tasks:
         fi
 
   tofu:apply:
-    desc: "Apply a component (vars: CLUSTER, REGION, COMPONENT)"
+    desc: "Apply a component (vars: CLUSTER, COMPONENT)"
     cmds:
       - |
         if [ "{{.COMPONENT}}" = "all" ]; then
@@ -102,7 +101,7 @@ tasks:
         fi
 
   tofu:destroy:
-    desc: "Destroy a component (vars: CLUSTER, REGION, COMPONENT)"
+    desc: "Destroy a component (vars: CLUSTER, COMPONENT)"
     cmds:
       - |
         if [ "{{.COMPONENT}}" = "all" ]; then
@@ -201,6 +200,6 @@ tasks:
       - |
         echo ""
         echo "Usage:"
-        echo "  task <target> [CLUSTER=development-platform|staging-platform|production-platform] [REGION=us-west-2] [COMPONENT=kill-switch|all]"
+        echo "  task <target> [CLUSTER=development-platform|staging-platform|production-platform] [COMPONENT=kill-switch|all]"
         echo ""
         task --list
