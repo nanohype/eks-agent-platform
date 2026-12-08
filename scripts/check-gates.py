@@ -272,24 +272,35 @@ def content_digest(path: pathlib.Path) -> str:
         return "unreadable"
 
 
+def porcelain_entries(listing: bytes) -> list[tuple[str, str]]:
+    """The (status, path) of each entry in `git status --porcelain=v1 -z` output.
+
+    Either status column can hold a rename or a copy: the index's, for one that
+    is staged, or the worktree's, for a file added with --intent-to-add. Either
+    way git follows the entry with the path it came from, which is not an entry
+    of its own."""
+    fields = listing.split(b"\0")
+    entries: list[tuple[str, str]] = []
+    i = 0
+    while i < len(fields):
+        field = fields[i]
+        i += 1
+        if not field:
+            continue
+        status, path = field[:2].decode(), field[3:].decode(errors="surrogateescape")
+        if "R" in status or "C" in status:
+            i += 1
+        entries.append((status, path))
+    return entries
+
+
 def tree_state() -> dict[str, str]:
     """Every path git reports as changed or untracked, with its status and a
     digest of its content. A gate that changes a clean tracked file changes its
     status; one that rewrites a file already changed or untracked changes its
     digest. Ignored paths are left out, so a gate's __pycache__ is not a change."""
-    entries = git("status", "--porcelain=v1", "-z", "--untracked-files=all").split(b"\0")
-    state: dict[str, str] = {}
-    i = 0
-    while i < len(entries):
-        entry = entries[i]
-        i += 1
-        if not entry:
-            continue
-        status, path = entry[:2].decode(), entry[3:].decode(errors="surrogateescape")
-        if status[0] in "RC":
-            i += 1  # a rename or copy entry is followed by its source path
-        state[path] = f"{status} {content_digest(ROOT / path)}"
-    return state
+    listing = git("status", "--porcelain=v1", "-z", "--untracked-files=all")
+    return {path: f"{status} {content_digest(ROOT / path)}" for status, path in porcelain_entries(listing)}
 
 
 def tree_changes(before: dict[str, str], after: dict[str, str]) -> list[str]:
@@ -490,13 +501,22 @@ def self_test() -> int:
         print("self-test: a gate that rewrote an untracked file when interrupted was not reported", file=sys.stderr)
         ok = False
 
+    # A staged rename, a rename in the worktree's column as git reports one for
+    # a file added with --intent-to-add, and an untracked file. Each source path
+    # follows its entry and is not an entry itself.
+    listing = b"R  moved\0was-moved\0 R added\0was-added\0?? untracked\0"
+    read = [path for _, path in porcelain_entries(listing)]
+    if read != ["moved", "added", "untracked"]:
+        print(f"self-test: git's porcelain listing was read as {read}, not as its three entries", file=sys.stderr)
+        ok = False
+
     if not ok:
         return 1
     print(
         "✓ check-gates self-test: the probe reads exit status only, cannot be satisfied by a gate that "
         "merely claims to reject, stops a gate still working at its window with an interrupt its "
-        "finally block runs on, even when started with SIGINT ignored, and names every file an "
-        "interrupted gate creates or rewrites"
+        "finally block runs on, even when started with SIGINT ignored, names every file an "
+        "interrupted gate creates or rewrites, and reads a rename in either status column as one path"
     )
     return 0
 
