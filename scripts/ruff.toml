@@ -1,5 +1,12 @@
 # The lint rule set for the gate scripts, which CI runs as `ruff check scripts/`.
-#
+
+# The oldest Python the scripts are held to: 3.11, the oldest CPython still
+# supported upstream. CI runs them on its runner's python3, which is newer, and
+# check-chart-version-bump.py keeps a path for interpreters older than 3.12 so
+# that a gate still runs on 3.11. ruff reports syntax 3.11 cannot parse, so a
+# newer construct fails here rather than on an interpreter that runs a gate.
+target-version = "py311"
+
 # A gate script with an undefined name or a typo'd import passes until the line
 # runs, and in a gate that line can be the one that rejects. The selection is
 # ruff's own default, pyflakes (F) and the pycodestyle syntax and statement

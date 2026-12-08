@@ -1,6 +1,6 @@
-# Runbook — PlatformSuspended
+# Runbook — a Platform is suspended
 
-**Severity**: critical. **Pages**: PagerDuty + Slack #incidents + the tenant's persona channel.
+**Alert**: none of its own. eks-gitops' `AgentKillSwitchFired` pages as soon as the BudgetPolicy records the breach, stays firing until the kill switch is re-armed, and links eks-gitops' own runbook.
 
 ## Symptom
 
@@ -47,6 +47,12 @@ aws iam untag-role --role-name "$ROLE_NAME" \
 # Wait for the operator to detect (≤60s with the production reconciler
 # requeue interval). Phase flips to Ready.
 kubectl get platform <platform-name> -w
+
+# Re-arm the kill switch. The operator sets status.killSwitchFiredAt when it
+# publishes the breach and never clears it: until it is cleared the switch
+# cannot fire again for this policy, and AgentKillSwitchFired keeps firing.
+kubectl patch budgetpolicy <name> -n <ns> --subresource=status --type=json \
+  -p '[{"op":"remove","path":"/status/killSwitchFiredAt"}]'
 ```
 
 The next operator reconcile sees the cleared tag, reattaches the baseline policy, resumes reconciling the tenant-key policy + bucket policy, AgentFleet scales back up. **No CR mutation required for recovery.**

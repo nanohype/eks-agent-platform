@@ -225,11 +225,11 @@ association id, and `aws eks describe-pod-identity-association --cluster-name
 path. The namespace is `runner_namespace` (B1b), and the ServiceAccount is
 `eval-<platform>`, hash-truncated to 63 characters for a long Platform name. A
 `False` condition says why in its reason and message, and no eval run is
-submitted for the Platform until it is `True`. Each pass that fails, rather
-than defers, counts on `agents_eval_identity_unbound_total`. A Platform that reaches Ready
-with no `EvalIdentityReady` condition is reconciled by an operator that mints no
-eval identity: it holds no eval-reports bucket (see the restart in B1b), or it
-lacks its IAM or EKS client. An eval run's pods carry
+submitted for the Platform until it is `True`. Each pass that fails, rather than
+defers, counts on `agents_eval_identity_unbound_total`. A Platform that reaches
+Ready with no `EvalIdentityReady` condition is reconciled by an operator that
+mints no eval identity: it holds no eval-reports bucket (see the restart in
+B1b), or it lacks its IAM or EKS client. An eval run's pods carry
 `AWS_CONTAINER_CREDENTIALS_FULL_URI` (Pod Identity), not
 `AWS_ROLE_ARN`/`AWS_WEB_IDENTITY_TOKEN_FILE` (IRSA). The chart's
 `evalRuntime.namespace` must equal `runner_namespace`: the operator creates each

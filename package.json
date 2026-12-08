@@ -36,7 +36,6 @@
     "clean": "turbo run clean && rm -rf node_modules .turbo",
     "changeset": "changeset",
     "version-packages": "changeset version",
-    "release": "turbo run build && changeset publish",
     "prepare": "husky",
     "check:doc-contracts": "./scripts/check-doc-contracts.sh"
   },

@@ -1,6 +1,6 @@
 # Architecture — Kill-switch flow
 
-End-to-end: budget breach detected → tenant access revoked → fleet scaled to zero → page fired. Loop closes when ops removes the IAM tag.
+End-to-end: budget breach detected → page fired → tenant access revoked → fleet scaled to zero. Loop closes when ops removes the IAM tag.
 
 ## Flow
 
@@ -14,7 +14,7 @@ sequenceDiagram
   participant IAM
   participant PR as PlatformReconciler
   participant AR as AgentFleetReconciler
-  participant AM as Alertmanager
+  participant AL as eks-gitops alerting
 
   Note over BR: hourly tick
   BR->>Athena: SUM(line_item_unblended_cost)<br/>WHERE platformId=X AND month-to-date
@@ -41,10 +41,10 @@ sequenceDiagram
 
   Note over AR: next AgentFleet reconcile
   AR->>AR: detect Platform.phase=Suspended<br/>cleanupFleetResources()<br/>scale to zero
-  AR->>AR: Status.phase=Suspended<br/>condition PlatformSuspended=True
+  AR->>AR: Status.phase=Suspended<br/>condition AgentsReconciled=False (PlatformSuspended)
 
-  Note over AM: PlatformSuspended alert fires
-  AM->>AM: route critical → PagerDuty + #incidents<br/>+ persona Slack channel
+  Note over AL: AgentKillSwitchFired has paged since<br/>killSwitchFiredAt was set, until re-arm
+  AL->>AL: route on severity: page
 ```
 
 ## Recovery flow
