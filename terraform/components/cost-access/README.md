@@ -56,8 +56,10 @@ than as access denied. The budget is then never evaluated and the kill switch ca
 not silent: the BudgetPolicy goes `BudgetReconciled=False` / `ReconcileFailed`, and the tick counts
 on `agents_budget_spend_unreadable_total`. The counter exists for precisely this shape: a policy
 whose every tick has failed since it was created has no `lastReconciled` series for a lag alert to
-key on. Alert rules for the operator's metrics live in eks-gitops, not in this repository, so a page
-on any increase of the counter is an eks-gitops rule.
+key on. eks-gitops alerts on the counter with `AgentBudgetSpendUnreadable`, in
+`eks-gitops/dashboards/base/alerting/agent-budget-read.yaml`: a page in production, and a ticket on
+hub, development and staging clusters, where a BudgetPolicy may run with no cost pipeline by design.
+Alert rules for the operator's metrics live in eks-gitops, not in this repository.
 
 ## Why there is no scan ceiling
 

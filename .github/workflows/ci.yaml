@@ -229,6 +229,7 @@ jobs:
   scripts-lint:
     name: ruff over the gate scripts
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -1043,6 +1044,32 @@ jobs:
               helm template "$name" "$d" \
                 --set evalRuntime.rollouts.enabled=true \
                 --set evalRuntime.evalReportsBucket=ci-smoke-bucket >/dev/null
+              # networkPolicy.metricsScrapers under both engines, with an entry
+              # that carries pod labels, and the two inputs that would leave the
+              # metrics rule with no source, which admits every source, refused
+              # for that reason and no other.
+              for engine in cilium kubernetes; do
+                helm template "$name" "$d" \
+                  --set networkPolicy.engine="$engine" \
+                  --set 'networkPolicy.metricsScrapers[0].namespace=monitoring' \
+                  --set 'networkPolicy.metricsScrapers[1].namespace=otel-agent' \
+                  --set 'networkPolicy.metricsScrapers[1].podLabels.app\.kubernetes\.io/name=otel-agent' >/dev/null
+              done
+              # The schema refuses each, and so does the template, for a render
+              # that skips the schema.
+              for refused in 'networkPolicy.metricsScrapers=null' 'networkPolicy.metricsScrapers=[]'; do
+                for flags in "--set-json" "--skip-schema-validation --set-json"; do
+                  # shellcheck disable=SC2086 # $flags splits into its flags on purpose
+                  if out=$(helm template "$name" "$d" $flags "$refused" 2>&1); then
+                    echo "::error::the operator chart rendered with $flags $refused, a metrics rule that admits every source"
+                    exit 1
+                  fi
+                  if ! grep -q metricsScrapers <<<"$out"; then
+                    echo "::error::the operator chart refused $flags $refused for another reason: $out"
+                    exit 1
+                  fi
+                done
+              done
             else
               helm template "$name" "$d" >/dev/null
             fi

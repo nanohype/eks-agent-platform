@@ -1,6 +1,7 @@
 # Runbook — SLO burn-rate hold
 
-**Triggers**: the `SLOHoldUnobserved` alert (a hold was decided but never landed), or a
+**Triggers**: eks-gitops' `AgentSLOHoldUnobserved` page (a hold was engaged but never observed), its
+`AgentSLOEvaluationStale` ticket (an SLOPolicy not evaluated for 30 minutes), or a
 tenant reporting "ArgoCD says my app is blocked by a sync window".
 
 Two different problems share this page. Find out which one you have first.
@@ -57,7 +58,7 @@ Likely causes, in order:
 
 - **The Platform reconciler is wedged or crash-looping.** It is the only writer of the
   AppProject spec (ADR 0009), so nothing renders the window. Check operator health and
-  the `OperatorDown` alert.
+  eks-gitops' `OperatorMetricsAbsent` page.
 - **The SLOPolicy watch is not firing.** The Platform reconciler's periodic resync is
   gated on AWS clients being wired, so on a cluster running without them the watch is
   the only trigger. Confirm the operator's ClusterRole grants `list`/`watch` on

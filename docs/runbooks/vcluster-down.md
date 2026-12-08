@@ -1,10 +1,10 @@
-# Runbook — VClusterNotReady
+# Runbook — vcluster down
 
-**Severity**: warning. **Pages**: Slack #ops (not PagerDuty — host containment and running synced pods are intact while a vcluster is down).
+**Alert**: `AgentVClusterNotReady`, a ticket, planned in eks-gitops. A ticket, not a page: host containment and running synced pods are intact while a vcluster is down.
 
 ## Symptom
 
-`kube_customresource_condition{customresource_kind="Platform",condition_type="VClusterReady",condition_status="False"} == 1` for 15 minutes. A `Platform` with `spec.isolation: vcluster` has had its virtual cluster unavailable long enough that it is past normal bring-up.
+`kube_customresource_condition{customresource_kind="Platform",condition_type="VClusterReady",condition_status="False"}` present for 15 minutes. The catalog's kube-state-metrics projects each condition with its status as a label and takes the value from that status, 1 for True and 0 for False, so this series reads 0: the query selects it by its label, and its presence is the symptom. Compared with `== 1`, it never matches. A `Platform` with `spec.isolation: vcluster` has had its virtual cluster unavailable long enough that it is past normal bring-up.
 
 `VClusterReady=False` is normal and transient during install (the vcluster chart deploys, the tenant ServiceAccount syncs to the host) and clears within a few minutes. A sustained 15m means the control plane is down or the tier is failing closed.
 
@@ -51,7 +51,7 @@ kubectl -n "$NS" get serviceaccount -l vcluster.loft.sh/managed-by=vcluster
 
 ## Recover
 
-Once the vcluster control plane is healthy and the tenant SA has re-synced to the host, the operator's next Platform reconcile flips `VClusterReady=True` and rebinds Pod Identity; queued workload reconciles drain on their backoff. The alert resolves after 15m of `VClusterReady=True`.
+Once the vcluster control plane is healthy and the tenant SA has re-synced to the host, the operator's next Platform reconcile flips `VClusterReady=True` and rebinds Pod Identity; queued workload reconciles drain on their backoff. The alert, once eks-gitops defines it, resolves when the condition is no longer False.
 
 ## Postmortem
 

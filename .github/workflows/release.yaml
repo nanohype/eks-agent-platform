@@ -13,10 +13,12 @@ name: release
 # eks-gitops/policies/kyverno/supply-chain and lands in eks-gitops together with
 # the Kyverno 3.9.2 chart it runs on; SECURITY.md states its full contract.
 #
-# The invariant a branch build would defend is held by
-# `scripts/check-image-refs.py`, a required check: a PR that points the chart at
-# an unpublished image cannot merge. Tag the code, then point the chart at what
-# exists.
+# The invariant a branch build would defend, that every image the chart names
+# exists, is checked by `scripts/check-image-refs.py` against GHCR, run from
+# image-refs-registry.yaml on each push to main and weekly. A registry's answer
+# is not a fact about the commit, so it gates no merge: a pull request that
+# points the chart at an unpublished image merges, and then turns main red. Tag
+# the code, then point the chart at what exists.
 # A release publishes immutable, signed artifacts, so a run in flight is never
 # cancelled: interrupting between `cosign sign` and `cosign attest` leaves a
 # signed image carrying no attestation, which the admission policy rejects while
@@ -649,15 +651,17 @@ jobs:
     name: publish @eks-agent/* to npm
     if: startsWith(github.ref, 'refs/tags/sdk-v')
     runs-on: ubuntu-latest
-    # NPM_TOKEN is a long-lived credential that can publish under the org scope,
-    # and a job holding it needs an approval surface that a repository secret
-    # does not have. Naming an environment is what makes required reviewers,
-    # wait timers and branch restrictions applicable to this publish at all —
+    # pnpm publishes each package by trusted publishing when the package names
+    # this workflow and environment as its trusted publisher, trading the job's
+    # OIDC token for a short-lived npm token. For a package that names none, it
+    # falls back to NPM_TOKEN, a credential that can publish under the org
+    # scope. Either way, naming an environment is what makes required reviewers,
+    # wait timers and tag restrictions applicable to this publish at all —
     # without one, any workflow change reaching this job publishes immediately.
     environment: npm-publish
     permissions:
-      contents: write   # changeset publish writes git tags beside the npm publish
-      id-token: write   # npm provenance
+      contents: read
+      id-token: write   # trusted publishing, and the provenance statement
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -674,6 +678,17 @@ jobs:
           registry-url: https://registry.npmjs.org
       - run: pnpm install --frozen-lockfile
       - run: pnpm build
-      - run: pnpm changeset publish
+      # The sdk-v tag that started this run is the release's git record, so
+      # changeset publish tags nothing: its per-package tags would land in a
+      # checkout that holds no credential to push them.
+      #
+      # Trusted publishing from a public repository adds provenance unasked; a
+      # publish on NPM_TOKEN adds it only when asked. pnpm takes its settings
+      # from PNPM_CONFIG_* variables and does not read NPM_CONFIG_PROVENANCE.
+      # The registry checks the provenance against the package's repository
+      # field, so every package published from here has to name this
+      # repository.
+      - run: pnpm changeset publish --no-git-tag
         env:
+          PNPM_CONFIG_PROVENANCE: "true"
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}

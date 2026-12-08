@@ -1,10 +1,10 @@
-# Runbook — OperatorLeaderMissing
+# Runbook — operator down
 
-**Severity**: critical. **Pages**: PagerDuty + Slack #incidents.
+**Alert**: eks-gitops' `OperatorMetricsAbsent`, a page.
 
 ## Symptom
 
-`absent(workqueue_depth{namespace="eks-agent-platform"})` for 5 minutes — no replica is reporting metrics. Either the deployment is down or every replica's leader-election lease is stale.
+`absent(controller_runtime_reconcile_total{namespace="eks-agent-platform"})` for 5 minutes. Only the replica holding the leader-election lease runs the controllers and exports the reconcile counter, so the series is gone when the deployment is down, when no replica holds the lease, or when nothing scrapes the operator.
 
 ## Diagnose
 
@@ -39,7 +39,7 @@ done
 
 ## Recover
 
-Workqueue metrics resume within 30s of a healthy replica taking leadership. Alert resolves at 5m of present metrics.
+The reconcile counter returns once a healthy replica takes leadership and starts its controllers, and the alert resolves when the series is back.
 
 ## Postmortem
 
