@@ -39,7 +39,7 @@ import re
 import sys
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-from _source_text import strip_comments  # noqa: E402
+from _source_text import strip_comments
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 

@@ -129,7 +129,7 @@ import tempfile
 from typing import Any
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-from _tooling import EXIT_CANNOT_EVALUATE, require_binary, run_tool  # noqa: E402
+from _tooling import EXIT_CANNOT_EVALUATE, require_binary, run_tool
 
 # Imported here but asserted after argument parsing, so --help and a usage error
 # still behave on a machine without it.
@@ -727,7 +727,7 @@ def self_test() -> int:
     for what, doc, expr, line in reject:
         try:
             found, examined, _ = check_manifest(doc)
-        except Exception as e:  # noqa: BLE001 - an escape is a fixture the walk did not judge
+        except Exception as e:  # an escape is a fixture the walk did not judge
             failures.append(f"{what}: raised {type(e).__name__}: {e}")
             continue
         if not examined:
@@ -765,7 +765,7 @@ def self_test() -> int:
     for what, doc, holds_code in accept:
         try:
             found, examined, _ = check_manifest(doc)
-        except Exception as e:  # noqa: BLE001 - an escape is a fixture the walk did not judge
+        except Exception as e:  # an escape is a fixture the walk did not judge
             failures.append(f"{what}: raised {type(e).__name__}: {e}")
             continue
         if found:
@@ -800,7 +800,7 @@ def self_test() -> int:
             check_manifest(doc)
         except Undecidable:
             continue
-        except Exception as e:  # noqa: BLE001 - an escape is the defect this fixture holds off
+        except Exception as e:  # an escape is the defect this fixture holds off
             failures.append(f"{what}: raised {type(e).__name__}, which exits 1 and reads as a splice")
             continue
         failures.append(f"{what}: judged, though the walk cannot follow it")
@@ -836,7 +836,7 @@ def self_test() -> int:
         (tmp / "directory.yaml").mkdir()
         try:
             checked, undecided = survey([tmp / n for n in [*files, "directory.yaml", "deleted.yaml"]])
-        except Exception as e:  # noqa: BLE001 - an escape is a file the walk did not judge
+        except Exception as e:  # an escape is a file the walk did not judge
             failures.append(f"the walk over files raised {type(e).__name__}: {e}")
             checked, undecided = [], []
     if {p.name for p, _ in undecided} != undecidable:
