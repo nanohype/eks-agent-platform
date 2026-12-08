@@ -115,7 +115,8 @@ metrics:
   # plaintext and unauthenticated, which the secure endpoint rejects; a secure
   # deployment is scraped via the authenticated ServiceMonitor (kube-prometheus-
   # stack) or by an agent taught to present the metrics-reader token over https.
-  # The operator NetworkPolicy allows scrape from the monitoring namespace.
+  # The operator NetworkPolicy admits scrapes from the pods
+  # networkPolicy.metricsScrapers names, by default the monitoring namespace.
   podScrapeAnnotations: true
 
 resources:
@@ -159,9 +160,11 @@ networkPolicy:
   kubernetesServiceCIDR: "172.20.0.1/32"
   # The pods allowed to reach the metrics port, under either engine. An entry
   # admits the pods in `namespace` that carry every label in `podLabels`; an
-  # entry with no podLabels admits every pod in its namespace. A scraper on the
-  # host network (hostNetwork: true) reaches the port as its node, not as a pod
-  # in a namespace, so no entry here admits it.
+  # entry with no podLabels admits every pod in its namespace, and an empty
+  # list is refused, since the rule would then admit every source. A scraper on
+  # the host network (hostNetwork: true) reaches the port as its node, not as a
+  # pod in a namespace: no entry here admits it from another node, and neither
+  # engine lets a pod refuse its own node.
   metricsScrapers:
     - namespace: monitoring
       podLabels: {}

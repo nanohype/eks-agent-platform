@@ -1,4 +1,7 @@
 {{- if .Values.networkPolicy.enabled -}}
+{{- if not .Values.networkPolicy.metricsScrapers }}
+{{- fail "networkPolicy.metricsScrapers names no scraper. The metrics rule would render with no source, which admits every source, so list at least one namespace." }}
+{{- end }}
 {{- if eq .Values.networkPolicy.engine "cilium" }}
 # CiliumNetworkPolicy — the cilium-native expression of the operator's
 # ingress/egress. Required because a vanilla NetworkPolicy cannot allow
