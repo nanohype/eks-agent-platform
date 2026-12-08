@@ -24,9 +24,9 @@ There is no guardrail component in this tree either. A model route that names no
 back to the cluster's baseline guardrail, which is the environment's: landing-zone's
 `bedrock-guardrail`, one per environment. landing-zone's `agent-iam` publishes its id and numbered
 version at `/eks-agent-platform/<cluster>/agent-iam/guardrail_id` and `guardrail_version`. The
-operator reads them at startup, so a new version reaches gateways once the operator restarts. It
-does not re-read them while it runs: a periodic re-read, which would carry a new version to
-gateways without a restart, is not implemented.
+operator reads them once, at startup, and does not re-read them while it runs; a periodic re-read
+is not implemented. A new version therefore reaches gateways once the operator restarts:
+`kubectl --context <cluster> rollout restart deployment -n eks-agent-platform -l app.kubernetes.io/name=operator`.
 
 ## Dependency graph
 

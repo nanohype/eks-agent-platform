@@ -23,7 +23,7 @@ Walk the prompts. Pick package(s) affected; pick version bump (`major` for break
 
 ## Linked packages
 
-The three published `@eks-agent/*` packages, `core`, `pricing` and `client`, are **linked** in `config.json`. Those released together take one version, at the highest bump any of them carries, and a linked package that is not being released keeps its version. They share a build matrix, and `pricing` and `client` depend on `core`, so versions that move together tell consumers which releases belong together.
+The three published `@eks-agent/*` packages, `core`, `pricing` and `client`, are **linked** in `config.json`. Those released together take one version: the highest version any of the three holds, raised by the highest bump any released one carries. A linked package that is not being released keeps its version. `pricing` and `client` depend on `core`, so versions that move together tell consumers which releases belong together.
 
 ## Commit-type convention
 
