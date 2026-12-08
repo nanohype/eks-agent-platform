@@ -294,6 +294,20 @@ func (r *PlatformReconciler) patchEvalRecord(ctx context.Context, p *platformv1a
 	return nil
 }
 
+// reportEvalIdentity puts one ensureEvalIdentity pass on the Platform: the
+// EvalIdentityReady condition, and, for a pass that failed, a warning event and
+// a count on agents_eval_identity_unbound_total. The failure is not returned,
+// so the count is what stands in for controller_runtime_reconcile_errors_total.
+func (r *PlatformReconciler) reportEvalIdentity(ctx context.Context, p *platformv1alpha1.Platform, outcome evalIdentityOutcome, err error) {
+	if err != nil {
+		evalIdentityUnboundTotal.WithLabelValues(p.Namespace, p.Name).Inc()
+		log.FromContext(ctx).Error(err, "ensureEvalIdentity failed; reported on "+conditionEvalIdentityReady)
+		r.recordWarning(p, "EvalIdentityNotBound", "ReconcileEvalIdentity",
+			"eval identity not bound, so no eval run is submitted: %s", err.Error())
+	}
+	r.setEvalIdentityCondition(p, outcome, err)
+}
+
 // setEvalIdentityCondition records one ensureEvalIdentity pass on the
 // Platform's EvalIdentityReady condition. True only for a pass that bound the
 // identity end to end; False, with the reason, for a deferred or failed one.

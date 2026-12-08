@@ -168,11 +168,11 @@ def main() -> int:
     dropped = [o for o in expected if o not in rendered]
     added = [o for o in rendered if o not in expected]
     if not dropped and not added:
-        print(f"  ok    rendered object set matches the committed inventory")
+        print("  ok    rendered object set matches the committed inventory")
         print("\nvcluster chart gate PASSED.")
         return 0
 
-    print(f"  FAIL  the rendered object set changed:")
+    print("  FAIL  the rendered object set changed:")
     for o in dropped:
         print(f"          DROPPED  {o}")
     for o in added:

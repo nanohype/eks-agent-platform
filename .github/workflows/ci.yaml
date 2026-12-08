@@ -223,6 +223,25 @@ jobs:
       - run: ./scripts/check-gates.py --self-test
       - run: ./scripts/check-gates.py --list
 
+  # The gate scripts are this repository's own checks. One with an undefined
+  # name or a broken import fails only when that line runs, and in a gate that
+  # can be the line that rejects. ruff holds them to scripts/ruff.toml.
+  scripts-lint:
+    name: ruff over the gate scripts
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: ruff
+        env:
+          # Pinned: the linter's rules are part of the verdict, so an unpinned
+          # install turns an unrelated pull request red or green on a release.
+          RUFF_VERSION: "0.17.6"
+        run: |
+          pip install "ruff==${RUFF_VERSION}"
+          ruff check scripts/
+
   # Three declarations of one closed set, in two languages, with a JSON boundary
   # between them and no type system spanning it. A value the TypeScript side is
   # missing is not a compile error anywhere — the runner takes its other branch
@@ -1225,6 +1244,7 @@ jobs:
         doc-contracts,
         ssm-contract,
         gates,
+        scripts-lint,
         controls,
         named-paths,
         workflow-permissions,
