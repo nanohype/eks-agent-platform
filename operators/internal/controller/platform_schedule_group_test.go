@@ -9,6 +9,7 @@ package controller
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -92,11 +93,10 @@ func TestEnsureScheduleGroup_IsIdempotent(t *testing.T) {
 	}
 }
 
-// A group created before the PlatformId tag was cluster-qualified carries the
-// bare Platform name, and its schedules bill under an id no budget reads until
-// the tag converges. Only the differing tag is sent, and a tag the operator
-// does not manage stays.
-func TestEnsureScheduleGroup_ConvergesTagsSetUnderAnEarlierRule(t *testing.T) {
+// A group whose PlatformId is the bare Platform name bills its schedules under
+// an id no budget reads until the tag converges. Only the differing tag is
+// sent, and a tag the operator does not manage stays.
+func TestEnsureScheduleGroup_ConvergesTagsThatDiffer(t *testing.T) {
 	const group = "development-incident-response"
 	f := awsfake.NewScheduler(group)
 	f.Tags[group] = []schedulertypes.Tag{
@@ -120,8 +120,8 @@ func TestEnsureScheduleGroup_ConvergesTagsSetUnderAnEarlierRule(t *testing.T) {
 	if len(f.ListTags) != 2 || f.ListTags[0] != awsfake.ScheduleGroupARN(group) {
 		t.Errorf("each reconcile must read the tags of the group it found, by its ARN: %v", f.ListTags)
 	}
-	if len(f.TagCalls) != 1 {
-		t.Fatalf("the drifted tag must be set once and then left alone, got %v", f.TagCalls)
+	if len(f.TagCalls) != 1 || f.TagCalls[0].Group != group {
+		t.Fatalf("the drifted tag must be set on %s once and then left alone, got %v", group, f.TagCalls)
 	}
 	sent := map[string]string{}
 	for _, tg := range f.TagCalls[0].Tags {
@@ -228,16 +228,18 @@ func TestEnsureScheduleGroup_RealFailuresSurface(t *testing.T) {
 		f := awsfake.NewScheduler("development-ir")
 		f.ListTagsErr = errors.New("AccessDeniedException: not authorized to ListTagsForResource")
 		r := &PlatformReconciler{Scheduler: f}
-		if err := r.ensureScheduleGroup(context.Background(), schedulerPlatform("ir", platformv1alpha1.CapabilityEventBridgeScheduler), scheduleGroupCfg); err == nil {
-			t.Error("a denied ListTagsForResource must fail the reconcile")
+		err := r.ensureScheduleGroup(context.Background(), schedulerPlatform("ir", platformv1alpha1.CapabilityEventBridgeScheduler), scheduleGroupCfg)
+		if err == nil || !strings.Contains(err.Error(), "list tags on schedule group development-ir") {
+			t.Errorf("a denied ListTagsForResource must fail the reconcile, naming the group: %v", err)
 		}
 	})
 	t.Run("tag", func(t *testing.T) {
 		f := awsfake.NewScheduler("development-ir")
 		f.TagErr = errors.New("AccessDeniedException: not authorized to TagResource")
 		r := &PlatformReconciler{Scheduler: f}
-		if err := r.ensureScheduleGroup(context.Background(), schedulerPlatform("ir", platformv1alpha1.CapabilityEventBridgeScheduler), scheduleGroupCfg); err == nil {
-			t.Error("a denied TagResource must fail the reconcile")
+		err := r.ensureScheduleGroup(context.Background(), schedulerPlatform("ir", platformv1alpha1.CapabilityEventBridgeScheduler), scheduleGroupCfg)
+		if err == nil || !strings.Contains(err.Error(), "tag schedule group development-ir") {
+			t.Errorf("a denied TagResource must fail the reconcile, naming the group: %v", err)
 		}
 	})
 }

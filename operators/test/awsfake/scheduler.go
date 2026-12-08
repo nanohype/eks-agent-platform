@@ -32,8 +32,8 @@ func ScheduleGroupARN(name string) string {
 	return scheduleGroupARNPrefix + name
 }
 
-// TagCall is one TagResource call: the group its ARN named and the tags it
-// carried.
+// TagCall is one TagResource call: the group its ARN named, or the whole ARN
+// when it names no schedule group, and the tags it carried.
 type TagCall struct {
 	Group string
 	Tags  []schedulertypes.Tag

@@ -89,7 +89,7 @@ func TestSchedulerTagsWhatSchedulerTags(t *testing.T) {
 			want func(error) bool
 		}{
 			{"listing by a schedule ARN", func() error {
-				_, err := list(f, "arn:aws:scheduler:us-west-2:123456789012:schedule/dev-a/nudge")
+				_, err := list(f, "arn:aws:scheduler:"+awsfake.DefaultRegion+":"+awsfake.DefaultAccountID+":schedule/dev-a/nudge")
 				return err
 			}(), invalid},
 			{"listing an absent group", func() error { _, err := list(f, awsfake.ScheduleGroupARN("dev-b")); return err }(), notFound},

@@ -14,6 +14,8 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/scheduler"
 	schedulertypes "github.com/aws/aws-sdk-go-v2/service/scheduler/types"
+	"sigs.k8s.io/controller-runtime/pkg/log"
+
 	platformv1alpha1 "github.com/nanohype/eks-agent-platform/operators/api/platform/v1alpha1"
 )
 
@@ -47,8 +49,7 @@ func scheduleGroupName(env string, p *platformv1alpha1.Platform) string {
 // platformCostID, which is what the BudgetPolicy reconciler queries the CUR
 // for. A schedule's invocations are billed against the group's tags, so a bare
 // Platform name here would put them under an id no budget reads. A group that
-// already exists has its managed tags converged, so one created under an
-// earlier rule takes the current values.
+// already exists has its managed tags converged to these values.
 func (r *PlatformReconciler) ensureScheduleGroup(ctx context.Context, p *platformv1alpha1.Platform, cfg IAMConfig) error {
 	if !hasCapability(p, platformv1alpha1.CapabilityEventBridgeScheduler) {
 		return nil
@@ -97,10 +98,10 @@ func scheduleGroupTags(cfg IAMConfig, p *platformv1alpha1.Platform) []schedulert
 
 // convergeScheduleGroupTags sets every managed tag an existing group lacks or
 // carries with another value. Tags given at creation are never written again
-// otherwise, so a group created before its PlatformId was cluster-qualified
-// would go on billing its schedules under the bare Platform name. Only the
-// differing tags are sent, and none is removed: a tag the operator does not
-// manage is left as it is.
+// otherwise, so a group whose PlatformId differs from the tenant role's would
+// go on billing its schedules under an id no budget reads. Only the differing
+// tags are sent, and none is removed: a tag the operator does not manage is
+// left as it is.
 func (r *PlatformReconciler) convergeScheduleGroupTags(ctx context.Context, name, arn string, want []schedulertypes.Tag) error {
 	out, err := r.Scheduler.ListTagsForResource(ctx, &scheduler.ListTagsForResourceInput{ResourceArn: aws.String(arn)})
 	if err != nil {
@@ -122,5 +123,12 @@ func (r *PlatformReconciler) convergeScheduleGroupTags(ctx context.Context, name
 	if _, err := r.Scheduler.TagResource(ctx, &scheduler.TagResourceInput{ResourceArn: aws.String(arn), Tags: drift}); err != nil {
 		return fmt.Errorf("tag schedule group %s: %w", name, err)
 	}
+	keys := make([]string, 0, len(drift))
+	for _, t := range drift {
+		keys = append(keys, aws.ToString(t.Key))
+	}
+	// A retagged PlatformId moves the group's schedule invocations to another
+	// cost id, so the write is logged with the keys it set.
+	log.FromContext(ctx).Info("set schedule group tags", "group", name, "keys", keys)
 	return nil
 }
