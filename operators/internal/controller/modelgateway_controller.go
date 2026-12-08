@@ -33,17 +33,15 @@ import (
 // SSM) as the InvokeModel request headers the caller cannot override, reports
 // every route served without a guardrail on every call on the
 // GuardrailUnenforced condition, and resolves cross-region inference profiles
-// into the route's upstream model id. Bedrock-side guardrails are managed by
-// terraform/components/bedrock; the operator only references the IDs it gets
-// from SSM.
+// into the route's upstream model id. The guardrails themselves are Bedrock
+// resources the operator does not manage; it only names the ones it is given.
 type ModelGatewayReconciler struct {
 	client.Client
 	Scheme      *runtime.Scheme
 	Concurrency int
 
-	// SSM-resolved baseline guardrail (from terraform/components/bedrock
-	// outputs). Empty when the deployment region doesn't support Bedrock
-	// Guardrails or when var.enable_guardrails_baseline=false.
+	// The environment's guardrail, from operatorconfig: the id and numbered
+	// version landing-zone's agent-iam publishes. Empty when it publishes none.
 	GuardrailID      string
 	GuardrailVersion string
 

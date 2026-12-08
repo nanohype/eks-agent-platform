@@ -201,6 +201,6 @@ tasks:
       - |
         echo ""
         echo "Usage:"
-        echo "  task <target> [CLUSTER=development-platform|staging-platform|production-platform] [REGION=us-west-2] [COMPONENT=bedrock|all]"
+        echo "  task <target> [CLUSTER=development-platform|staging-platform|production-platform] [REGION=us-west-2] [COMPONENT=kill-switch|all]"
         echo ""
         task --list

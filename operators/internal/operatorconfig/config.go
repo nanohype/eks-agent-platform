@@ -47,10 +47,9 @@ type Config struct {
 	// model-artifacts outputs
 	ArtifactsBucketName string
 
-	// bedrock outputs. The invocation log group and its bucket are deliberately
-	// absent: the operator neither reads Bedrock invocation logs nor addresses the
-	// bucket. The log group's consumer is cost-pipeline's subscription filter, which
-	// reads it from the account contract at /eks-agent-platform/org/bedrock-account/.
+	// The environment's guardrail: the id and numbered version landing-zone's
+	// agent-iam publishes, which a model route falls back to when neither it
+	// nor its gateway names a guardrail. Empty when agent-iam publishes none.
 	BaselineGuardrailID      string
 	BaselineGuardrailVersion string
 
@@ -138,9 +137,11 @@ func (c *Config) assign(suffix, value string) {
 	// ssm-producer: landing-zone's agent-iam component, which owns this prefix.
 	case "model-artifacts/bucket_name":
 		c.ArtifactsBucketName = value
-	case "bedrock/baseline_guardrail_id":
+	// ssm-producer: landing-zone's agent-iam component, which owns this prefix.
+	case "agent-iam/guardrail_id":
 		c.BaselineGuardrailID = value
-	case "bedrock/baseline_guardrail_version":
+	// ssm-producer: landing-zone's agent-iam component, which owns this prefix.
+	case "agent-iam/guardrail_version":
 		c.BaselineGuardrailVersion = value
 	case "kill-switch/event_bus_name":
 		c.KillSwitchEventBusName = value

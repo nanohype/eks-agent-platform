@@ -40,9 +40,9 @@ func TestResolveGuardrail(t *testing.T) {
 		{"then the gateway default", gatewayRef, nil, baseline, guardrail{id: gatewayRef.Name, version: "12"}, gapNone},
 		{"then the cluster baseline", nil, nil, baseline, baseline, gapNone},
 		{"nothing resolves without any of the three", nil, nil, guardrail{}, guardrail{}, gapNoGuardrail},
-		// The draft changes every time the guardrail is edited. A baseline
-		// published as its draft is the one this cluster's bedrock component
-		// carried, so it is held to the same rule as a ref.
+		// The draft changes every time the guardrail is edited. A baseline is
+		// read from SSM rather than from a validated ref, so it is held to the
+		// same rule as a ref.
 		{"a baseline published as its draft is not applied", nil, nil, guardrail{id: "baseline", version: "DRAFT"}, guardrail{}, gapUnversioned},
 		{"a baseline without its version is not applied", nil, nil, guardrail{id: "baseline"}, guardrail{}, gapUnversioned},
 		// A ModelGateway stored before the CRD required a version decodes with

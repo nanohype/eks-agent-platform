@@ -142,9 +142,9 @@ with `Stat=Sum`. N copies means N times the real number, from N green applies.
 
 ## Not here
 
-- **The baseline Guardrail** — [`bedrock`](../bedrock/), per cluster. A guardrail is a named
-  resource, so an account holds many and each cluster gets its own. That asymmetry is the whole
-  reason there are two Bedrock components.
+- **The guardrail** — landing-zone's `bedrock-guardrail`, one per environment. A guardrail is a
+  named resource, so an account holds many, and landing-zone's `agent-iam` publishes its id and
+  numbered version under each cluster's prefix, where the operator reads them.
 - **The `PlatformId` cost-allocation tag activation** — account-global, and it cannot happen in the
   apply that first stamps the key (AWS takes up to 24h to list a newly observed one). Holding it
   here would gate the account's only Bedrock audit trail behind a billing clock. It lives in
