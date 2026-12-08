@@ -87,7 +87,8 @@ const clientBufferLimit = "50Mi"
 // `set` overwrites what the client sent there, so the caller cannot name
 // another guardrail or none. An InvokeModel body can also carry
 // amazon-bedrock-guardrailConfig, which tags the input the guardrail evaluates
-// and chooses how a stream is processed, so the gateway removes the caller's.
+// and chooses how a stream is processed, so the gateway removes the caller's:
+// its first copy, since v1.3.0 removes one match per name, as SECURITY.md records.
 // A Converse body can narrow the guardrail too, through guardContent blocks
 // inside its messages, which the gateway cannot reach; SECURITY.md says how.
 //
@@ -428,8 +429,9 @@ func guardrailHeaders(g guardrail) map[string]any {
 
 // invokeGuardrailConfigRemoved is the bodyMutation for an InvokeModel route: it
 // removes the caller's amazon-bedrock-guardrailConfig. Envoy AI Gateway v1.3.0
-// applies a route's removals before its sets, to the body it translated for
-// Bedrock or, when it translated none, to the caller's
+// deletes one match per name, so where a body repeats the key the first copy goes
+// and the second stays. It applies a route's removals before its sets, to the
+// body it translated for Bedrock or, when it translated none, to the caller's
 // (internal/bodymutator/body_mutator.go, internal/extproc/processor_impl.go),
 // and sends a body it fails to rewrite on unchanged, logging the failure
 // (internal/extproc/util.go).
@@ -701,7 +703,7 @@ func (r *ModelGatewayReconciler) ensureGatewayResources(ctx context.Context, mg 
 			unguarded = append(unguarded, unguardedRoute{route: route.Name, gap: gap})
 		case backendSchemaFor(route) == schemaAWSAnthropic:
 			// Its model calls are all InvokeModel, which reads the headers, and
-			// whose body loses the caller's own guardrail config.
+			// the gateway removes the caller's own guardrail config from the body.
 			backendRef["headerMutation"] = guardrailHeaders(g)
 			backendRef["bodyMutation"] = invokeGuardrailConfigRemoved()
 		default:
