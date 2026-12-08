@@ -21,6 +21,8 @@ pnpm changeset
 
 Walk the prompts. Pick package(s) affected; pick version bump (`major` for breaking changes, `minor` for new features, `patch` for fixes); write the changelog entry as if it were a release note. The CLI writes a markdown file in this directory; commit it as part of your PR.
 
+While the packages are below 1.0.0, a breaking change takes `minor`. Semver treats 0.y.z as initial development, in which anything may change, and a `major` would release them at 1.0.0, which declares a stable API. Open a breaking change's entry with **Breaking:** and give it a changeset of its own, so its changelog bullet leads with the break.
+
 ## Linked packages
 
 The three published `@eks-agent/*` packages, `core`, `pricing` and `client`, are **linked** in `config.json`. Those released together take one version: the highest version any of the three holds, raised by the highest bump any released one carries. A linked package that is not being released keeps its version. `pricing` and `client` depend on `core`, so versions that move together tell consumers which releases belong together.

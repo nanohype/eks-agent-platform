@@ -1066,6 +1066,13 @@ jobs:
       # vitest.config.ts layers measured coverage floors on vitest.base.ts,
       # so coverage can't silently regress.
       - run: pnpm test
+      # The release's version step, rehearsed on this throwaway checkout: it
+      # reads the workspace and every pending changeset, and writes the
+      # versions and changelogs a release would. A release toolchain that
+      # cannot do that fails this job rather than a release. changesets
+      # deepens the shallow checkout itself to find each changeset's commit.
+      - name: changeset version (release rehearsal)
+        run: pnpm changeset version
 
   operator:
     # Keep this job name stable — it is a required status check on main.

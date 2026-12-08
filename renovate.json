@@ -32,6 +32,11 @@
       "matchFileNames": ["packages/eval-runner/Dockerfile"],
       "matchDepNames": ["kubernetes/kubernetes"],
       "allowedVersions": "/^v1\\.36\\./"
+    },
+    {
+      "description": "read-yaml-file, pinned by an override in pnpm-workspace.yaml, stays below 3. v3 is ESM-only, and @manypkg/get-packages, through which every changesets command reads the workspace, loads it with require, so on v3 every changesets command fails at startup and the npm release with it. Moving past 2 needs a changesets release whose workspace reader loads an ESM read-yaml-file.",
+      "matchPackageNames": ["read-yaml-file"],
+      "allowedVersions": "<3"
     }
   ],
   "customManagers": [

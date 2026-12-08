@@ -140,6 +140,32 @@ var scheduleGroupTagsUnconvergedTotal = prometheus.NewCounterVec(
 	[]string{"namespace", "platform"},
 )
 
+// evalIdentityUnboundTotal counts reconciles where a step of binding a
+// Platform's eval identity failed, so no eval run is submitted for it until a
+// later pass binds it.
+//
+// It exists for the same reason as scheduleGroupTagsUnconvergedTotal. The
+// failure is reported on the Platform's EvalIdentityReady condition rather than
+// returned, so the Platform's own phase does not wait on its evals, and it
+// never reaches controller_runtime_reconcile_errors_total. A pass that finds no
+// eval runtime namespace defers rather than fails, and is not counted. Zero is
+// the healthy value, and the series goes when its Platform does.
+var evalIdentityUnboundTotal = prometheus.NewCounterVec(
+	prometheus.CounterOpts{
+		Name: "agents_eval_identity_unbound_total",
+		Help: "Reconciles where binding a Platform's eval identity failed, so no eval run is submitted for it.",
+	},
+	[]string{"namespace", "platform"},
+)
+
+// forgetPlatformSeries drops every series a Platform owns. Called as the
+// Platform's finalizer is released, so a deleted Platform leaves no stale count
+// behind.
+func forgetPlatformSeries(namespace, name string) {
+	scheduleGroupTagsUnconvergedTotal.DeleteLabelValues(namespace, name)
+	evalIdentityUnboundTotal.DeleteLabelValues(namespace, name)
+}
+
 // forgetSLOPolicySeries drops every series an SLOPolicy owns. Called when the CR
 // is gone so a deleted objective does not leave a stale burn rate on a dashboard
 // forever — the same cleanup fleetReadyAgents and evalSuiteScore do on delete.
@@ -155,5 +181,6 @@ func init() {
 		killSwitchUnroutedTotal, fleetReadyAgents, evalSuiteScore,
 		sloBurnRate, sloHoldActive, sloHoldUnobservedTotal,
 		budgetSpendUnreadableTotal, scheduleGroupTagsUnconvergedTotal,
+		evalIdentityUnboundTotal,
 	)
 }
