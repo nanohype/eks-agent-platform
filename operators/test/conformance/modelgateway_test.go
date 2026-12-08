@@ -177,3 +177,76 @@ func TestModelGateway_GuardrailRefRefusesTheDraft(t *testing.T) {
 		})
 	}
 }
+
+// TestModelGateway_RouteTaskDefaultsToChat: a route that omits task is a chat
+// route, which is where the gateway puts a guardrail, and an embeddings route
+// keeps the task it declares.
+func TestModelGateway_RouteTaskDefaultsToChat(t *testing.T) {
+	ctx := context.Background()
+	ensureNs(ctx, t)
+
+	mg := &agentsv1alpha1.ModelGateway{
+		ObjectMeta: metav1.ObjectMeta{Name: uniqueName(t, "g"), Namespace: testNs},
+		Spec: agentsv1alpha1.ModelGatewaySpec{
+			PlatformRef: commonv1alpha1.LocalRef{Name: "conformance-platform"},
+			Routes: []agentsv1alpha1.ModelRouteSpec{
+				{Name: "chat", ModelFamily: "amazon-nova", ModelID: "amazon.nova-pro-v1:0"},
+				{Name: "embed", ModelFamily: "amazon-titan", ModelID: "amazon.titan-embed-text-v2:0", Task: agentsv1alpha1.RouteTaskEmbeddings},
+			},
+		},
+	}
+	mustCreate(ctx, t, mg)
+
+	var got agentsv1alpha1.ModelGateway
+	if err := k8sClient.Get(ctx, types.NamespacedName{Name: mg.Name, Namespace: testNs}, &got); err != nil {
+		t.Fatalf("get: %v", err)
+	}
+	if task := got.Spec.Routes[0].Task; task != agentsv1alpha1.RouteTaskChat {
+		t.Errorf("a route without a task: got %q want chat", task)
+	}
+	if task := got.Spec.Routes[1].Task; task != agentsv1alpha1.RouteTaskEmbeddings {
+		t.Errorf("an embeddings route: got %q want embeddings", task)
+	}
+}
+
+// TestModelGateway_RouteTaskRefusals: the API server refuses a task outside the
+// two there are, and embeddings on an anthropic-family route, whose models are
+// chat models: declared embeddings, it would carry no guardrail.
+func TestModelGateway_RouteTaskRefusals(t *testing.T) {
+	ctx := context.Background()
+	ensureNs(ctx, t)
+
+	cases := []struct {
+		name   string
+		route  map[string]any
+		naming string
+	}{
+		{"a task that does not exist", map[string]any{
+			"name": "primary", "modelFamily": "amazon-nova", "modelId": "amazon.nova-pro-v1:0", "task": "completions",
+		}, "spec.routes[0].task: Unsupported value"},
+		{"embeddings on an anthropic-family route", map[string]any{
+			"name": "primary", "modelFamily": "anthropic", "modelId": "anthropic.claude-sonnet-4-6-v1:0", "task": "embeddings",
+		}, "task embeddings is not available on an anthropic-family route"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			u := &unstructured.Unstructured{Object: map[string]any{
+				"apiVersion": agentsv1alpha1.GroupVersion.String(),
+				"kind":       "ModelGateway",
+				"metadata":   map[string]any{"name": uniqueName(t, "g"), "namespace": testNs},
+				"spec": map[string]any{
+					"platformRef": map[string]any{"name": "conformance-platform"},
+					"routes":      []any{tc.route},
+				},
+			}}
+			err := k8sClient.Create(ctx, u)
+			if err == nil {
+				t.Cleanup(func() { _ = k8sClient.Delete(ctx, u) })
+				t.Fatalf("route %v was admitted", tc.route)
+			}
+			if !apierrors.IsInvalid(err) || !strings.Contains(err.Error(), tc.naming) {
+				t.Errorf("route %v: want a validation error naming %q, got %v", tc.route, tc.naming, err)
+			}
+		})
+	}
+}
