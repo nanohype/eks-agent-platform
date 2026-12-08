@@ -53,6 +53,14 @@ import (
 // TestAuthorizationRenderersCarryTheFileFloor parses internal/ and fails when a
 // file it detects rendering one has no entry at 100.
 //
+// One file is here for what it enforces rather than what it authorizes: the
+// model gateway reconciler. It sets each model route's Bedrock guardrail where
+// the route's upstream call reads it, removes the caller's guardrail
+// configuration from every guarded anthropic-family route, and names every
+// route served without a guardrail in GuardrailUnenforced. That is the
+// content-safety boundary in front of every model call. The detector does not
+// recognise it, so its entry is kept by hand.
+//
 // The list below is the authority; this paragraph describes it. Adding an entry
 // without extending the description leaves a reader counting one set and the
 // gate enforcing another.
@@ -78,6 +86,7 @@ var floors = config{
 		"internal/controller/platform_tenant_key_policy.go":     100,
 		"internal/controller/platform_eval_identity.go":         100,
 		"internal/controller/platform_rbac.go":                  100,
+		"internal/controller/modelgateway_reconcile.go":         100,
 	},
 }
 
