@@ -793,6 +793,13 @@ func backendRefBody(t *testing.T, rule map[string]any) map[string]string {
 	return out
 }
 
+// backendRefRemoved is the list of fields the backendRef's bodyMutation removes.
+func backendRefRemoved(t *testing.T, rule map[string]any) []string {
+	t.Helper()
+	removed, _, _ := unstructured.NestedStringSlice(firstBackendRef(t, rule), "bodyMutation", "remove")
+	return removed
+}
+
 // backendRefHeaders flattens the backendRef's headerMutation into name→value.
 func backendRefHeaders(t *testing.T, rule map[string]any) map[string]string {
 	t.Helper()

@@ -85,16 +85,19 @@ const clientBufferLimit = "50Mi"
 // Converse takes it in the request body's guardrailConfig and does not read the
 // headers. The gateway sets whichever the route's upstream call reads, and
 // `set` overwrites what the client sent there, so the caller cannot name
-// another guardrail or none. On InvokeModel the rest of the caller's body still
-// reaches Bedrock, where its amazon-bedrock-guardrailConfig can narrow which
-// input the guardrail evaluates; SECURITY.md says how.
+// another guardrail or none. An InvokeModel body can also carry
+// amazon-bedrock-guardrailConfig, which tags the input the guardrail evaluates
+// and chooses how a stream is processed, so the gateway removes the caller's.
+// A Converse body can narrow the guardrail too, through guardContent blocks
+// inside its messages, which the gateway cannot reach; SECURITY.md says how.
 //
 //	https://docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_InvokeModel.html
 //	https://docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_Converse.html
 const (
-	guardrailIDHeader      = "X-Amzn-Bedrock-GuardrailIdentifier"
-	guardrailVersionHeader = "X-Amzn-Bedrock-GuardrailVersion"
-	converseGuardrailField = "guardrailConfig"
+	guardrailIDHeader          = "X-Amzn-Bedrock-GuardrailIdentifier"
+	guardrailVersionHeader     = "X-Amzn-Bedrock-GuardrailVersion"
+	converseGuardrailField     = "guardrailConfig"
+	invokeGuardrailConfigField = "amazon-bedrock-guardrailConfig"
 )
 
 // aiGatewayModelHeader is the header Envoy AI Gateway derives from the request
@@ -423,6 +426,19 @@ func guardrailHeaders(g guardrail) map[string]any {
 	}
 }
 
+// invokeGuardrailConfigRemoved is the bodyMutation for an InvokeModel route: it
+// removes the caller's amazon-bedrock-guardrailConfig. Envoy AI Gateway v1.3.0
+// applies a route's removals before its sets, to the body it translated for
+// Bedrock or, when it translated none, to the caller's
+// (internal/bodymutator/body_mutator.go, internal/extproc/processor_impl.go),
+// and sends a body it fails to rewrite on unchanged, logging the failure
+// (internal/extproc/util.go).
+func invokeGuardrailConfigRemoved() map[string]any {
+	return map[string]any{
+		"remove": []any{invokeGuardrailConfigField},
+	}
+}
+
 // converseGuardrail is the Converse request body's guardrailConfig.
 type converseGuardrail struct {
 	Identifier string `json:"guardrailIdentifier"`
@@ -684,8 +700,10 @@ func (r *ModelGatewayReconciler) ensureGatewayResources(ctx context.Context, mg 
 		case gap != gapNone:
 			unguarded = append(unguarded, unguardedRoute{route: route.Name, gap: gap})
 		case backendSchemaFor(route) == schemaAWSAnthropic:
-			// Its model calls are all InvokeModel, which reads the headers.
+			// Its model calls are all InvokeModel, which reads the headers, and
+			// whose body loses the caller's own guardrail config.
 			backendRef["headerMutation"] = guardrailHeaders(g)
+			backendRef["bodyMutation"] = invokeGuardrailConfigRemoved()
 		default:
 			// Chat calls go through Converse, which reads only the body. Envoy
 			// AI Gateway's extproc applies the mutation after translating the

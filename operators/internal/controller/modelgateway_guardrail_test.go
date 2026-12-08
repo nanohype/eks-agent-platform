@@ -145,7 +145,14 @@ func TestModelGatewayGuardrailGaps(t *testing.T) {
 		t.Errorf("claude guardrail headers: got %v want %v, the ref's numbered version", got, want)
 	}
 	if got := backendRefBody(t, claude); len(got) != 0 {
-		t.Errorf("an InvokeModel route takes its guardrail in the headers alone, got a body mutation %v", got)
+		t.Errorf("an InvokeModel route takes its guardrail in the headers, so its body mutation sets nothing, got %v", got)
+	}
+	// The caller's amazon-bedrock-guardrailConfig would decide which input the
+	// guardrail evaluates; left in the body, it narrows the guardrail to
+	// whatever the caller tags. The name is Bedrock's, so it is spelled out
+	// here rather than read back from the constant under test.
+	if got, want := backendRefRemoved(t, claude), []string{"amazon-bedrock-guardrailConfig"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("claude body removals: got %v want %v", got, want)
 	}
 	nova := ruleFor(t, rules, "nova")
 	if got, want := backendRefBody(t, nova), map[string]string{converseGuardrailField: `{"guardrailIdentifier":"routegr","guardrailVersion":"7"}`}; !reflect.DeepEqual(got, want) {
@@ -154,10 +161,13 @@ func TestModelGatewayGuardrailGaps(t *testing.T) {
 	if got := backendRefHeaders(t, nova); len(got) != 0 {
 		t.Errorf("Converse does not read the guardrail headers, so a Converse route must not carry them, got %v", got)
 	}
+	if got := backendRefRemoved(t, nova); len(got) != 0 {
+		t.Errorf("a Converse body defines no amazon-bedrock-guardrailConfig, so a Converse route removes nothing, got %v", got)
+	}
 	for _, route := range []string{"embed", "titan", "oss", "bare"} {
 		rule := ruleFor(t, rules, route)
-		if h, b := backendRefHeaders(t, rule), backendRefBody(t, rule); len(h) != 0 || len(b) != 0 {
-			t.Errorf("route %s carries no guardrail, so it must carry no guardrail headers or body, got %v and %v", route, h, b)
+		if h, b, rm := backendRefHeaders(t, rule), backendRefBody(t, rule), backendRefRemoved(t, rule); len(h) != 0 || len(b) != 0 || len(rm) != 0 {
+			t.Errorf("route %s carries no guardrail, so it must carry no guardrail headers or body mutation, got %v, %v and %v", route, h, b, rm)
 		}
 	}
 
