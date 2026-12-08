@@ -9,7 +9,7 @@ agentctl platform new --name legal --tenant acme --persona legal --monthly-usd 1
 - `Platform.spec.compliance.hipaa = true` — declares the Platform in HIPAA scope. `cloudgov platform audit` holds it to its Tenant's posture; it configures nothing on its own, and a HIPAA workload needs a BAA with AWS
 - `BudgetPolicy.spec.killSwitchEnabled = true` — non-negotiable, and the one thing `cloudgov platform audit` will fail a `soc2` Platform for
 
-Set the guardrail yourself before this persona handles anything real. The scaffold does not attach one: give every route a `ModelGateway.spec.routes[].guardrailRef` (or set the gateway's `defaultGuardrailRef`) naming a Guardrail with PII detection on output set to block rather than anonymize, and the numbered version to apply. Then check that the gateway's `GuardrailUnenforced` condition is `False`: it names every route that serves calls without the guardrail, such as an imported route or an embeddings route, and why.
+Set the guardrail yourself before this persona handles anything real. The scaffold does not attach one: give every route a `ModelGateway.spec.routes[].guardrailRef` (or set the gateway's `defaultGuardrailRef`) naming a Guardrail with PII detection on output set to block rather than anonymize, and the numbered version to apply. Then check that the gateway's `GuardrailUnenforced` condition is `False`: it names every route the gateway is configured to serve without the guardrail, such as an imported route or an embeddings route, and why.
 
 Default agent `policy-reviewer` reads policy text and flags clauses that conflict with jurisdiction-specific requirements (configure jurisdiction in the system prompt).
 

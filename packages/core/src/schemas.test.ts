@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { ModelGatewayResource, PlatformResource } from './schemas.js';
+import { ModelGatewayResource, ModelRouteSpec, PlatformResource } from './schemas.js';
 
 describe('PlatformResource', () => {
   it('surfaces spec.attribution', () => {
@@ -109,5 +109,16 @@ describe('ModelGatewayResource', () => {
     });
     expect(mg.status?.observedGeneration).toBe(2);
     expect(mg.status?.conditions?.[0]?.status).toBe('True');
+  });
+
+  it('defaults a route task to chat, as the server does, and admits only chat or embeddings', () => {
+    const route = {
+      name: 'embed',
+      modelFamily: 'amazon-titan',
+      modelId: 'amazon.titan-embed-text-v2:0',
+    };
+    expect(ModelRouteSpec.parse(route).task).toBe('chat');
+    expect(ModelRouteSpec.parse({ ...route, task: 'embeddings' }).task).toBe('embeddings');
+    expect(ModelRouteSpec.safeParse({ ...route, task: 'completions' }).success).toBe(false);
   });
 });

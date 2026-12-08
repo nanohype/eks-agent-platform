@@ -223,7 +223,7 @@ func TestModelGateway_RouteTaskRefusals(t *testing.T) {
 	}{
 		{"a task that does not exist", map[string]any{
 			"name": "primary", "modelFamily": "amazon-nova", "modelId": "amazon.nova-pro-v1:0", "task": "completions",
-		}, "task"},
+		}, "spec.routes[0].task: Unsupported value"},
 		{"embeddings on an anthropic-family route", map[string]any{
 			"name": "primary", "modelFamily": "anthropic", "modelId": "anthropic.claude-sonnet-4-6-v1:0", "task": "embeddings",
 		}, "task embeddings is not available on an anthropic-family route"},

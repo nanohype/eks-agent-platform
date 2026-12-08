@@ -84,8 +84,10 @@ const clientBufferLimit = "50Mi"
 // Bedrock's InvokeModel takes a guardrail through request headers, and
 // Converse takes it in the request body's guardrailConfig and does not read the
 // headers. The gateway sets whichever the route's upstream call reads, and
-// `set` overwrites what the client sent in either place, so the caller cannot
-// opt out of the guardrail or swap in another.
+// `set` overwrites what the client sent there, so the caller cannot name
+// another guardrail or none. On InvokeModel the rest of the caller's body still
+// reaches Bedrock, where its amazon-bedrock-guardrailConfig can narrow which
+// input the guardrail evaluates; SECURITY.md says how.
 //
 //	https://docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_InvokeModel.html
 //	https://docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_Converse.html
@@ -404,9 +406,11 @@ type converseGuardrail struct {
 }
 
 // guardrailBody is the bodyMutation that applies g to a Converse call. Envoy AI
-// Gateway applies a route's bodyMutation to the body it has already translated
-// for Bedrock, and reads each value as JSON, so the value is guardrailConfig's
-// object, encoded.
+// Gateway v1.3.0 applies a route's bodyMutation to the body it has already
+// translated for Bedrock, before signing it (internal/extproc/processor_impl.go),
+// and writes a value that parses as JSON as raw JSON (internal/bodymutator), so
+// the value is guardrailConfig's object, encoded. The mutation reaches every
+// request the route carries, its embeddings and token-count calls included.
 func guardrailBody(g guardrail) map[string]any {
 	// Marshalling a struct of two strings cannot fail.
 	value, _ := json.Marshal(converseGuardrail{Identifier: g.id, Version: g.version})
@@ -651,13 +655,13 @@ func (r *ModelGatewayReconciler) ensureGatewayResources(ctx context.Context, mg 
 		case gap != gapNone:
 			unguarded = append(unguarded, unguardedRoute{route: route.Name, gap: gap})
 		case backendSchemaFor(route) == schemaAWSAnthropic:
-			// Every call on the route is InvokeModel, which reads the headers.
+			// Its model calls are all InvokeModel, which reads the headers.
 			backendRef["headerMutation"] = guardrailHeaders(g)
 		default:
 			// Chat calls go through Converse, which reads only the body. Envoy
 			// AI Gateway's extproc applies the mutation after translating the
 			// call, and sends on unchanged a body it fails to rewrite, logging
-			// the failure.
+			// the failure (internal/extproc/util.go at v1.3.0).
 			backendRef["bodyMutation"] = guardrailBody(g)
 		}
 		rules = append(rules, map[string]any{
@@ -1152,8 +1156,10 @@ func (r *ModelGatewayReconciler) modelGatewayApplyStatus(ctx context.Context, mg
 	// embeddings route, a route no guardrail resolves for, and a route whose
 	// guardrail names no numbered version.
 	//
-	// False on this condition is a positive safety claim — it says every
-	// route carries a guardrail on every call — and the value that produces it
+	// False on this condition is a positive safety claim — it says the gateway
+	// puts a guardrail on every call of every route (a Converse call keeps it
+	// only while the gateway can rewrite its body, which SECURITY.md states) —
+	// and the value that produces it
 	// is an empty list. An empty list is also what every path that returns before
 	// the routes are walked leaves behind: no Platform, a Platform not yet
 	// Ready, the Gateway-API CRDs absent. Reporting False there would answer a

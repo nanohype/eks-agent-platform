@@ -97,7 +97,7 @@ const (
 //
 //   - chat: a text or chat model, called with chat completions or Anthropic
 //     messages. The guardrail goes where the upstream call reads it: in the
-//     request headers on an anthropic-family route, whose calls are all
+//     request headers on an anthropic-family route, whose model calls are all
 //     InvokeModel, and in the Converse request body on every other foundation
 //     route.
 //   - embeddings: an embedding model, called with embeddings. Bedrock applies
@@ -172,9 +172,10 @@ type ModelRouteSpec struct {
 
 	// Task is what the route's model does: chat for a text or chat model,
 	// embeddings for an embedding model. It decides where the gateway puts the
-	// route's guardrail, so declare what the model is: an embeddings route
-	// carries no guardrail, and a chat model declared as one would serve its
-	// chat calls without one. Defaults to chat.
+	// route's guardrail, so declare what the model is. An embeddings route
+	// carries no guardrail, so a chat model declared as one serves its chat
+	// calls without one, and an embedding model left at chat has guardrailConfig
+	// set in its own request body. Defaults to chat.
 	// +kubebuilder:default=chat
 	// +optional
 	Task RouteTask `json:"task,omitempty"`
@@ -190,7 +191,7 @@ type ModelRouteSpec struct {
 	// guardrail headers Bedrock's InvokeModel reads; on any other foundation
 	// route, whose chat calls go through Converse, it sets it as the request
 	// body's guardrailConfig. Either way it overwrites whatever guardrail the
-	// caller sent. An embeddings route carries none, because Bedrock applies no
+	// caller names. An embeddings route carries none, because Bedrock applies no
 	// guardrail to an embedding model and refuses a call that names one, and
 	// neither does an imported route, because Bedrock applies an inline
 	// guardrail to foundation models only. The GuardrailUnenforced condition
