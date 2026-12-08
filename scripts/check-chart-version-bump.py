@@ -58,7 +58,7 @@ import tempfile
 from typing import Any, Callable
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-from _tooling import EXIT_CANNOT_EVALUATE, require_binary, run_tool  # noqa: E402
+from _tooling import EXIT_CANNOT_EVALUATE, require_binary, run_tool
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 CHARTS = ROOT / "charts"
@@ -102,7 +102,7 @@ def _safe_extractall(tf, dest) -> None:
             raise RuntimeError(f"refusing tar member escaping the destination: {member.name!r}")
         if member.issym() or member.islnk():
             raise RuntimeError(f"refusing link member in a chart archive: {member.name!r}")
-    tf.extractall(dest)  # noqa: S202 — members validated above
+    tf.extractall(dest)  # members validated above
 
 
 def run(*args: str, cwd: pathlib.Path | None = None) -> str:
@@ -357,7 +357,7 @@ def _hung_tool_failures(spec: dict[str, Any]) -> list[str]:
                         call()
                 except SystemExit as e:
                     got = f"exits {e.code}"
-                except Exception as e:  # noqa: BLE001 - the escape itself is the finding
+                except Exception as e:  # the escape itself is the finding
                     got = f"raises {type(e).__name__}, which exits 1"
                 else:
                     got = "returns as if it had an answer"

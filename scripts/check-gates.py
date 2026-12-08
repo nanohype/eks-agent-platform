@@ -75,7 +75,7 @@ import tempfile
 import time
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-from _tooling import EXIT_CANNOT_EVALUATE, require_binary  # noqa: E402
+from _tooling import EXIT_CANNOT_EVALUATE, require_binary
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 SCRIPTS = ROOT / "scripts"
@@ -192,7 +192,7 @@ def run_within(gate: pathlib.Path, args: list[str], limit: float) -> int | None:
     proc = subprocess.Popen(
         [sys.executable, str(gate), *args],
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-        cwd=ROOT, preexec_fn=_lead_own_group,  # noqa: PLW1509
+        cwd=ROOT, preexec_fn=_lead_own_group,
     )
     try:
         return proc.wait(timeout=limit)

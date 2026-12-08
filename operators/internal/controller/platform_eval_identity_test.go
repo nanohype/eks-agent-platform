@@ -19,6 +19,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	iamtypes "github.com/aws/aws-sdk-go-v2/service/iam/types"
 	"github.com/aws/smithy-go"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
@@ -27,6 +28,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/tools/events"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
@@ -1062,6 +1064,61 @@ func TestEvalIdentityCondition(t *testing.T) {
 	r.setEvalIdentityCondition(p, evalIdentityUnmanaged, nil)
 	if c := get(); c != nil {
 		t.Errorf("a reconciler that mints no eval identity left %+v on the Platform", c)
+	}
+}
+
+// TestReportEvalIdentity: a failed pass counts on
+// agents_eval_identity_unbound_total and raises a warning, because the failure
+// is not returned and so never reaches the reconcile-error metric. A bound or
+// deferred pass counts nothing and raises nothing.
+func TestReportEvalIdentity(t *testing.T) {
+	r, _, _, _ := evalIdentityReconciler(t, nil)
+	p := newPlatform("analytics", "acme")
+	p.Status.EvalRoleArn = evalTestRoleARN
+	unbound := func() float64 {
+		return testutil.ToFloat64(evalIdentityUnboundTotal.WithLabelValues(p.Namespace, p.Name))
+	}
+
+	for _, tc := range []struct {
+		name    string
+		outcome evalIdentityOutcome
+		err     error
+		reason  string
+	}{
+		{"failed", evalIdentityUnmanaged, errors.New("iam CreateRole production-cluster-analytics-eval: boom"), "ReconcileFailed"},
+		{"bound", evalIdentityBound, nil, "Bound"},
+		{"deferred", evalIdentityDeferred, nil, "RuntimeNamespaceAbsent"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := events.NewFakeRecorder(4)
+			r.Recorder = rec
+			before := unbound()
+			r.reportEvalIdentity(context.Background(), p, tc.outcome, tc.err)
+			if c := apimeta.FindStatusCondition(p.Status.Conditions, conditionEvalIdentityReady); c == nil || c.Reason != tc.reason {
+				t.Errorf("condition: %+v, want reason %s", c, tc.reason)
+			}
+			want := before
+			if tc.err != nil {
+				want++
+			}
+			if got := unbound(); got != want {
+				t.Errorf("agents_eval_identity_unbound_total went %v -> %v, want %v", before, got, want)
+			}
+			if tc.err == nil {
+				if len(rec.Events) != 0 {
+					t.Errorf("a %s pass raises no event: %d recorded", tc.name, len(rec.Events))
+				}
+				return
+			}
+			select {
+			case ev := <-rec.Events:
+				if !strings.Contains(ev, "Warning") || !strings.Contains(ev, "EvalIdentityNotBound") || !strings.Contains(ev, "boom") {
+					t.Errorf("the event must be a warning naming the reason and the failure: %q", ev)
+				}
+			default:
+				t.Error("a failed pass must raise a warning event")
+			}
+		})
 	}
 }
 

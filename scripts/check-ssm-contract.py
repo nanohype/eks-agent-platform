@@ -103,7 +103,7 @@ import sys as _sys
 from pathlib import Path as _Path
 
 _sys.path.insert(0, str(_Path(__file__).resolve().parent))
-from _source_text import strip_comments  # noqa: E402
+from _source_text import strip_comments
 
 import argparse
 
@@ -281,7 +281,6 @@ def collect() -> tuple[list[Param], set[str]]:
             src = strip_comments(raw, "hcl")
             for m in HEADER.finditer(src):
                 body = block_body(src, m.end() - 1)
-                raw_body = block_body(raw, m.end() - 1) if m.end() - 1 < len(raw) else body
                 name_match = NAME.search(body)
                 if not name_match:
                     # A name built by something other than a literal string. Fail

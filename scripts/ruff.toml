@@ -1,0 +1,10 @@
+# The lint rule set for the gate scripts, which CI runs as `ruff check scripts/`.
+#
+# A gate script with an undefined name or a typo'd import passes until the line
+# runs, and in a gate that line can be the one that rejects. The selection is
+# ruff's own default, pyflakes (F) and the pycodestyle syntax and statement
+# rules (E4, E7, E9), so it carries no style opinion. RUF100 fails a noqa
+# directive none of these rules uses, so a suppression is never left in place
+# for a rule that is not checked.
+[lint]
+select = ["E4", "E7", "E9", "F", "RUF100"]

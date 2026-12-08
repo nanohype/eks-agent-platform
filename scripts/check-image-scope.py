@@ -59,7 +59,7 @@ import pathlib
 import sys
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-from _tooling import EXIT_CANNOT_EVALUATE, require_binary, run_tool  # noqa: E402
+from _tooling import EXIT_CANNOT_EVALUATE, require_binary, run_tool
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 
@@ -299,7 +299,7 @@ def self_test() -> int:
         except SystemExit as e:
             if e.code != EXIT_CANNOT_EVALUATE:
                 failures.append(f"{what} exited {e.code}, not {EXIT_CANNOT_EVALUATE}")
-        except Exception as e:  # noqa: BLE001 - the escape itself is the finding
+        except Exception as e:  # the escape itself is the finding
             failures.append(f"{what} raised {type(e).__name__}, which exits 1 and reads as a build")
         else:
             failures.append(f"{what} returned a result instead of exiting {EXIT_CANNOT_EVALUATE}")

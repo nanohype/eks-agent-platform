@@ -5,8 +5,14 @@
   "description": "Typed Kubernetes client for the {platform,agents,governance}.nanohype.dev CRDs.",
   "license": "Apache-2.0",
   "author": "stxkxs",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/nanohype/eks-agent-platform.git",
+    "directory": "packages/client"
+  },
   "publishConfig": {
-    "access": "public"
+    "access": "public",
+    "registry": "https://registry.npmjs.org/"
   },
   "main": "./dist/index.js",
   "module": "./dist/index.js",

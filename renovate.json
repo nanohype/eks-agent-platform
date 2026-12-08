@@ -58,6 +58,14 @@
       "datasourceTemplate": "pypi"
     },
     {
+      "description": "ruff, installed from PyPI by the scripts-lint job.",
+      "customType": "regex",
+      "managerFilePatterns": ["/^\\.github/workflows/.+\\.ya?ml$/"],
+      "matchStrings": ["RUFF_VERSION:\\s*\"?(?<currentValue>[^\"\\s]+)\"?"],
+      "depNameTemplate": "ruff",
+      "datasourceTemplate": "pypi"
+    },
+    {
       "description": "PyYAML, installed from PyPI at a workflow- or job-level version by every job that runs a gate parsing YAML.",
       "customType": "regex",
       "managerFilePatterns": ["/^\\.github/workflows/.+\\.ya?ml$/"],
