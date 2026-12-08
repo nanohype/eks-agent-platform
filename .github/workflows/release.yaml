@@ -676,17 +676,17 @@ jobs:
         with:
           node-version-file: package.json
           registry-url: https://registry.npmjs.org
-      - run: pnpm install --frozen-lockfile
-      - run: pnpm build
       # An sdk-v tag that publishes nothing is a tag pushed before a changeset
       # versioned any public package. changeset publish skips each package npm
       # already has at its version and exits 0, so the run would report a
       # release that did not happen. As the charts job does, the job fails
       # instead. The registry answers 404 for a package or a version it does
       # not have, and any other answer stops the job rather than counting as
-      # unpublished.
+      # unpublished. pnpm lists the workspace with no install, so a tag with
+      # nothing to publish stops before the install and the build.
       - name: refuse a tag that publishes nothing
         run: |
+          set -euo pipefail
           packages=$(pnpm ls --recursive --depth -1 --json |
             jq -r '.[] | select(.private != true) | [.name, .version] | @tsv')
           if [ -z "$packages" ]; then
@@ -714,6 +714,8 @@ jobs:
             echo "already has. Version the packages with a changeset, merge that, and tag again."
             exit 1
           fi
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm build
       # The sdk-v tag that started this run is the release's git record, so
       # changeset publish tags nothing: its per-package tags would land in a
       # checkout that holds no credential to push them.

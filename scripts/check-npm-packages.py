@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Every public workspace package names this repository and publishes to npm.
+"""Every public workspace package names this repository and the npm registry.
 
 The SDK packages publish from .github/workflows/release.yaml on an sdk-v tag,
-after the merge, and two fields in each package.json decide whether that
+after the merge, and two parts of each package.json decide whether that
 publish can succeed:
 
   repository      The registry checks a package's provenance statement against
@@ -11,31 +11,38 @@ publish can succeed:
                   provenance whichever credential it uses, so a public package
                   without the field cannot publish from there at all.
 
-  publishConfig.registry
-                  Without it, the publish goes wherever the publishing
-                  machine's npm configuration points. A scoped registry entry
-                  sends @eks-agent/* elsewhere, and trusted publishing and
-                  provenance are the npm registry's.
+  publishConfig   Without a registry here, the publish goes wherever the
+                  publishing machine's npm configuration points: a scoped
+                  registry entry sends @eks-agent/* elsewhere, and trusted
+                  publishing and provenance are the npm registry's. pnpm also
+                  reads a `@<scope>:registry` key in publishConfig, ahead of
+                  publishConfig.registry, so that key is held to npm too.
 
-Neither shows on a pull request: the build, the tests and the `changeset
-version` rehearsal pass either way, and nothing publishes until a tag.
+Neither shows anywhere else on a pull request: the build, the tests and the
+`changeset version` rehearsal pass either way, and nothing publishes until a
+tag.
 
 So for every package.json pnpm reads as a workspace member and that is not
-`"private": true`, this requires:
-  * repository.url to be the root package.json's, which names a repository on
-    github.com, and repository.directory to be the package's own directory;
-  * publishConfig.registry to be https://registry.npmjs.org/.
+private (by the truthiness changesets applies), this requires:
+  * repository to be an object whose url is the root package.json's, which
+    names a repository on github.com, and whose directory is the package's own
+    directory, so the registry links the package to its own source;
+  * publishConfig.registry, and any `@<scope>:registry` key beside it, to be
+    https://registry.npmjs.org/.
 
-pnpm decides which packages are members, as it does for the publish. A
-workspace in which it finds no public package is a broken read rather than a
-clean one, because the sdk-v publish exists to publish them.
+pnpm lists the members from pnpm-workspace.yaml, the file changeset publish
+reads them from too. A workspace in which it finds no public package is a
+broken read rather than a clean one, because the sdk-v publish exists to
+publish them.
 
-    scripts/check-npm-packages.py [--list]
+    scripts/check-npm-packages.py [--list] [--self-test]
 """
 
 from __future__ import annotations
 
 import argparse
+import contextlib
+import io
 import json
 import pathlib
 import re
@@ -50,6 +57,8 @@ NPM_REGISTRY = "https://registry.npmjs.org/"
 # release.yaml names. The name's character class admits the `.git` suffix
 # package.json conventionally carries.
 GITHUB_REPOSITORY = re.compile(r"^https://github\.com/[\w.-]+/[\w.-]+$")
+# A publishConfig key that names the registry for one scope.
+SCOPED_REGISTRY = re.compile(r"^@[^/:]+:registry$")
 
 
 def manifest(directory: pathlib.Path) -> dict:
@@ -65,19 +74,11 @@ def manifest(directory: pathlib.Path) -> dict:
     return data
 
 
-def this_repository() -> str:
-    """The repository the root package.json names, which every package must name too."""
-    repository = manifest(pathlib.Path(".")).get("repository")
+def repository_url(root: dict) -> str | None:
+    """The github.com repository the root package.json names, or None."""
+    repository = root.get("repository")
     url = repository.get("url") if isinstance(repository, dict) else None
-    if not isinstance(url, str) or not GITHUB_REPOSITORY.match(url):
-        print(
-            "check-npm-packages: the root package.json names no github.com repository in "
-            f"repository.url ({url!r}), so there is nothing to hold the packages to. Nothing was "
-            "checked.",
-            file=sys.stderr,
-        )
-        sys.exit(EXIT_CANNOT_EVALUATE)
-    return url
+    return url if isinstance(url, str) and GITHUB_REPOSITORY.match(url) else None
 
 
 def members() -> list[pathlib.Path]:
@@ -107,46 +108,49 @@ def members() -> list[pathlib.Path]:
 
 
 def problems(directory: pathlib.Path, pkg: dict, repository: str) -> list[str]:
-    """What stops this package publishing from release.yaml, or nothing."""
+    """How this package departs from what release.yaml's publish relies on, or nothing."""
     found: list[str] = []
     named = pkg.get("repository")
     if not isinstance(named, dict):
-        found.append(f"names no repository ({named!r}), so the registry refuses its provenance")
+        found.append(
+            f"repository is {named!r}, not an object naming its url and directory; the registry "
+            "checks provenance against repository.url"
+        )
     else:
         if named.get("url") != repository:
             found.append(f"repository.url is {named.get('url')!r}, not {repository!r}")
         if named.get("directory") != directory.as_posix():
             found.append(f"repository.directory is {named.get('directory')!r}, not {directory.as_posix()!r}")
     config = pkg.get("publishConfig")
-    registry = config.get("registry") if isinstance(config, dict) else None
-    if registry != NPM_REGISTRY:
-        found.append(f"publishConfig.registry is {registry!r}, not {NPM_REGISTRY!r}")
+    config = config if isinstance(config, dict) else {}
+    if config.get("registry") != NPM_REGISTRY:
+        found.append(f"publishConfig.registry is {config.get('registry')!r}, not {NPM_REGISTRY!r}")
+    for key in sorted(k for k in config if SCOPED_REGISTRY.match(k)):
+        if config[key] != NPM_REGISTRY:
+            found.append(f"publishConfig[{key!r}] is {config[key]!r}, and pnpm publishes there ahead of publishConfig.registry")
     return found
 
 
-def main() -> int:
-    ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--list", action="store_true", help="print every workspace package examined")
-    args = ap.parse_args()
-    require_binary("pnpm", "list the workspace packages the SDK publish reads")
-
-    repository = this_repository()
+def judge(entries: list[tuple[pathlib.Path, dict]], repository: str, show: bool) -> int:
+    """The verdict on the workspace members' manifests: 0, 1, or 3 when no
+    member is public."""
     public: list[str] = []
     private: list[str] = []
     failed: list[tuple[str, list[str]]] = []
-    for directory in members():
-        pkg = manifest(directory)
+    for directory, pkg in entries:
         name = f"{pkg.get('name', '<unnamed>')} ({directory.as_posix()})"
-        if pkg.get("private") is True:
+        # changeset publish treats a package as private by truthiness, so a
+        # string "true" is private here as it is there.
+        if pkg.get("private"):
             private.append(name)
             continue
         public.append(name)
         found = problems(directory, pkg, repository)
         if found:
             failed.append((name, found))
-        if args.list:
+        if show:
             print(f"{'FAIL' if found else 'ok  '}  {name}")
-    if args.list:
+    if show:
         for name in private:
             print(f"skip  {name}, private")
 
@@ -160,7 +164,7 @@ def main() -> int:
 
     if failed:
         print()
-        print("these public packages cannot publish from release.yaml as they stand:")
+        print("these public packages depart from what release.yaml's publish relies on:")
         for name, found in failed:
             print(f"  {name}")
             for why in found:
@@ -172,6 +176,95 @@ def main() -> int:
         f"{NPM_REGISTRY} ({len(private)} private, not published)"
     )
     return 0
+
+
+def self_test() -> int:
+    """The rules against fixed manifests, so a check that stops comparing a
+    field fails here rather than on a tree that happens to carry the shape."""
+    repo = "https://github.com/o/r.git"
+    good = {
+        "name": "@s/good",
+        "repository": {"type": "git", "url": repo, "directory": "packages/good"},
+        "publishConfig": {"access": "public", "registry": NPM_REGISTRY},
+    }
+
+    def variant(**changes: object) -> dict:
+        """good with each `section__field` (or whole `section`) replaced."""
+        pkg = json.loads(json.dumps(good))
+        for key, value in changes.items():
+            section, _, field = key.partition("__")
+            if field:
+                pkg[section][field] = value
+            else:
+                pkg[section] = value
+        return pkg
+
+    failures: list[str] = []
+    cases: list[tuple[str, dict, bool]] = [
+        ("a conforming package", good, True),
+        ("another repository", variant(repository__url="https://github.com/o/other.git"), False),
+        ("a git+https spelling", variant(repository__url="git+" + repo), False),
+        ("no directory", variant(repository={"type": "git", "url": repo}), False),
+        ("another directory", variant(repository__directory="packages/other"), False),
+        ("a string shorthand", variant(repository="github:o/r"), False),
+        ("no registry", variant(publishConfig={"access": "public"}), False),
+        ("another registry", variant(publishConfig__registry="https://npm.pkg.github.com/"), False),
+        ("a scoped registry elsewhere", variant(publishConfig={**good["publishConfig"], "@s:registry": "https://npm.pkg.github.com/"}), False),
+        ("a scoped registry at npm", variant(publishConfig={**good["publishConfig"], "@s:registry": NPM_REGISTRY}), True),
+    ]
+    for what, pkg, ok in cases:
+        found = problems(pathlib.Path("packages/good"), pkg, repo)
+        if bool(found) == ok:
+            failures.append(f"{what}: {'refused' if found else 'passed'} ({found})")
+
+    for url, ok in [(repo, True), ("https://github.com/o/r", True), ("https://gitlab.com/o/r.git", False),
+                    ("git+https://github.com/o/r.git", False), ("https://github.com/o", False)]:
+        if (repository_url({"repository": {"url": url}}) is not None) != ok:
+            failures.append(f"the root repository {url!r} was {'refused' if ok else 'accepted'}")
+
+    sink = io.StringIO()
+    for what, entries, want in [
+        ("a public package that conforms", [(pathlib.Path("packages/good"), good)], 0),
+        ("a public example that does not", [(pathlib.Path("packages/good"), good),
+                                            (pathlib.Path("examples/x"), {"name": "x"})], 1),
+        ("only private packages", [(pathlib.Path("."), {"name": "root", "private": True})], EXIT_CANNOT_EVALUATE),
+        ('a string "true" private', [(pathlib.Path("packages/good"), good),
+                                     (pathlib.Path("examples/x"), {"name": "x", "private": "true"})], 0),
+    ]:
+        with contextlib.redirect_stdout(sink), contextlib.redirect_stderr(sink):
+            got = judge(entries, repo, show=False)
+        if got != want:
+            failures.append(f"{what}: exit {got}, want {want}")
+
+    if failures:
+        print(f"{len(failures)} self-test failure(s):", file=sys.stderr)
+        for f in failures:
+            print(f"  - {f}", file=sys.stderr)
+        return 1
+    print(f"✓ check-npm-packages self-test: {len(cases)} manifests judged field by field, the root "
+          "repository's form, and the workspace verdict for a public, a failing, a private-only and "
+          "a string-private workspace")
+    return 0
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--list", action="store_true", help="print every workspace package examined")
+    ap.add_argument("--self-test", action="store_true", help="judge fixed manifests against the rules")
+    args = ap.parse_args()
+    if args.self_test:
+        return self_test()
+    require_binary("pnpm", "list the workspace packages the SDK publish reads")
+
+    repository = repository_url(manifest(pathlib.Path(".")))
+    if repository is None:
+        print(
+            "check-npm-packages: the root package.json names no github.com repository in "
+            "repository.url, so there is nothing to hold the packages to. Nothing was checked.",
+            file=sys.stderr,
+        )
+        return EXIT_CANNOT_EVALUATE
+    return judge([(d, manifest(d)) for d in members()], repository, show=args.list)
 
 
 if __name__ == "__main__":
