@@ -35,7 +35,7 @@ const sandboxPoolFinalizer = "agents.nanohype.dev/sandboxpool-finalizer"
 // tag from the sandbox-worker-v* release trigger. Bump it in lockstep with a new
 // sandbox-worker release, the same way the eval-runner image tag is pinned in
 // charts/operator/values.yaml.
-const defaultSandboxWorkerImage = "ghcr.io/nanohype/eks-agent-platform/sandbox-worker:0.1.0"
+const defaultSandboxWorkerImage = "ghcr.io/nanohype/eks-agent-platform/sandbox-worker:0.1.1"
 
 // metricsShimPort is the port the metrics-shim binary listens on; the KEDA
 // bridge Deployment, Service, and NetworkPolicy all reference it.
