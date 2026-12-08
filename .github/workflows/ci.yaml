@@ -237,7 +237,7 @@ jobs:
         env:
           # Pinned: the linter's rules are part of the verdict, so an unpinned
           # install turns an unrelated pull request red or green on a release.
-          RUFF_VERSION: "0.16.9"
+          RUFF_VERSION: "0.17.6"
         run: |
           pip install "ruff==${RUFF_VERSION}"
           ruff check scripts/
