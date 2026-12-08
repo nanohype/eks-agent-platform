@@ -8,6 +8,7 @@ package controller
 
 import (
 	"context"
+	"encoding/json"
 	"reflect"
 	"strings"
 	"testing"
@@ -94,12 +95,12 @@ func TestModelGatewayDraftBaselineIsNotApplied(t *testing.T) {
 // TestModelGatewayGuardrailGaps renders one route of every kind and checks what
 // each carries upstream and how the GuardrailUnenforced condition names it.
 //
-// The headers reach InvokeModel only. An anthropic-family route is all
-// InvokeModel, so it is guarded. A route on any other family carries the
-// headers for its InvokeModel calls (embeddings) while its chat calls go
-// through Converse, which does not read them, so it is reported. An imported
-// route carries nothing, and a route nothing resolves a guardrail for carries
-// nothing either; both are reported.
+// An anthropic-family route is all InvokeModel, so it carries the guardrail as
+// headers. A chat route on any other family goes through Converse, so it
+// carries it in the request body. An embeddings route carries none, because
+// Bedrock refuses a call naming a guardrail on an embedding model, and neither
+// does an imported route or a route nothing resolves a guardrail for. Those
+// three are reported.
 func TestModelGatewayGuardrailGaps(t *testing.T) {
 	s := mgwScheme(t)
 	cl := readyPlatform(t, s)
@@ -113,6 +114,7 @@ func TestModelGatewayGuardrailGaps(t *testing.T) {
 			Routes: []agentsv1alpha1.ModelRouteSpec{
 				{Name: "claude", ModelFamily: "anthropic", ModelID: "anthropic.claude-sonnet-4-6-v1:0", GuardrailRef: routeRef},
 				{Name: "nova", ModelFamily: "amazon-nova", ModelID: "amazon.nova-pro-v1:0", GuardrailRef: routeRef},
+				{Name: "embed", ModelFamily: "amazon-titan", ModelID: "amazon.titan-embed-text-v2:0", Task: agentsv1alpha1.RouteTaskEmbeddings, GuardrailRef: routeRef},
 				{Name: "oss", ModelSource: agentsv1alpha1.ModelSourceImported, ModelID: "arn:aws:bedrock:us-west-2:123456789012:imported-model/abc123", GuardrailRef: routeRef},
 				// No ref, no gateway default and no baseline on this reconciler.
 				{Name: "bare", ModelFamily: "anthropic", ModelID: "anthropic.claude-haiku-4-5-v1:0"},
@@ -126,7 +128,7 @@ func TestModelGatewayGuardrailGaps(t *testing.T) {
 	}
 
 	want := []unguardedRoute{
-		{route: "nova", gap: gapConverse},
+		{route: "embed", gap: gapEmbeddings},
 		{route: "oss", gap: gapImportedModel},
 		{route: "bare", gap: gapNoGuardrail},
 	}
@@ -135,15 +137,24 @@ func TestModelGatewayGuardrailGaps(t *testing.T) {
 	}
 
 	rules := renderedRouteRules(t, cl)
-	guarded := map[string]string{guardrailIDHeader: "routegr", guardrailVersionHeader: "7"}
-	for _, route := range []string{"claude", "nova"} {
-		if got := backendRefHeaders(t, ruleFor(t, rules, route)); !reflect.DeepEqual(got, guarded) {
-			t.Errorf("route %s guardrail headers: got %v want %v, the ref's numbered version", route, got, guarded)
-		}
+	claude := ruleFor(t, rules, "claude")
+	if got, want := backendRefHeaders(t, claude), map[string]string{guardrailIDHeader: "routegr", guardrailVersionHeader: "7"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("claude guardrail headers: got %v want %v, the ref's numbered version", got, want)
 	}
-	for _, route := range []string{"oss", "bare"} {
-		if got := backendRefHeaders(t, ruleFor(t, rules, route)); len(got) != 0 {
-			t.Errorf("route %s carries no guardrail, so it must carry no guardrail headers, got %v", route, got)
+	if got := backendRefBody(t, claude); len(got) != 0 {
+		t.Errorf("an InvokeModel route takes its guardrail in the headers alone, got a body mutation %v", got)
+	}
+	nova := ruleFor(t, rules, "nova")
+	if got, want := backendRefBody(t, nova), map[string]string{converseGuardrailField: `{"guardrailIdentifier":"routegr","guardrailVersion":"7"}`}; !reflect.DeepEqual(got, want) {
+		t.Errorf("nova guardrailConfig: got %v want %v, the ref's numbered version in the Converse body", got, want)
+	}
+	if got := backendRefHeaders(t, nova); len(got) != 0 {
+		t.Errorf("Converse does not read the guardrail headers, so a Converse route must not carry them, got %v", got)
+	}
+	for _, route := range []string{"embed", "oss", "bare"} {
+		rule := ruleFor(t, rules, route)
+		if h, b := backendRefHeaders(t, rule), backendRefBody(t, rule); len(h) != 0 || len(b) != 0 {
+			t.Errorf("route %s carries no guardrail, so it must carry no guardrail headers or body, got %v and %v", route, h, b)
 		}
 	}
 
@@ -154,7 +165,7 @@ func TestModelGatewayGuardrailGaps(t *testing.T) {
 	// One clause per gap, in a fixed order, so the message reads the same on
 	// every pass and names each route beside why it is unguarded.
 	clauses := strings.Split(strings.TrimPrefix(cond.Message, "served without a guardrail on every call: "), "; ")
-	wantPrefixes := []string{"oss (an imported model", "bare (no guardrail resolved", "nova (chat calls go through Converse"}
+	wantPrefixes := []string{"oss (an imported model", "embed (an embedding model", "bare (no guardrail resolved"}
 	if len(clauses) != len(wantPrefixes) {
 		t.Fatalf("message %q: got %d clauses want %d", cond.Message, len(clauses), len(wantPrefixes))
 	}
@@ -162,6 +173,71 @@ func TestModelGatewayGuardrailGaps(t *testing.T) {
 		if !strings.HasPrefix(clauses[i], prefix) {
 			t.Errorf("clause %d: got %q want it to start %q", i, clauses[i], prefix)
 		}
+	}
+}
+
+// TestModelGatewayConverseGuardrailIsJSON: Envoy AI Gateway reads a body
+// mutation's value as JSON and writes it into the translated Converse request,
+// so the value must decode to Bedrock's guardrailConfig, whatever the
+// identifier holds. The cluster baseline is read from SSM rather than from a
+// validated ref, and a guardrail ARN carries colons and a slash.
+func TestModelGatewayConverseGuardrailIsJSON(t *testing.T) {
+	const arn = "arn:aws:bedrock:us-west-2:123456789012:guardrail/abc123"
+	s := mgwScheme(t)
+	cl := readyPlatform(t, s)
+	r := &ModelGatewayReconciler{Client: cl, Scheme: s, Region: "us-west-2", GuardrailID: arn, GuardrailVersion: "3"}
+	mg := &agentsv1alpha1.ModelGateway{
+		ObjectMeta: metav1.ObjectMeta{Name: "gw", Namespace: ctrlTestNS},
+		Spec: agentsv1alpha1.ModelGatewaySpec{
+			PlatformRef: commonv1alpha1.LocalRef{Name: ctrlTestPlatform},
+			// Task unset reads as chat, the value the CRD defaults it to.
+			Routes: []agentsv1alpha1.ModelRouteSpec{{Name: "llama", ModelFamily: "meta", ModelID: "meta.llama3-3-70b-instruct-v1:0"}},
+		},
+	}
+	res, err := r.reconcileSelf(context.Background(), mg)
+	if err != nil {
+		t.Fatalf("reconcileSelf: %v", err)
+	}
+	if len(res.unguarded) != 0 {
+		t.Fatalf("a chat route carrying the baseline in its Converse body is guarded, got unguarded %v", res.unguarded)
+	}
+	value := backendRefBody(t, ruleFor(t, renderedRouteRules(t, cl), "llama"))[converseGuardrailField]
+	var got map[string]any
+	if err := json.Unmarshal([]byte(value), &got); err != nil {
+		t.Fatalf("guardrailConfig %q is not JSON: %v", value, err)
+	}
+	if want := map[string]any{"guardrailIdentifier": arn, "guardrailVersion": "3"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("guardrailConfig: got %v want %v", got, want)
+	}
+}
+
+// TestModelGatewayEmbeddingsRouteCarriesNoGuardrail: a guardrail that resolves
+// for an embeddings route, here the cluster baseline, is not applied, because
+// Bedrock refuses a call naming one on an embedding model. The route is
+// reported instead.
+func TestModelGatewayEmbeddingsRouteCarriesNoGuardrail(t *testing.T) {
+	s := mgwScheme(t)
+	cl := readyPlatform(t, s)
+	r := &ModelGatewayReconciler{Client: cl, Scheme: s, Region: "us-west-2", GuardrailID: "baseline-gr", GuardrailVersion: "1"}
+	mg := &agentsv1alpha1.ModelGateway{
+		ObjectMeta: metav1.ObjectMeta{Name: "gw", Namespace: ctrlTestNS},
+		Spec: agentsv1alpha1.ModelGatewaySpec{
+			PlatformRef: commonv1alpha1.LocalRef{Name: ctrlTestPlatform},
+			Routes: []agentsv1alpha1.ModelRouteSpec{
+				{Name: "embed", ModelFamily: "amazon-titan", ModelID: "amazon.titan-embed-text-v2:0", Task: agentsv1alpha1.RouteTaskEmbeddings},
+			},
+		},
+	}
+	res, err := r.reconcileSelf(context.Background(), mg)
+	if err != nil {
+		t.Fatalf("reconcileSelf: %v", err)
+	}
+	if want := []unguardedRoute{{route: "embed", gap: gapEmbeddings}}; !reflect.DeepEqual(res.unguarded, want) {
+		t.Fatalf("unguarded routes: got %v want %v", res.unguarded, want)
+	}
+	rule := ruleFor(t, renderedRouteRules(t, cl), "embed")
+	if h, b := backendRefHeaders(t, rule), backendRefBody(t, rule); len(h) != 0 || len(b) != 0 {
+		t.Errorf("an embeddings route must carry no guardrail, got headers %v and body %v", h, b)
 	}
 }
 

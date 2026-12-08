@@ -8,6 +8,7 @@ package controller
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"regexp"
@@ -80,17 +81,20 @@ const bedrockHTTPSPort = 443
 // traffic while passing every smoke test.
 const clientBufferLimit = "50Mi"
 
-// Bedrock's InvokeModel takes a guardrail through request headers rather than
-// the body, which is what lets the gateway apply one the caller cannot opt out
-// of: headerMutation `set` overwrites whatever the client sent. Converse takes
-// its guardrail in the request body (guardrailConfig) and does not read these
-// headers.
+// Bedrock's InvokeModel takes a guardrail through request headers, and
+// Converse takes it in the request body's guardrailConfig and does not read the
+// headers. The gateway sets whichever the route's upstream call reads, and
+// `set` overwrites what the client sent there, so the caller cannot name
+// another guardrail or none. On InvokeModel the rest of the caller's body still
+// reaches Bedrock, where its amazon-bedrock-guardrailConfig can narrow which
+// input the guardrail evaluates; SECURITY.md says how.
 //
 //	https://docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_InvokeModel.html
 //	https://docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_Converse.html
 const (
 	guardrailIDHeader      = "X-Amzn-Bedrock-GuardrailIdentifier"
 	guardrailVersionHeader = "X-Amzn-Bedrock-GuardrailVersion"
+	converseGuardrailField = "guardrailConfig"
 )
 
 // aiGatewayModelHeader is the header Envoy AI Gateway derives from the request
@@ -158,7 +162,7 @@ func backendSchemaFor(route agentsv1alpha1.ModelRouteSpec) string {
 
 // The Envoy AI Gateway upstream schemas backendSchemaFor chooses between.
 // AWSAnthropic sends every call as InvokeModel. AWSBedrock sends chat
-// completions as Converse and embeddings as InvokeModel.
+// completions as Converse and embeddings as Titan's InvokeModel.
 const (
 	schemaAWSAnthropic = "AWSAnthropic"
 	schemaAWSBedrock   = "AWSBedrock"
@@ -358,10 +362,9 @@ const (
 	// gapUnversioned: the guardrail the route resolves to names no numbered
 	// version, so it is not applied.
 	gapUnversioned
-	// gapConverse: the route's chat calls go through Converse, which reads a
-	// guardrail from the request body and not from the headers the gateway
-	// sets. Its InvokeModel calls, such as embeddings, do carry the guardrail.
-	gapConverse
+	// gapEmbeddings: Bedrock applies no guardrail to an embedding model and
+	// refuses a call that names one, so an embeddings route carries none.
+	gapEmbeddings
 )
 
 // guardrailGaps is the order the condition message lists the gaps in, with
@@ -371,9 +374,51 @@ var guardrailGaps = []struct {
 	text string
 }{
 	{gapImportedModel, "an imported model: Bedrock applies an inline guardrail to foundation models only, so enforcing one needs ApplyGuardrail"},
+	{gapEmbeddings, "an embedding model: Bedrock applies no guardrail to one and refuses a call that names one, so enforcing one needs ApplyGuardrail"},
 	{gapNoGuardrail, "no guardrail resolved: no route or gateway guardrailRef, and no cluster baseline"},
 	{gapUnversioned, "its guardrail names no numbered version (the cluster baseline published as its draft, or a ref stored without a version), so none is applied"},
-	{gapConverse, "chat calls go through Converse, which reads a guardrail only from the request body, so only InvokeModel calls such as embeddings carry the headers the gateway sets"},
+}
+
+// routeTask is what a route's model does. Unset reads as chat, the value the
+// CRD defaults it to.
+func routeTask(route agentsv1alpha1.ModelRouteSpec) agentsv1alpha1.RouteTask {
+	if route.Task == "" {
+		return agentsv1alpha1.RouteTaskChat
+	}
+	return route.Task
+}
+
+// guardrailHeaders is the headerMutation that applies g to an InvokeModel
+// call.
+func guardrailHeaders(g guardrail) map[string]any {
+	return map[string]any{
+		"set": []any{
+			map[string]any{"name": guardrailIDHeader, "value": g.id},
+			map[string]any{"name": guardrailVersionHeader, "value": g.version},
+		},
+	}
+}
+
+// converseGuardrail is the Converse request body's guardrailConfig.
+type converseGuardrail struct {
+	Identifier string `json:"guardrailIdentifier"`
+	Version    string `json:"guardrailVersion"`
+}
+
+// guardrailBody is the bodyMutation that applies g to a Converse call. Envoy AI
+// Gateway v1.3.0 applies a route's bodyMutation to the body it has already
+// translated for Bedrock, before signing it (internal/extproc/processor_impl.go),
+// and writes a value that parses as JSON as raw JSON (internal/bodymutator), so
+// the value is guardrailConfig's object, encoded. The mutation reaches every
+// request the route carries, its embeddings and token-count calls included.
+func guardrailBody(g guardrail) map[string]any {
+	// Marshalling a struct of two strings cannot fail.
+	value, _ := json.Marshal(converseGuardrail{Identifier: g.id, Version: g.version})
+	return map[string]any{
+		"set": []any{
+			map[string]any{"path": converseGuardrailField, "value": string(value)},
+		},
+	}
 }
 
 // unguardedRoute names a route served without a guardrail on every call, and
@@ -603,24 +648,21 @@ func (r *ModelGatewayReconciler) ensureGatewayResources(ctx context.Context, mg 
 		switch {
 		case route.ModelSource == agentsv1alpha1.ModelSourceImported:
 			unguarded = append(unguarded, unguardedRoute{route: route.Name, gap: gapImportedModel})
+		case routeTask(route) == agentsv1alpha1.RouteTaskEmbeddings:
+			// Naming a guardrail on an embedding model's call fails the call, so
+			// the route carries none rather than a guardrail that breaks it.
+			unguarded = append(unguarded, unguardedRoute{route: route.Name, gap: gapEmbeddings})
 		case gap != gapNone:
 			unguarded = append(unguarded, unguardedRoute{route: route.Name, gap: gap})
+		case backendSchemaFor(route) == schemaAWSAnthropic:
+			// Its model calls are all InvokeModel, which reads the headers.
+			backendRef["headerMutation"] = guardrailHeaders(g)
 		default:
-			// `set` overwrites, so a caller that sends its own guardrail headers
-			// has them replaced rather than honoured.
-			backendRef["headerMutation"] = map[string]any{
-				"set": []any{
-					map[string]any{"name": guardrailIDHeader, "value": g.id},
-					map[string]any{"name": guardrailVersionHeader, "value": g.version},
-				},
-			}
-			// The headers reach InvokeModel only. On an AWSBedrock route that is
-			// the embeddings calls; its chat calls go through Converse, which
-			// does not read them, so the route is reported rather than counted
-			// as guarded.
-			if backendSchemaFor(route) == schemaAWSBedrock {
-				unguarded = append(unguarded, unguardedRoute{route: route.Name, gap: gapConverse})
-			}
+			// Chat calls go through Converse, which reads only the body. Envoy
+			// AI Gateway's extproc applies the mutation after translating the
+			// call, and sends on unchanged a body it fails to rewrite, logging
+			// the failure (internal/extproc/util.go at v1.3.0).
+			backendRef["bodyMutation"] = guardrailBody(g)
 		}
 		rules = append(rules, map[string]any{
 			"matches": []any{
@@ -1110,12 +1152,14 @@ func (r *ModelGatewayReconciler) modelGatewayApplyStatus(ctx context.Context, mg
 	upsertCondition(&mg.Status.Conditions, dataPlaneCondition(mg, res))
 
 	// Surface every route served without a guardrail on every call, so an
-	// unguarded route is visible rather than silent: an imported route, a
-	// route no guardrail resolves for, and a route whose chat calls go through
-	// Converse, which the guardrail headers do not reach.
+	// unguarded route is visible rather than silent: an imported route, an
+	// embeddings route, a route no guardrail resolves for, and a route whose
+	// guardrail names no numbered version.
 	//
-	// False on this condition is a positive safety claim — it says every
-	// route carries a guardrail on every call — and the value that produces it
+	// False on this condition is a positive safety claim — it says the gateway
+	// puts a guardrail on every call of every route (a Converse call keeps it
+	// only while the gateway can rewrite its body, which SECURITY.md states) —
+	// and the value that produces it
 	// is an empty list. An empty list is also what every path that returns before
 	// the routes are walked leaves behind: no Platform, a Platform not yet
 	// Ready, the Gateway-API CRDs absent. Reporting False there would answer a

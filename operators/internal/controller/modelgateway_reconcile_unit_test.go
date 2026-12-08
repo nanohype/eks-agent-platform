@@ -538,8 +538,8 @@ func TestModelGatewayImportedRoute(t *testing.T) {
 	if got := backendRefField(t, rule, "modelNameOverride"); got != arn {
 		t.Errorf("imported modelNameOverride: got %q want the ARN", got)
 	}
-	if len(backendRefHeaders(t, rule)) != 0 {
-		t.Error("an imported route must not carry guardrail headers")
+	if len(backendRefHeaders(t, rule)) != 0 || len(backendRefBody(t, rule)) != 0 {
+		t.Error("an imported route must carry no guardrail, in its headers or its body")
 	}
 }
 
@@ -771,6 +771,26 @@ func backendRefField(t *testing.T, rule map[string]any, field string) string {
 	t.Helper()
 	v, _ := firstBackendRef(t, rule)[field].(string)
 	return v
+}
+
+// backendRefBody flattens the backendRef's bodyMutation into path→value.
+func backendRefBody(t *testing.T, rule map[string]any) map[string]string {
+	t.Helper()
+	out := map[string]string{}
+	set, found, _ := unstructured.NestedSlice(firstBackendRef(t, rule), "bodyMutation", "set")
+	if !found {
+		return out
+	}
+	for _, f := range set {
+		field, ok := f.(map[string]any)
+		if !ok {
+			continue
+		}
+		path, _ := field["path"].(string)
+		value, _ := field["value"].(string)
+		out[path] = value
+	}
+	return out
 }
 
 // backendRefHeaders flattens the backendRef's headerMutation into name→value.

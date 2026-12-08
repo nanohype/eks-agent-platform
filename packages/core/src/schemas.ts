@@ -247,6 +247,14 @@ export const RouteAPI = z.enum(['Anthropic', 'OpenAI']);
 export type RouteAPI = z.infer<typeof RouteAPI>;
 
 /**
+ * RouteTask mirrors the Go `RouteTask` — what a route's model does, which
+ * decides where the gateway puts the route's guardrail. An embeddings route
+ * carries none: Bedrock applies no guardrail to an embedding model.
+ */
+export const RouteTask = z.enum(['chat', 'embeddings']);
+export type RouteTask = z.infer<typeof RouteTask>;
+
+/**
  * GuardrailRef mirrors the Go `GuardrailRef`: a Bedrock guardrail's identifier
  * (its id or ARN) and the numbered version a model call applies. The CRD
  * refuses the working draft, so the version is always a number.
@@ -272,6 +280,9 @@ export const ModelRouteSpec = z.object({
   // static default here would be wrong for whichever kind of route it did not
   // describe. Read the resolved value from `status.routes[]`, not from here.
   api: RouteAPI.optional(),
+  // Defaults to chat. An embeddings route carries no guardrail, so declare
+  // embeddings only for an embedding model.
+  task: RouteTask.default('chat'),
   rateLimit: z.number().int().positive().optional(),
   guardrailRef: GuardrailRef.optional(),
 });
