@@ -33,8 +33,10 @@ WHAT THIS ASSERTS
      Parsed out of the workflow files, so a step added later is covered without
      editing this list.
 
-  3. Probing a gate leaves the working tree as it was. The probe interrupts
-     gates mid-run, and check-controls.py mutates real files while it runs.
+  3. Probing a gate leaves every path git reports as it was: no path changes
+     status, and no changed or untracked file changes content. The probe
+     interrupts gates mid-run, and check-controls.py mutates real files while it
+     runs. Ignored paths are outside the comparison.
 
 WHAT IT DOES NOT ASSERT, AND WHY THAT IS STATED HERE
 
@@ -50,9 +52,9 @@ A declared flag refused LATE reads as accepted. argparse refuses at parse time,
 before a gate does any work, so the accept half waits for a usage error only as
 long as the window and then interrupts the gate. A gate that calls
 parser.error() after its window of work would pass. Waiting for every gate to
-finish instead made this check as slow as its slowest gate — check-controls.py
---list runs every control — and a run that outlived its time limit failed the
-check on a gate that parses strictly.
+finish would make this check as slow as its slowest gate — check-controls.py
+--list runs every gate twice per control — and a run that outlived its time
+limit would fail the check on a gate that parses strictly.
 
     scripts/check-gates.py [--list] [--self-test]
 """
@@ -61,6 +63,8 @@ from __future__ import annotations
 
 import argparse
 import ast
+import contextlib
+import hashlib
 import os
 import pathlib
 import re
@@ -70,7 +74,7 @@ import sys
 import time
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-from _tooling import EXIT_PRECONDITION, require_binary  # noqa: E402
+from _tooling import EXIT_CANNOT_EVALUATE, require_binary  # noqa: E402
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 SCRIPTS = ROOT / "scripts"
@@ -141,8 +145,8 @@ ACCEPT_WINDOW_FACTOR = 4
 # interrupt it: SIGINT to its process group. Python raises KeyboardInterrupt, so
 # `finally` blocks and context managers run, and check-controls.py restores the
 # files it mutates in exactly such a block. SIGTERM's default action would end
-# the gate without running them. Whatever is still alive after the grace is
-# killed.
+# the gate without running them. The group is killed once the gate has exited,
+# once the grace runs out, or once this script is interrupted again during it.
 INTERRUPT_GRACE = 60.0
 
 
@@ -160,22 +164,20 @@ def _lead_own_group() -> None:
 
 
 def interrupt(proc: subprocess.Popen[bytes]) -> None:
-    """SIGINT the gate's process group, then kill what is left after the grace."""
-    try:
+    """SIGINT the gate's process group, give it the grace to clean up, then kill
+    the group: the gate if it is still there, and every process it started."""
+    with contextlib.suppress(ProcessLookupError):
         os.killpg(proc.pid, signal.SIGINT)
-    except ProcessLookupError:
-        pass
     try:
-        proc.wait(timeout=INTERRUPT_GRACE)
-    except subprocess.TimeoutExpired:
-        pass
-    # The gate has run its cleanup, or spent the whole grace ignoring the
-    # interrupt. Anything left in its group is a process it started.
-    try:
-        os.killpg(proc.pid, signal.SIGKILL)
-    except ProcessLookupError:
-        pass
-    proc.wait()
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            proc.wait(timeout=INTERRUPT_GRACE)
+    finally:
+        # Reached when the grace runs out or the gate exits, and also when this
+        # script is interrupted again while it waits, so no path leaves the
+        # group running.
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(proc.pid, signal.SIGKILL)
+        proc.wait()
 
 
 def run_within(gate: pathlib.Path, args: list[str], limit: float) -> int | None:
@@ -196,9 +198,10 @@ def run_within(gate: pathlib.Path, args: list[str], limit: float) -> int | None:
     except subprocess.TimeoutExpired:
         return None
     finally:
-        # Also reached when this script is itself interrupted mid-wait. The gate
-        # leads its own group, so a Ctrl-C at the terminal does not reach it, and
-        # left running it would go on mutating files after this script had gone.
+        # Also reached when this script is itself stopped mid-wait, by Ctrl-C or
+        # by the SIGTERM main() turns into one. The gate leads its own group, so
+        # neither signal reaches it, and left running it would go on mutating
+        # files after this script had gone.
         if proc.poll() is None:
             interrupt(proc)
 
@@ -233,8 +236,8 @@ def parses_argv_strictly(gate: pathlib.Path, declared: set[str]) -> tuple[bool, 
     # refuses EVERYTHING, which shows up on any flag. A run that outlives the
     # window has got past its parser, and is interrupted there rather than
     # waited for: several gates here shell out to helm or a registry, and
-    # check-controls.py runs every gate once per control, so waiting made the
-    # floor as slow as the slowest gate.
+    # check-controls.py runs every gate twice per control, so waiting would
+    # make the floor as slow as the slowest gate.
     if declared:
         flag = min(declared)
         window = max(ACCEPT_WINDOW_FLOOR, ACCEPT_WINDOW_FACTOR * took)
@@ -244,30 +247,56 @@ def parses_argv_strictly(gate: pathlib.Path, declared: set[str]) -> tuple[bool, 
 
 
 def git(*args: str) -> bytes:
-    p = subprocess.run(["git", *args], cwd=ROOT, capture_output=True, timeout=60, check=False)
-    if p.returncode != 0:
-        print(
-            f"check-gates: `git {' '.join(args)}` failed, so whether probing a gate changed the "
-            f"working tree cannot be read: {p.stderr.decode(errors='replace').strip()}",
-            file=sys.stderr,
-        )
-        sys.exit(EXIT_PRECONDITION)
-    return p.stdout
+    """git's stdout as bytes. `status -z` separates paths with NUL and a path is
+    not always text, which _tooling.run_tool's text mode cannot carry."""
+    try:
+        p = subprocess.run(["git", *args], cwd=ROOT, capture_output=True, timeout=60, check=False)
+    except subprocess.TimeoutExpired:
+        why = "it did not answer within 60s"
+    else:
+        if p.returncode == 0:
+            return p.stdout
+        why = p.stderr.decode(errors="replace").strip()
+    print(
+        f"check-gates: `git {' '.join(args)}` failed, so whether probing a gate changed the "
+        f"working tree cannot be read: {why}",
+        file=sys.stderr,
+    )
+    sys.exit(EXIT_CANNOT_EVALUATE)
 
 
-def tree_state() -> tuple[frozenset[bytes], bytes]:
-    """The working tree as git sees it: one status entry per changed or untracked
-    path, and the content of every change to a tracked file. Ignored paths are
-    left out, so a gate's __pycache__ is not a change."""
-    status = git("status", "--porcelain=v1", "-z", "--untracked-files=all")
-    return frozenset(e for e in status.split(b"\0") if e), git("diff", "--binary", "HEAD")
+def content_digest(path: pathlib.Path) -> str:
+    try:
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+    except OSError:
+        return "unreadable"
 
 
-def tree_changes(before: tuple[frozenset[bytes], bytes], after: tuple[frozenset[bytes], bytes]) -> list[str]:
-    changed = sorted(e.decode(errors="replace") for e in before[0] ^ after[0])
-    if not changed and before[1] != after[1]:
-        changed = ["the content of files that were already changed"]
-    return changed
+def tree_state() -> dict[str, str]:
+    """Every path git reports as changed or untracked, with its status and a
+    digest of its content. A gate that changes a clean tracked file changes its
+    status; one that rewrites a file already changed or untracked changes its
+    digest. Ignored paths are left out, so a gate's __pycache__ is not a change."""
+    entries = git("status", "--porcelain=v1", "-z", "--untracked-files=all").split(b"\0")
+    state: dict[str, str] = {}
+    i = 0
+    while i < len(entries):
+        entry = entries[i]
+        i += 1
+        if not entry:
+            continue
+        status, path = entry[:2].decode(), entry[3:].decode(errors="surrogateescape")
+        if status[0] in "RC":
+            i += 1  # a rename or copy entry is followed by its source path
+        state[path] = f"{status} {content_digest(ROOT / path)}"
+    return state
+
+
+def tree_changes(before: dict[str, str], after: dict[str, str]) -> list[str]:
+    return sorted(path for path in before.keys() | after.keys() if before.get(path) != after.get(path))
+
+
+CHANGED_PATHS = " changed these paths when probed: "
 
 
 def probe(gate: pathlib.Path) -> list[str]:
@@ -277,15 +306,13 @@ def probe(gate: pathlib.Path) -> list[str]:
     passed, why = parses_argv_strictly(gate, declared_flags(gate, boolean_only=True))
     if not passed:
         problems.append(
-            f"{gate.relative_to(ROOT)} does not parse its arguments strictly ({why}).\n"
-            "    A gate that ignores argv cannot tell a renamed flag from a correct one, so a CI step\n"
-            "    naming a mode the script no longer has keeps passing. Parse with argparse, which\n"
-            "    refuses an unknown argument for you."
+            f"{gate.relative_to(ROOT)} does not parse its arguments strictly: {why}.\n"
+            "    Parse with argparse, which refuses an unknown argument for you."
         )
     left = tree_changes(before, tree_state())
     if left:
         problems.append(
-            f"{gate.relative_to(ROOT)} left the working tree changed when probed: {', '.join(left)}.\n"
+            f"{gate.relative_to(ROOT)}{CHANGED_PATHS}{', '.join(left)}.\n"
             "    The probe interrupts a gate that is still running when its window closes, as\n"
             "    Ctrl-C would. A gate that changes files must put them back in a finally block,\n"
             "    which runs on KeyboardInterrupt."
@@ -394,36 +421,53 @@ def self_test() -> int:
     # that shells out to helm, go or a registry. It must pass, be stopped at its
     # window rather than waited for, and be stopped in a way its finally block
     # hears: check-controls.py puts back the files it mutates in one.
+    #
+    # It runs with SIGINT ignored here, as it is for a background job of a
+    # non-interactive shell: a gate inheriting that would ignore the interrupt
+    # too, unless the probe resets it in the child.
     outlives = REJECT_LIMIT + 60
     mark = SCRIPTS / "_check-gates-selftest-mark"
+    mark.unlink(missing_ok=True)
+    previous = signal.signal(signal.SIGINT, signal.SIG_IGN)
     started = time.monotonic()
-    passed = try_gate(
-        "#!/usr/bin/env python3\nimport argparse, pathlib, time\nap = argparse.ArgumentParser()\n"
-        "ap.add_argument('--list', action='store_true')\nap.parse_args()\n"
-        f"try:\n    time.sleep({outlives:.0f})\n"
-        f"finally:\n    pathlib.Path({str(mark)!r}).write_text('cleaned up')\n",
-        {"--list"},
-    )
+    try:
+        passed = try_gate(
+            "#!/usr/bin/env python3\nimport argparse, pathlib, time\nap = argparse.ArgumentParser()\n"
+            "ap.add_argument('--list', action='store_true')\nap.parse_args()\n"
+            f"try:\n    time.sleep({outlives:.0f})\n"
+            f"finally:\n    pathlib.Path({str(mark)!r}).write_text('cleaned up')\n",
+            {"--list"},
+        )
+    finally:
+        signal.signal(signal.SIGINT, previous)
     took = time.monotonic() - started
     cleaned = mark.is_file()
     mark.unlink(missing_ok=True)
     if not passed:
         print("self-test: a strict gate still working when its window closed was rejected", file=sys.stderr)
         ok = False
-    if took >= REJECT_LIMIT:
-        print(f"self-test: the probe waited {took:.0f}s for a gate past its window", file=sys.stderr)
+    # The window is the floor here, since the fixture refuses NONSENSE at once.
+    # Three floors is a margin for a slow runner, and far short of the grace a
+    # gate that ignored the interrupt would be given.
+    if took >= 3 * ACCEPT_WINDOW_FLOOR:
+        print(f"self-test: the probe took {took:.0f}s to stop a gate past its {ACCEPT_WINDOW_FLOOR:.0f}s window", file=sys.stderr)
         ok = False
     if not cleaned:
         print("self-test: an interrupted gate's finally block did not run", file=sys.stderr)
         ok = False
 
-    # A gate that leaves a file behind when interrupted. The probe must name it.
+    # A gate that, when interrupted, leaves a new file behind and rewrites a file
+    # that was untracked before the probe began (its own source). The probe must
+    # name both: the first changes what git lists, the second only what a listed
+    # file holds.
     debris = SCRIPTS / "_check-gates-selftest-debris"
+    debris.unlink(missing_ok=True)
     tmp.write_text(
         "#!/usr/bin/env python3\nimport argparse, pathlib, time\nap = argparse.ArgumentParser()\n"
         "ap.add_argument('--list', action='store_true')\nap.parse_args()\n"
         f"try:\n    time.sleep({outlives:.0f})\n"
-        f"finally:\n    pathlib.Path({str(debris)!r}).write_text('left behind')\n",
+        f"finally:\n    pathlib.Path({str(debris)!r}).write_text('left behind')\n"
+        "    me = pathlib.Path(__file__)\n    me.write_text(me.read_text() + '# rewritten\\n')\n",
         encoding="utf-8",
     )
     try:
@@ -431,8 +475,19 @@ def self_test() -> int:
     finally:
         tmp.unlink(missing_ok=True)
         debris.unlink(missing_ok=True)
-    if not any(debris.name in p for p in problems):
+    # The paths the message lists, not the whole message, which opens with the
+    # gate's own name.
+    listed = [
+        path
+        for problem in problems
+        if CHANGED_PATHS in problem
+        for path in problem.split(CHANGED_PATHS, 1)[1].split(".\n", 1)[0].split(", ")
+    ]
+    if str(debris.relative_to(ROOT)) not in listed:
         print("self-test: a gate that left a file behind when interrupted was not reported", file=sys.stderr)
+        ok = False
+    if str(tmp.relative_to(ROOT)) not in listed:
+        print("self-test: a gate that rewrote an untracked file when interrupted was not reported", file=sys.stderr)
         ok = False
 
     if not ok:
@@ -440,9 +495,14 @@ def self_test() -> int:
     print(
         "✓ check-gates self-test: the probe reads exit status only, cannot be satisfied by a gate that "
         "merely claims to reject, stops a gate still working at its window with an interrupt its "
-        "finally block runs on, and names a file an interrupted gate leaves behind"
+        "finally block runs on, even when started with SIGINT ignored, and names every file an "
+        "interrupted gate creates or rewrites"
     )
     return 0
+
+
+def stop(signum: int, frame: object) -> None:
+    raise KeyboardInterrupt
 
 
 def main() -> int:
@@ -452,6 +512,13 @@ def main() -> int:
     args = ap.parse_args()
 
     require_binary("git", "read whether probing a gate left the working tree changed")
+
+    # SIGTERM stops this script the way Ctrl-C does. The gate being probed leads
+    # its own process group, so a signal sent to this script's group, as
+    # timeout(1) and a cancelled CI job send, does not reach it; raised here, it
+    # unwinds through run_within, which interrupts the gate before this script
+    # exits.
+    signal.signal(signal.SIGTERM, stop)
 
     if args.self_test:
         return self_test()
@@ -501,7 +568,7 @@ def main() -> int:
 
     print(
         f"✓ {len(found)} gates probed: each refuses an unrecognized argument and accepts a flag it "
-        f"declares, observed from exit status alone, and leaves the working tree as it found it. "
+        f"declares, observed from exit status alone, and leaves every path git reports as it found it. "
         f"Every flag {len(invocations)} CI invocations pass is declared.\n"
         f"  NOT probed: {SELF} (probing it from itself recurses); flags taking a VALUE "
         f"(bare, they are a usage error whatever the gate does); a declared flag refused after "
