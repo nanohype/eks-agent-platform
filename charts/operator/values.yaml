@@ -157,6 +157,14 @@ networkPolicy:
   # EKS default is 172.20.0.1/32; legacy or self-managed clusters may use a
   # different service IP (e.g. 10.100.0.1/32). Override per-environment.
   kubernetesServiceCIDR: "172.20.0.1/32"
+  # The pods allowed to reach the metrics port, under either engine. An entry
+  # admits the pods in `namespace` that carry every label in `podLabels`; an
+  # entry with no podLabels admits every pod in its namespace. A scraper on the
+  # host network (hostNetwork: true) reaches the port as its node, not as a pod
+  # in a namespace, so no entry here admits it.
+  metricsScrapers:
+    - namespace: monitoring
+      podLabels: {}
 
 podDisruptionBudget:
   enabled: true
