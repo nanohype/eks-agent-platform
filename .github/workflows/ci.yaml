@@ -40,7 +40,9 @@ jobs:
 
   # An SSM parameter is a contract between two things that never reference each
   # other, and the operator ignores keys it does not recognise — so publishing one
-  # nobody reads is silent and looks exactly like a working contract.
+  # nobody reads is silent and looks exactly like a working contract. The same run
+  # holds contracts/landing-zone-ssm.json, the keys landing-zone's CI checks it
+  # publishes, to what this tree reads.
   ssm-contract:
     name: ssm contract gate
     runs-on: ubuntu-latest

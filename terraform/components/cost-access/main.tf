@@ -34,11 +34,13 @@ data "aws_partition" "current" {}
 
 # The operator role lives in landing-zone's canonical agent-iam component, keyed on
 # this cluster. Read from the contract it publishes rather than carrying a duplicate.
+# ssm-producer: landing-zone's agent-iam component.
 data "aws_ssm_parameter" "operator_role_name" {
   name = "/eks-agent-platform/${var.cluster_name}/agent-iam/operator_role_name"
 }
 
 # The IAM path THIS cluster's operator mints roles under.
+# ssm-producer: landing-zone's agent-iam component.
 data "aws_ssm_parameter" "cluster_tenant_iam_path" {
   name = "/eks-agent-platform/${var.cluster_name}/agent-iam/tenant_iam_path"
 }

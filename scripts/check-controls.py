@@ -966,6 +966,50 @@ CONTROLS = [
         expect_output="kill-switch/state_machine_arn",
         expect_reject=False,
     ),
+    Control(
+        gate="check-ssm-contract.py",
+        path="contracts/landing-zone-ssm.json",
+        before='"/eks-agent-platform/{cluster}/agent-iam/guardrail_id"',
+        after='"/eks-agent-platform/{cluster}/agent-iam/zzsynthetic_renamed"',
+        catches="the list landing-zone's CI checks drifting from the keys this tree reads, so "
+        "landing-zone looks for a key nothing reads and never for the one the operator does",
+        expect_output="is not the list this tree's readers make",
+    ),
+    Control(
+        gate="check-ssm-contract.py",
+        path="terraform/components/kill-switch/main.tf",
+        # The claim becomes a plain comment rather than vanishing, so the edit
+        # adds text the file did not hold and the harness can see it landed.
+        before="# ssm-producer: landing-zone's agent-iam component.\n"
+               'data "aws_ssm_parameter" "tenant_iam_path" {',
+        after="# The IAM path the operator mints tenant roles under.\n"
+              'data "aws_ssm_parameter" "tenant_iam_path" {',
+        catches="a Terraform read of a key no component here writes that names no producer, "
+        "which keeps the key off the list landing-zone's CI checks",
+        expect_output="data.aws_ssm_parameter.tenant_iam_path",
+    ),
+    Control(
+        gate="check-ssm-contract.py",
+        path="terraform/components/kill-switch/main.tf",
+        before="# ssm-producer: landing-zone's agent-iam component.\n"
+               'data "aws_ssm_parameter" "operator_role_arn" {',
+        after="# ssm-producer: landing-zone's observability component.\n"
+              'data "aws_ssm_parameter" "operator_role_arn" {',
+        catches="two readers of one key naming different landing-zone components, so the list "
+        "would send landing-zone's check to the wrong component for it",
+        expect_output="its observability component",
+    ),
+    Control(
+        gate="check-ssm-contract.py",
+        path="terraform/components/cost-pipeline/main.tf",
+        before="# ssm-producer: landing-zone's org-cost component.\n"
+               'data "aws_ssm_parameter" "cur_export_bucket" {',
+        after="# ssm-producer: landingzone's org-cost component.\n"
+              'data "aws_ssm_parameter" "cur_export_bucket" {',
+        catches="a producer claim naming a repository the gate does not know, here a misspelling, "
+        "which would otherwise keep its key off the list without a word",
+        expect_output="'landingzone'",
+    ),
     # Per FEATURE, not per spelling: -n is the same absence as -A, and the table
     # listed only -A.
     Control(
