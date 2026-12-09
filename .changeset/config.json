@@ -3,7 +3,9 @@
   "changelog": "@changesets/changelog-git",
   "commit": false,
   "fixed": [],
-  "linked": [["@eks-agent/core", "@eks-agent/pricing", "@eks-agent/client"]],
+  "linked": [
+    ["@nanohype/eks-agent-core", "@nanohype/eks-agent-pricing", "@nanohype/eks-agent-client"]
+  ],
   "access": "public",
   "baseBranch": "main",
   "updateInternalDependencies": "patch",

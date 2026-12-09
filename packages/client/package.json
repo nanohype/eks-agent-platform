@@ -1,5 +1,5 @@
 {
-  "name": "@eks-agent/client",
+  "name": "@nanohype/eks-agent-client",
   "version": "0.0.0",
   "type": "module",
   "description": "Typed Kubernetes client for the {platform,agents,governance}.nanohype.dev CRDs.",
@@ -38,8 +38,8 @@
     "test:coverage": "vitest run src --coverage"
   },
   "dependencies": {
-    "@eks-agent/core": "workspace:*",
-    "@kubernetes/client-node": "^1.4.0"
+    "@kubernetes/client-node": "^1.4.0",
+    "@nanohype/eks-agent-core": "workspace:*"
   },
   "devDependencies": {
     "typescript": "^6.0.3",

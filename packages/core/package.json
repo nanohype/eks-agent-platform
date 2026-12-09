@@ -1,5 +1,5 @@
 {
-  "name": "@eks-agent/core",
+  "name": "@nanohype/eks-agent-core",
   "version": "0.0.0",
   "type": "module",
   "description": "Shared schemas, branded IDs, and error taxonomy for the eks-agent-platform TypeScript stack.",

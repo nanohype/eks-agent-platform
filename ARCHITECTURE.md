@@ -82,7 +82,7 @@ There is no in-process provider adapter. Every model call leaves a tenant as ord
 
 What an application holds is a route *name* and a base URL. The `ModelGateway` CR maps each route to a Bedrock model — a foundation model, an inference profile, or an open-weight model imported through Custom Model Import — so repointing a route at a different model is a CR edit and the application is untouched. `spec.routes[].api` fixes the wire format across such a change, and the resolved format and its base URL are published on `status.routes[]` for clients to read rather than assume.
 
-Model families therefore are not a code concern. Adding one is a route on a CR; the only thing the repo tracks per family is pricing (`@eks-agent/pricing`), which the cost path needs whatever the wire format was.
+Model families therefore are not a code concern. Adding one is a route on a CR; the only thing the repo tracks per family is pricing (`@nanohype/eks-agent-pricing`), which the cost path needs whatever the wire format was.
 
 ### One cluster CMK by default, a second only where the readers differ
 

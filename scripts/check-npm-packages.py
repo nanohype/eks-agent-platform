@@ -12,10 +12,11 @@ publish can succeed:
                   without the field cannot publish from there at all.
 
   publishConfig   Without a registry here, the publish goes wherever the
-                  publishing machine's npm configuration points: a scoped
-                  registry entry sends @eks-agent/* elsewhere, and trusted
-                  publishing and provenance are the npm registry's. pnpm also
-                  reads a `@<scope>:registry` key in publishConfig, ahead of
+                  publishing machine's npm configuration points: an
+                  `@nanohype:registry` entry sends every @nanohype package
+                  elsewhere, these among them, and trusted publishing and
+                  provenance are the npm registry's. pnpm also reads a
+                  `@<scope>:registry` key in publishConfig, ahead of
                   publishConfig.registry, so that key is held to npm too.
 
 Neither shows anywhere else on a pull request: the build, the tests and the

@@ -1,4 +1,4 @@
-# @eks-agent/core
+# @nanohype/eks-agent-core
 
 Shared runtime primitives:
 

@@ -1,13 +1,13 @@
+import { CustomObjectsApi, KubeConfig } from '@kubernetes/client-node';
 import {
   AgentError,
   type ModelGatewayResource as ModelGateway,
   ModelGatewayResource,
   type PlatformResource as Platform,
   PlatformResource,
-} from '@eks-agent/core';
-import { CustomObjectsApi, KubeConfig } from '@kubernetes/client-node';
+} from '@nanohype/eks-agent-core';
 
-export type { ResourceMeta } from '@eks-agent/core';
+export type { ResourceMeta } from '@nanohype/eks-agent-core';
 export type { ModelGateway, Platform };
 
 // The operator's CRDs are split across three capability groups under the

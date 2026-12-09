@@ -1,4 +1,4 @@
-# @eks-agent/gateway-conformance
+# @nanohype/eks-agent-gateway-conformance
 
 Asserts that a `ModelGateway` route serves the wire contract it publishes.
 
@@ -50,7 +50,7 @@ because the obvious version passes on a hop that is actually broken:
 GATEWAY_ENDPOINT=$(kubectl get modelgateway <name> -n eks-agent-platform \
   -o jsonpath='{.status.endpoint}') \
 GATEWAY_ROUTE=primary \
-  pnpm --filter @eks-agent/gateway-conformance conformance
+  pnpm --filter @nanohype/eks-agent-gateway-conformance conformance
 ```
 
 Read the endpoint off the cluster rather than assuming it. `status.routes[]`

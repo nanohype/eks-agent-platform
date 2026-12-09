@@ -1,4 +1,4 @@
-# @eks-agent/pricing
+# @nanohype/eks-agent-pricing
 
 Bedrock per-million-token price tables. The single source of truth is
 [`src/data/bedrock-pricing.json`](src/data/bedrock-pricing.json) — this package
@@ -9,7 +9,7 @@ memory — Bedrock pricing changes regularly and stale numbers silently
 undercount spend.
 
 ```ts
-import { estimateCost } from '@eks-agent/pricing';
+import { estimateCost } from '@nanohype/eks-agent-pricing';
 
 const usd = estimateCost({
   modelId: 'us.anthropic.claude-sonnet-4-6',
