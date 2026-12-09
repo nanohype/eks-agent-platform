@@ -704,6 +704,49 @@ func (r *PlatformReconciler) hostHasVClusterManagedObjects(ctx context.Context, 
 // garbage collector removes the host objects the syncer created, which the
 // vcluster's Service owns. Tolerates NoKindMatch/NotFound so finalizer re-runs
 // are safe.
+// prepareVClusterUninstall readies the vcluster Application for teardown's
+// delete, so that deleting it uninstalls the release. Argo CD uninstalls
+// through the Application's project, deleting only the live objects that
+// project permits, and once sync impersonation is on as the identity the
+// project names. So the project and its identity are written first, which puts
+// back a binding a sync or a hand removed. An Application an earlier operator
+// wrote names the Platform's project and carries no resources finalizer, so
+// deleting it as it stands would leave the release running: it gets both. One
+// already being deleted keeps what it has, since Kubernetes adds no finalizer
+// to an object being deleted. A tenant namespace that is gone or terminating
+// takes the release with it, and needs no identity.
+func (r *PlatformReconciler) prepareVClusterUninstall(ctx context.Context, p *platformv1alpha1.Platform) error {
+	app := &unstructured.Unstructured{}
+	app.SetGroupVersionKind(argoApplicationGVK)
+	switch err := r.Get(ctx, client.ObjectKey{Namespace: argoCDNamespace, Name: vclusterAppName(p)}, app); {
+	case apierrors.IsNotFound(err) || isNoKindMatch(err):
+		return nil
+	case err != nil:
+		return fmt.Errorf("read the vcluster Application before its uninstall: %w", err)
+	}
+	if err := r.ensureVClusterSyncProject(ctx, p, r.VClusterCfg); err != nil &&
+		!apierrors.IsNotFound(err) && !apierrors.HasStatusCause(err, corev1.NamespaceTerminatingCause) {
+		return err
+	}
+	project, _, _ := unstructured.NestedString(app.Object, "spec", "project")
+	if app.GetDeletionTimestamp() != nil ||
+		(controllerutil.ContainsFinalizer(app, argoCDResourcesFinalizer) && project == vclusterProjectName(p)) {
+		return nil
+	}
+	patch := client.MergeFromWithOptions(app.DeepCopy(), client.MergeFromWithOptimisticLock{})
+	controllerutil.AddFinalizer(app, argoCDResourcesFinalizer)
+	spec, _ := app.Object["spec"].(map[string]interface{})
+	if spec == nil {
+		spec = map[string]interface{}{}
+		app.Object["spec"] = spec
+	}
+	spec["project"] = vclusterProjectName(p)
+	if err := r.Patch(ctx, app, patch); err != nil && !apierrors.IsNotFound(err) {
+		return fmt.Errorf("give the vcluster Application its finalizer and project before its uninstall: %w", err)
+	}
+	return nil
+}
+
 func (r *PlatformReconciler) deleteVClusterApplication(ctx context.Context, p *platformv1alpha1.Platform) error {
 	app := &unstructured.Unstructured{}
 	app.SetGroupVersionKind(argoApplicationGVK)
@@ -834,14 +877,14 @@ func (r *PlatformReconciler) reconcileVClusterTier(ctx context.Context, p *platf
 // provisioning, finalizer-gated (ADR 0008 teardown order):
 //  1. delete tenant app Applications targeting the vcluster,
 //  2. delete the ArgoCD cluster-Secret registration,
-//  3. write the vcluster Application's sync identity again, then delete the
-//     Application. Its resources finalizer has Argo CD uninstall the release
-//     first: the StatefulSet, its Services and its RBAC, as that identity once
-//     sync impersonation is on, so a binding removed since the last pass is put
-//     back. A tenant namespace that is gone or terminating takes the release
-//     with it and needs no identity. The chart sets the vcluster's Service as
-//     the owner of every host object its syncer created, so the garbage
-//     collector removes those with it,
+//  3. ready the vcluster Application's uninstall (prepareVClusterUninstall): its
+//     project and identity written again, and on an Application an earlier
+//     operator wrote, the resources finalizer and that project. Then delete the
+//     Application. Its finalizer has Argo CD uninstall the release first: the
+//     StatefulSet, its Services and its RBAC, through that project and, once
+//     sync impersonation is on, as that identity. The chart sets the vcluster's
+//     Service as the owner of every host object its syncer created, so the
+//     garbage collector removes those with it,
 //  4. delete the synced-SA Pod Identity association (AWS-side; a namespace delete
 //     will NOT reap it),
 //  5. gate: refuse to return clean until no vcluster-managed host objects remain,
@@ -866,8 +909,7 @@ func (r *PlatformReconciler) cleanupVClusterResources(ctx context.Context, p *pl
 	if err := r.deleteVClusterClusterSecret(ctx, p); err != nil {
 		return err
 	}
-	if err := r.ensureVClusterApplicationIdentity(ctx, p); err != nil &&
-		!apierrors.IsNotFound(err) && !apierrors.HasStatusCause(err, corev1.NamespaceTerminatingCause) {
+	if err := r.prepareVClusterUninstall(ctx, p); err != nil {
 		return err
 	}
 	if err := r.deleteVClusterApplication(ctx, p); err != nil {

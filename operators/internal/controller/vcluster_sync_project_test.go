@@ -20,6 +20,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/tools/events"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -348,27 +349,48 @@ func TestVClusterTeardownKeepsTheProjectUntilArgoCDHasUninstalled(t *testing.T) 
 		t.Errorf("the vcluster project is still there once the Application is gone: %v", err)
 	}
 
-	t.Run("a refused read of the Application holds the teardown", func(t *testing.T) {
-		refused := errors.New("refused")
+	// refusingReads refuses every read of the vcluster Application once
+	// afterDelete is false, or only after the teardown has deleted it.
+	refusingReads := func(t *testing.T, refused error, afterDelete bool) client.Client {
+		t.Helper()
 		project := &unstructured.Unstructured{}
 		project.SetGroupVersionKind(appProjectGVK)
 		project.SetName(vclusterProjectName(p))
 		project.SetNamespace(argoCDNamespace)
 		project.SetLabels(map[string]string{LabelPlatform: p.Name})
-		cl := fake.NewClientBuilder().WithScheme(s).WithObjects(project).WithInterceptorFuncs(interceptor.Funcs{
+		deleted := false
+		return fake.NewClientBuilder().WithScheme(s).WithObjects(project).WithInterceptorFuncs(interceptor.Funcs{
 			Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
-				if u, ok := obj.(*unstructured.Unstructured); ok && u.GroupVersionKind() == argoApplicationGVK {
+				if u, ok := obj.(*unstructured.Unstructured); ok && u.GroupVersionKind() == argoApplicationGVK && (deleted || !afterDelete) {
 					return refused
 				}
 				return c.Get(ctx, key, obj, opts...)
 			},
+			Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+				if u, ok := obj.(*unstructured.Unstructured); ok && u.GroupVersionKind() == argoApplicationGVK {
+					deleted = true
+				}
+				return c.Delete(ctx, obj, opts...)
+			},
 		}).Build()
-		r := &PlatformReconciler{Client: cl, Scheme: s}
-		if err := r.cleanupVClusterResources(ctx, p, IAMConfig{}); !errors.Is(err, refused) || !strings.Contains(err.Error(), "teardown gate") {
-			t.Errorf("cleanupVClusterResources: %v, want the refused read, named as the teardown gate's", err)
-		}
-		getVClusterProject(ctx, t, cl, p)
-	})
+	}
+	for _, tc := range []struct {
+		name, want  string
+		afterDelete bool
+	}{
+		{"a refused read of the Application before its uninstall holds the teardown", "before its uninstall", false},
+		{"a refused read of the Application at the gate holds the teardown", "teardown gate", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			refused := errors.New("refused")
+			cl := refusingReads(t, refused, tc.afterDelete)
+			r := &PlatformReconciler{Client: cl, Scheme: s}
+			if err := r.cleanupVClusterResources(ctx, p, IAMConfig{}); !errors.Is(err, refused) || !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("cleanupVClusterResources: %v, want the refused read, named %q", err, tc.want)
+			}
+			getVClusterProject(ctx, t, cl, p)
+		})
+	}
 
 	t.Run("no Argo CD reads as gone", func(t *testing.T) {
 		r := &PlatformReconciler{Client: fake.NewClientBuilder().WithScheme(s).WithInterceptorFuncs(noArgoCD).Build(), Scheme: s}
@@ -485,6 +507,119 @@ func TestVClusterTeardownWritesTheIdentityBeforeDeletingTheApplication(t *testin
 			if err == nil || !strings.Contains(err.Error(), "Argo CD is still uninstalling") || !applicationDeleting(t, cl) {
 				t.Errorf("cleanupVClusterResources: %v, Application deleting %v; want the Application deleted and the teardown held on it",
 					err, applicationDeleting(t, cl))
+			}
+		})
+	}
+}
+
+// TestVClusterTeardownReadiesAnEarlierApplication: an earlier operator wrote the
+// vcluster Application in the Platform's project, with no resources finalizer.
+// Deleting it as it stands would leave the release running, and Argo CD
+// uninstalls only what the Application's project permits. So teardown writes
+// the vcluster project and its identity, gives the Application the finalizer
+// and that project, then deletes it and waits for Argo CD. An Application
+// already being deleted is left as it is, and a refused or lost write is
+// reported or tolerated as it should be.
+func TestVClusterTeardownReadiesAnEarlierApplication(t *testing.T) {
+	ctx := context.Background()
+	s := vclusterProjectScheme(t)
+	p := syncIdentityPlatform(isolationVCluster)
+	appKey := client.ObjectKey{Namespace: argoCDNamespace, Name: vclusterAppName(p)}
+	// earlier is the vcluster Application as operator 0.8.1 writes it.
+	earlier := func(finalizers ...string) *unstructured.Unstructured {
+		app := &unstructured.Unstructured{}
+		app.SetGroupVersionKind(argoApplicationGVK)
+		app.SetName(appKey.Name)
+		app.SetNamespace(appKey.Namespace)
+		app.SetLabels(map[string]string{LabelPlatform: p.Name})
+		app.SetFinalizers(finalizers)
+		_ = unstructured.SetNestedField(app.Object, p.Name, "spec", "project")
+		_ = unstructured.SetNestedField(app.Object, PlatformNamespace(p), "spec", "destination", "namespace")
+		return app
+	}
+	read := func(t *testing.T, cl client.Client) *unstructured.Unstructured {
+		t.Helper()
+		app := &unstructured.Unstructured{}
+		app.SetGroupVersionKind(argoApplicationGVK)
+		if err := cl.Get(ctx, appKey, app); err != nil {
+			t.Fatalf("get the vcluster Application: %v", err)
+		}
+		return app
+	}
+
+	t.Run("an Application with no finalizer gets it and its own project, then is held", func(t *testing.T) {
+		cl := fake.NewClientBuilder().WithScheme(s).WithObjects(earlier()).Build()
+		r := &PlatformReconciler{Client: cl, Scheme: s, VClusterCfg: testVClusterCfg}
+		if err := r.cleanupVClusterResources(ctx, p, IAMConfig{}); err == nil || !strings.Contains(err.Error(), "Argo CD is still uninstalling") {
+			t.Fatalf("cleanupVClusterResources: %v, want the teardown held while Argo CD uninstalls", err)
+		}
+		app := read(t, cl)
+		if !controllerutil.ContainsFinalizer(app, argoCDResourcesFinalizer) || app.GetDeletionTimestamp() == nil {
+			t.Errorf("the Application's finalizers are %v, deleting %v; want %s, and the delete held on it",
+				app.GetFinalizers(), app.GetDeletionTimestamp() != nil, argoCDResourcesFinalizer)
+		}
+		if project, _, _ := unstructured.NestedString(app.Object, "spec", "project"); project != vclusterProjectName(p) {
+			t.Errorf("the Application uninstalls through project %q, want its own, %q", project, vclusterProjectName(p))
+		}
+		getVClusterProject(ctx, t, cl, p)
+		if err := cl.Get(ctx, client.ObjectKey{Namespace: PlatformNamespace(p), Name: vclusterSyncServiceAccount}, &rbacv1.RoleBinding{}); err != nil {
+			t.Errorf("the vcluster Application's binding: %v, want it written before the uninstall", err)
+		}
+	})
+
+	t.Run("an Application already being deleted is left as it is", func(t *testing.T) {
+		held := earlier("tenant.example/hold")
+		cl := fake.NewClientBuilder().WithScheme(s).WithObjects(held).Build()
+		if err := cl.Delete(ctx, held); err != nil {
+			t.Fatalf("start the Application's delete: %v", err)
+		}
+		r := &PlatformReconciler{Client: cl, Scheme: s, VClusterCfg: testVClusterCfg}
+		if err := r.prepareVClusterUninstall(ctx, p); err != nil {
+			t.Fatalf("prepareVClusterUninstall: %v", err)
+		}
+		app := read(t, cl)
+		if project, _, _ := unstructured.NestedString(app.Object, "spec", "project"); project != p.Name || controllerutil.ContainsFinalizer(app, argoCDResourcesFinalizer) {
+			t.Errorf("the deleting Application was changed: project %q, finalizers %v", project, app.GetFinalizers())
+		}
+	})
+
+	t.Run("an Application with no spec gets one naming its project", func(t *testing.T) {
+		bare := earlier()
+		delete(bare.Object, "spec")
+		cl := fake.NewClientBuilder().WithScheme(s).WithObjects(bare).Build()
+		r := &PlatformReconciler{Client: cl, Scheme: s, VClusterCfg: testVClusterCfg}
+		if err := r.prepareVClusterUninstall(ctx, p); err != nil {
+			t.Fatalf("prepareVClusterUninstall: %v", err)
+		}
+		if project, _, _ := unstructured.NestedString(read(t, cl).Object, "spec", "project"); project != vclusterProjectName(p) {
+			t.Errorf("the Application uninstalls through project %q, want %q", project, vclusterProjectName(p))
+		}
+	})
+
+	for _, tc := range []struct {
+		name string
+		err  error
+		want string
+	}{
+		{"a refused write holds the teardown", errors.New("refused"), "finalizer and project"},
+		{"an Application gone before the write needs none", apierrors.NewNotFound(schema.GroupResource{Group: "argoproj.io", Resource: "applications"}, appKey.Name), ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cl := fake.NewClientBuilder().WithScheme(s).WithObjects(earlier()).WithInterceptorFuncs(interceptor.Funcs{
+				Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+					if u, ok := obj.(*unstructured.Unstructured); ok && u.GroupVersionKind() == argoApplicationGVK {
+						return tc.err
+					}
+					return c.Patch(ctx, obj, patch, opts...)
+				},
+			}).Build()
+			r := &PlatformReconciler{Client: cl, Scheme: s, VClusterCfg: testVClusterCfg}
+			err := r.prepareVClusterUninstall(ctx, p)
+			if tc.want == "" && err != nil {
+				t.Errorf("prepareVClusterUninstall: %v, want nil", err)
+			}
+			if tc.want != "" && (!errors.Is(err, tc.err) || !strings.Contains(err.Error(), tc.want)) {
+				t.Errorf("prepareVClusterUninstall: %v, want the refusal, named %q", err, tc.want)
 			}
 		})
 	}
