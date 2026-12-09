@@ -750,6 +750,20 @@ CONTROLS = [
     Control(
         gate="check-chart-rbac.py",
         path="charts/operator/templates/tenant-sync-rbac.yaml",
+        before='    resources: ["servicemonitors", "podmonitors", "prometheusrules"]\n'
+        '    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]\n',
+        after='    resources: ["servicemonitors", "podmonitors", "prometheusrules"]\n'
+        '    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]\n'
+        '  - apiGroups: ["generators.external-secrets.io"]\n    resources: ["passwords"]\n'
+        '    verbs: ["create"]\n',
+        catches="the tenant sync role granting a group the AppProject denies only through a glob, "
+        "*.external-secrets.io. Argo CD matches each deny entry as a glob, and a gate that compared "
+        "them as literal strings would hold the role out of no group a glob names",
+        expect_output="generators.external-secrets.io passwords create: the AppProject denies this group",
+    ),
+    Control(
+        gate="check-chart-rbac.py",
+        path="charts/operator/templates/tenant-sync-rbac.yaml",
         before='  name: eks-agent-platform-vcluster-sync\n  labels: {{- include "operator.labels" . | nindent 4 }}\n',
         after='  name: eks-agent-platform-vcluster-sync\n  labels:\n'
         '    {{- include "operator.labels" . | nindent 4 }}\n'

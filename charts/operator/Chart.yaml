@@ -19,7 +19,7 @@ type: application
 # version is never overwritten: scripts/check-chart-version-bump.py fails a
 # pull request that changes packaged content under an unchanged version, and
 # the release job refuses to push different bytes under a published one.
-version: 0.8.7
+version: 0.8.8
 appVersion: "0.8.0"
 # `-0` admits pre-release-tagged versions so the constraint matches managed
 # distros that append a suffix (EKS reports e.g. v1.35.4-eks-40737a8).

@@ -16,16 +16,16 @@ import (
 
 // tenantSecretsPolicyName is the inline policy granting a tenant role read
 // access to the specific application secrets its pods resolve directly through
-// the pod role, declared in spec.identity.directSecretReads. Secret material an
-// ExternalSecret projects is resolved by the External Secrets controller's own
-// identity and needs no grant here, though once Argo CD's sync impersonation is
-// on a tenant's own Applications cannot write one (ADR 0003): the controller
-// reads past the tenant's own secrets. This policy covers the secrets a pod reads
-// itself via the AWS SDK (rotation-sensitive values cached by VersionId, or
-// config bulk-loaded at startup). Each declared name scopes to the tenant's own
-// <platform>/<env>/<name> secret, so this policy never reaches another tenant's
-// secrets, and a tenant that declares none holds no grant from it. A relational
-// datastore grants read on its own master secret separately (ensureDatastorePolicy).
+// the pod role, declared in spec.identity.directSecretReads. It is a tenant's
+// one path to its own application secrets: the Platform's AppProject denies
+// every External Secrets kind, since each reaches Secrets Manager with the
+// External Secrets controller's own identity (ADR 0003). This policy
+// covers the secrets a pod reads itself via the AWS SDK (rotation-sensitive
+// values cached by VersionId, or config bulk-loaded at startup). Each declared
+// name scopes to the tenant's own <platform>/<env>/<name> secret, so this
+// policy never reaches another tenant's secrets, and a tenant that declares
+// none holds no grant from it. A relational datastore grants read on its own
+// master secret separately (ensureDatastorePolicy).
 const tenantSecretsPolicyName = "tenant-secrets"
 
 var tenantSecretsActions = []string{"secretsmanager:GetSecretValue", "secretsmanager:DescribeSecret"}

@@ -69,7 +69,7 @@ unrelated.
 
 - `eks-agent-platform-tenant-sync-base`, labelled into the tenant role, is what a tenant chart may write.
   - It leaves out every way into another pod: exec, attach, port-forward, ephemeral containers, and updating or patching a Pod, which could replace its image. A tenant chart's pods come from its Deployments, StatefulSets and Jobs, and a bare Pod it ships is created and deleted, not changed in place.
-  - It also leaves out DaemonSets, the operator's ResourceQuota and LimitRange, the groups the AppProject denies, and every External Secrets kind: the External Secrets controller reads Secrets Manager with its own role, and eks-gitops' ClusterSecretStore admits every namespace, so a tenant's ExternalSecret could read another tenant's secrets.
+  - It also leaves out DaemonSets, the operator's ResourceQuota and LimitRange, and the groups the AppProject denies, every External Secrets kind among them: each reaches Secrets Manager with the External Secrets controller's own role, so a tenant's ExternalSecret, a SecretStore of its own with no auth, or a generator could read another tenant's secrets.
   - `scripts/check-chart-rbac.py` holds the tenant role, as its aggregation selects it, to that list.
 - `eks-agent-platform-vcluster-sync` is what the vcluster Application writes: the vcluster chart's objects, and its host Role's grants, exec on pods among them, which Kubernetes requires of the Role's writer.
   - `scripts/check-vcluster-chart.py` holds it to exactly the pinned chart's render.

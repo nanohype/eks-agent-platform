@@ -98,9 +98,9 @@ func TestEnsureTenantSecretsPolicy_WritesDeclaredAndConverges(t *testing.T) {
 	}
 }
 
-// TestEnsureTenantSecretsPolicy_RemovedWhenNoneDeclared proves an
-// ExternalSecret-only tenant (no directSecretReads) gets the inline policy its
-// role holds removed rather than a universal grant.
+// TestEnsureTenantSecretsPolicy_RemovedWhenNoneDeclared proves a tenant that
+// declares no directSecretReads gets the inline policy its role holds removed
+// rather than a universal grant.
 func TestEnsureTenantSecretsPolicy_RemovedWhenNoneDeclared(t *testing.T) {
 	f := awsfake.NewIAM()
 	f.SeedRole("test-role", capRoleARN)
