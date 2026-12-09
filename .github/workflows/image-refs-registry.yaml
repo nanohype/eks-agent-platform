@@ -3,8 +3,9 @@
 # has been published since. That cannot gate a merge without making an unrelated
 # pull request wait on a registry.
 #
-# The half a commit does control — that every image reference in the chart, the
-# Go source and the compose files agree with each other — is
+# The half a commit does control — that every image reference in the chart and
+# the Go source names its release by an explicit tag, that the operator's is
+# appVersion, and that each image is named at one tag — is
 # `scripts/check-image-refs.py --offline` in ci.yaml, and that one does block
 # merges.
 #
