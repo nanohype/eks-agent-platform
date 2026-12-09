@@ -700,6 +700,17 @@ CONTROLS = [
     ),
     Control(
         gate="check-chart-rbac.py",
+        path="charts/operator/templates/rbac.yaml",
+        before='    resources: ["rolebindings"]\n    resourceNames: ["argocd-sync"]\n'
+        '    verbs: ["get", "update", "delete"]',
+        after='    resources: ["rolebindings"]\n    verbs: ["get", "update", "delete"]',
+        catches="the operator's read, replace and delete of RoleBindings widened from its own argocd-sync "
+        "binding to every RoleBinding in the cluster, so a compromised operator could rewrite or remove "
+        "any namespace's bindings, not only the one it writes",
+        expect_output="rolebindings",
+    ),
+    Control(
+        gate="check-chart-rbac.py",
         path="charts/operator/templates/tenant-sync-rbac.yaml",
         before='    resources: ["pods"]\n    verbs: ["get", "list", "watch", "create", "delete"]',
         after='    resources: ["pods", "pods/exec"]\n    verbs: ["get", "list", "watch", "create", "delete"]',
@@ -707,6 +718,34 @@ CONTROLS = [
         "is held within that role once Argo CD's sync impersonation is on, so a tenant could then grant "
         "itself a shell in another pod, the gateway's among them",
         expect_output="pods/exec",
+    ),
+    Control(
+        gate="check-chart-rbac.py",
+        path="charts/operator/templates/tenant-sync-rbac.yaml",
+        before='    resources: ["servicemonitors", "podmonitors", "prometheusrules"]\n'
+        '    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]\n',
+        after='    resources: ["servicemonitors", "podmonitors", "prometheusrules"]\n'
+        '    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]\n'
+        '  - apiGroups: ["external-secrets.io"]\n    resources: ["externalsecrets"]\n'
+        '    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]\n',
+        catches="the tenant sync role granting ExternalSecrets. The External Secrets controller reads "
+        "Secrets Manager with its own role, and the catalog's ClusterSecretStore admits every namespace, "
+        "so a tenant's ExternalSecret could read any secret that role can, another tenant's included",
+        expect_output="external-secrets.io",
+    ),
+    Control(
+        gate="check-chart-rbac.py",
+        path="charts/operator/templates/tenant-sync-rbac.yaml",
+        before='    resources: ["servicemonitors", "podmonitors", "prometheusrules"]\n'
+        '    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]\n',
+        after='    resources: ["servicemonitors", "podmonitors", "prometheusrules"]\n'
+        '    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]\n'
+        '  - apiGroups: ["generators.external-secrets.io"]\n    resources: ["ecrauthorizationtokens"]\n'
+        '    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]\n',
+        catches="the tenant sync role granting an External Secrets generator, which sits in a group of "
+        "its own under the same domain. A check of the one group would pass it, and a generator asks "
+        "the External Secrets controller's identity for a credential",
+        expect_output="generators.external-secrets.io",
     ),
     Control(
         gate="check-chart-rbac.py",
@@ -1147,6 +1186,21 @@ CONTROLS = [
         "Every Application aimed at the host namespace on that tier holds it, and a check that asks "
         "only whether the needed grants are there passes any addition",
         expect_output="adds grants",
+    ),
+    Control(
+        gate="check-vcluster-chart.py",
+        path="renovate.json",
+        # Derived: the range moves with the cluster version target. 1.34
+        # renders the pinned chart's host Role without pods/resize, which it
+        # grants from 1.35, so the planted range is a defect while the target
+        # is 1.35 or later. Below that the gate would pass it, and the harness
+        # would report this control as failing open.
+        anchor=r'"allowedVersions": "/\^v\d+\\\\\.\d+\\\\\./"',
+        rewrite=lambda m: '"allowedVersions": "/^v1\\\\.34\\\\./"',
+        catches="the vcluster chart rendered for a Kubernetes other than the cluster version target. "
+        "Its host Role differs by minor, so a render at helm's own default could hold the vcluster "
+        "tier's sync identity to grants the cluster's chart never asks for, or miss ones it does",
+        expect_output="pods/resize",
     ),
     Control(
         gate="check-chart-version-bump.py",

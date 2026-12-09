@@ -19,6 +19,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	"k8s.io/client-go/tools/events"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
@@ -149,7 +150,10 @@ func TestEveryPlatformProjectNamesASyncServiceAccount(t *testing.T) {
 // bound to anything else, a namespaced Role sharing the ClusterRole's name
 // among them, is deleted and written again, finalizers and all, since a
 // RoleBinding's roleRef cannot change and the tenant's own syncs can rewrite
-// it; one already bound right is kept.
+// it; one already bound right is kept, its subjects put back to the sync
+// ServiceAccount alone, whatever a sync added beside it. Every binding written
+// again, and only those, raises one Warning event on the Platform; writing a
+// binding that was missing raises none.
 func TestTenantSyncIdentityRepairsItsBinding(t *testing.T) {
 	ctx := context.Background()
 	s := syncIdentityScheme(t)
@@ -165,6 +169,13 @@ func TestTenantSyncIdentityRepairsItsBinding(t *testing.T) {
 	clusterRole := func(name string) rbacv1.RoleRef {
 		return rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: name}
 	}
+	// widened is the binding bound right, with a subject a sync added beside
+	// the sync ServiceAccount: RBAC grants a tenant's syncs RoleBindings whole.
+	widened := func(added rbacv1.Subject) client.Object {
+		rb := live(clusterRole(tenantSyncClusterRole)).(*rbacv1.RoleBinding)
+		rb.Subjects = []rbacv1.Subject{subject, added}
+		return rb
+	}
 	for _, tc := range []struct {
 		name        string
 		isolation   string
@@ -175,6 +186,12 @@ func TestTenantSyncIdentityRepairsItsBinding(t *testing.T) {
 		{name: "none yet, namespace tier", isolation: "namespace", wantRole: tenantSyncClusterRole},
 		{name: "none yet, vcluster tier", isolation: isolationVCluster, wantRole: tenantSyncVClusterClusterRole},
 		{name: "bound right, wrong subjects", isolation: "namespace", live: []client.Object{live(clusterRole(tenantSyncClusterRole))},
+			wantRole: tenantSyncClusterRole},
+		{name: "bound right, system:authenticated added", isolation: "namespace",
+			live:     []client.Object{widened(rbacv1.Subject{Kind: rbacv1.GroupKind, APIGroup: rbacv1.GroupName, Name: "system:authenticated"})},
+			wantRole: tenantSyncClusterRole},
+		{name: "bound right, another namespace's ServiceAccount added", isolation: "namespace",
+			live:     []client.Object{widened(rbacv1.Subject{Kind: rbacv1.ServiceAccountKind, Name: "default", Namespace: "elsewhere"})},
 			wantRole: tenantSyncClusterRole},
 		{name: "bound to the other tier's role", isolation: "namespace", live: []client.Object{live(clusterRole(tenantSyncVClusterClusterRole))},
 			wantRole: tenantSyncClusterRole, wantDeletes: 1},
@@ -195,11 +212,24 @@ func TestTenantSyncIdentityRepairsItsBinding(t *testing.T) {
 					return c.Delete(ctx, obj, opts...)
 				},
 			}).Build()
-			r := &PlatformReconciler{Client: cl, Scheme: s}
+			rec := events.NewFakeRecorder(8)
+			r := &PlatformReconciler{Client: cl, Scheme: s, Recorder: rec}
 			p := syncIdentityPlatform(tc.isolation)
 			for range 2 {
 				if err := r.ensureTenantSyncIdentity(ctx, p); err != nil {
 					t.Fatalf("ensureTenantSyncIdentity: %v", err)
+				}
+			}
+			wantEvents := 0
+			if len(tc.live) > 0 {
+				wantEvents = 1
+			}
+			if len(rec.Events) != wantEvents {
+				t.Errorf("%d events over two passes, want %d: one for a binding written again, none otherwise", len(rec.Events), wantEvents)
+			}
+			for len(rec.Events) > 0 {
+				if ev := <-rec.Events; !strings.Contains(ev, "Warning SyncBindingRewritten") {
+					t.Errorf("event %q, want a SyncBindingRewritten Warning", ev)
 				}
 			}
 			rb := &rbacv1.RoleBinding{}

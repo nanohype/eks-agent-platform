@@ -87,10 +87,10 @@ operator binds selects (the two names platform_sync_identity.go declares). A rol
 labelled into the namespace tier is then caught the same way as a widened base
 role. Neither tier may hold escalate, bind, impersonate, a wildcard, a group the
 AppProject denies (read from tenantDeniedNamespacedKinds), ResourceQuota,
-LimitRange or DaemonSets. The namespace tier also may not reach into another pod:
-no exec, attach, port-forward or ephemeral containers, and no Pod update or
-patch, which could replace a pod's image. The vcluster tier's exact grants are
-scripts/check-vcluster-chart.py's to hold.
+LimitRange, DaemonSets or any External Secrets kind. The namespace tier also may
+not reach into another pod: no exec, attach, port-forward or ephemeral
+containers, and no Pod update or patch, which could replace a pod's image. The
+vcluster tier's exact grants are scripts/check-vcluster-chart.py's to hold.
 
 Exits non-zero and names every uncovered permission.
 """
@@ -123,6 +123,11 @@ ANY_NAME = "*"
 # What a tenant's sync identity never holds, in either tier.
 NEVER_VERBS = {"*", "escalate", "bind", "impersonate"}
 OPERATOR_OWNED = {("", "resourcequotas"), ("", "limitranges")}
+# The External Secrets controller reads with its own role, and the catalog's
+# ClusterSecretStore admits every namespace, so any of its kinds in a tenant's
+# hands reaches secrets outside the tenant's own. Its generators sit in groups
+# under the same domain.
+EXTERNAL_SECRETS = "external-secrets.io"
 # What the namespace tier never holds: a way into another pod.
 INTO_ANOTHER_POD = {("", "pods/exec"), ("", "pods/attach"), ("", "pods/portforward"),
                     ("", "pods/ephemeralcontainers")}
@@ -334,6 +339,8 @@ def left_out(group, resource, verb, denied, namespace_tier):
         return "the AppProject denies this group"
     if (group, resource) in OPERATOR_OWNED:
         return "the operator owns it"
+    if group == EXTERNAL_SECRETS or group.endswith("." + EXTERNAL_SECRETS):
+        return "the External Secrets controller reads with its own role, past the tenant's secrets"
     if (group, resource) == ("apps", "daemonsets"):
         return "it places a tenant pod on every node"
     if namespace_tier and (group, resource) in INTO_ANOTHER_POD:
