@@ -23,9 +23,11 @@ import (
 // publishes via ConfigMap; the operator embeds the template directly so
 // reconciliation doesn't depend on a chart-installed ConfigMap.
 //
-// It mirrors each fleet's egress NetworkPolicy (same destinations, different
-// podSelector). A shared helper would obscure the per-namespace vs per-fleet
-// semantic.
+// Each fleet's egress NetworkPolicy allows its pods the same four
+// destinations and denies their ingress. The Platform's declared datastores are
+// opened here alone, and they reach fleet pods too, since this policy selects
+// every pod in the namespace and policies are additive. A shared helper would
+// obscure the per-namespace vs per-fleet semantic.
 //
 //nolint:dupl // intentionally similar to agentfleet_network_policy.go's fleet policy
 func (r *PlatformReconciler) ensureNetworkPolicy(ctx context.Context, p *platformv1alpha1.Platform) error {
@@ -157,15 +159,18 @@ func (r *PlatformReconciler) ensureNetworkPolicy(ctx context.Context, p *platfor
 //
 // Two exceptions, and they are the two that break silently if omitted:
 //
-//   - Same-namespace to the gateway. The tenant egress rule lets an application
-//     pod SEND to its own Envoy, but a deny-all ingress on the Envoy refuses the
-//     delivery, and the failure surfaces as model calls timing out against a
-//     Gateway that reports healthy.
+//   - Same-namespace callers on the gateway's port. The tenant egress rule lets
+//     an application pod SEND to its own Envoy, but a deny-all ingress on the
+//     Envoy refuses the delivery, and the failure surfaces as model calls timing
+//     out against a Gateway that reports healthy. This policy selects every pod,
+//     so the rule admits those callers on that port to every pod in the
+//     namespace, the sandbox pool's metrics bridge among them, which listens on
+//     it too. The operator's own egress rules reach the Envoy pods alone on it.
 //   - The metrics scrapers TenantMetricsScrapers names, on the ports each lists
 //     or, listing none, on any port, since a tenant's metrics port is its own
-//     chart's business. A metrics scrape is ingress;
-//     without it the tenant's own series stop arriving, which reads as a quiet
-//     workload rather than as a blocked one. The list is a chart value, not the
+//     chart's business. A metrics scrape is ingress; without it the tenant's
+//     own series stop arriving, which reads as a quiet workload rather than as
+//     a blocked one. The list is a chart value, not the
 //     collector's namespace: the collector that receives OTLP is not always
 //     the one that scrapes, and the catalog's scrapes come from its node agent
 //     in a namespace of its own.

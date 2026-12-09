@@ -57,9 +57,12 @@ import (
 // policy, Kubernetes RBAC, or a network policy, which authorizes traffic, as a
 // NetworkPolicy or a CiliumNetworkPolicy — belongs here; one that only reads
 // them, or deletes one by name, does not. Each network policy renderer sits in
-// a file of its own beside the reconciler that calls it, so the entry holds the
-// renderer and nothing else. TestAuthorizationRenderersCarryTheFileFloor parses
-// internal/ and fails when a file it detects rendering one has no entry at 100.
+// a file of its own beside the reconciler that calls it, so an entry holds the
+// renderers without the reconcilers around them. metrics_scrapers.go also holds
+// the scraper list's parser, and cilium_egress.go the collector constants the
+// OTLP exporter's address is built from, both at the same floor.
+// TestAuthorizationRenderersCarryTheFileFloor parses internal/ and fails when a
+// file it detects rendering one has no entry at 100.
 //
 // One file is here for what it enforces rather than what it authorizes: the
 // model gateway reconciler. It sets the Bedrock guardrail where each guarded

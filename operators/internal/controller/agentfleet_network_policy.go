@@ -19,15 +19,17 @@ import (
 	platformv1alpha1 "github.com/nanohype/eks-agent-platform/operators/api/platform/v1alpha1"
 )
 
-// ensureFleetNetworkPolicy installs an Egress NetworkPolicy in the
-// tenant namespace selecting fleet pods (label
-// agents.nanohype.dev/fleet=<name>). Egress narrows to: kube-dns, the
-// Platform's model gateway, observability OTel. Ingress is denied entirely — no one
-// reaches a fleet pod from outside the tenant namespace.
+// ensureFleetNetworkPolicy installs a NetworkPolicy in the tenant namespace
+// selecting fleet pods (label agents.nanohype.dev/fleet=<name>). Its egress
+// allows the Pod Identity credential endpoint, kube-dns, the Platform's model
+// gateway and the OTel collector, and it admits no ingress source. Policies are
+// additive, so the namespace's tenant-ingress still admits same-namespace
+// callers on the gateway's port and the metrics scrapers it names, and
+// tenant-egress adds the Platform's declared datastores.
 //
-// It mirrors the Platform's tenant-egress policy (same destinations, different
-// podSelector); a shared helper here would obscure the per-fleet vs
-// per-namespace semantic.
+// It allows the same four destinations as the Platform's tenant-egress policy,
+// which also opens the datastores; a shared helper here would obscure the
+// per-fleet vs per-namespace semantic.
 //
 //nolint:dupl // intentionally similar to platform_network_policy.go's tenant-egress
 func (r *AgentFleetReconciler) ensureFleetNetworkPolicy(ctx context.Context, fleet *agentsv1alpha1.AgentFleet, p *platformv1alpha1.Platform) error {

@@ -9,6 +9,7 @@ package controller
 import (
 	"context"
 	"errors"
+	"fmt"
 	"maps"
 	"slices"
 	"testing"
@@ -48,7 +49,7 @@ func TestVClusterControlPlaneEgressUnderCilium(t *testing.T) {
 	sawAPIServer := false
 	dnsPorts := map[string]bool{}
 	for i, raw := range egress {
-		rule, _ := raw.(map[string]interface{})
+		rule := asObject(t, raw, fmt.Sprintf("egress[%d]", i))
 		if entities, ok, _ := unstructured.NestedStringSlice(rule, "toEntities"); ok {
 			if !slices.Equal(entities, []string{"kube-apiserver"}) {
 				t.Errorf("egress[%d] reaches entities %v, want the host kube-apiserver alone", i, entities)
@@ -61,17 +62,19 @@ func TestVClusterControlPlaneEgressUnderCilium(t *testing.T) {
 			t.Errorf("egress[%d] = %v, want the host apiserver or kube-dns", i, rule)
 			continue
 		}
-		labels, _, _ := unstructured.NestedStringMap(endpoints[0].(map[string]interface{}), "matchLabels")
+		labels, _, _ := unstructured.NestedStringMap(asObject(t, endpoints[0], fmt.Sprintf("egress[%d].toEndpoints[0]", i)), "matchLabels")
 		want := map[string]string{"k8s:io.kubernetes.pod.namespace": "kube-system", "k8s:k8s-app": "kube-dns"}
 		if !maps.Equal(labels, want) {
 			t.Errorf("egress[%d] reaches %v, want kube-dns in kube-system", i, labels)
 		}
 		toPorts, _, _ := unstructured.NestedSlice(rule, "toPorts")
-		for _, tp := range toPorts {
-			ports, _, _ := unstructured.NestedSlice(tp.(map[string]interface{}), "ports")
-			for _, port := range ports {
-				pm := port.(map[string]interface{})
-				dnsPorts[pm["port"].(string)+"/"+pm["protocol"].(string)] = true
+		for j, tp := range toPorts {
+			ports, _, _ := unstructured.NestedSlice(asObject(t, tp, fmt.Sprintf("egress[%d].toPorts[%d]", i, j)), "ports")
+			for k, port := range ports {
+				pm := asObject(t, port, fmt.Sprintf("egress[%d].toPorts[%d].ports[%d]", i, j, k))
+				number, _, _ := unstructured.NestedString(pm, "port")
+				protocol, _, _ := unstructured.NestedString(pm, "protocol")
+				dnsPorts[number+"/"+protocol] = true
 			}
 		}
 	}
@@ -101,5 +104,72 @@ func TestVClusterControlPlaneEgressReportsARefusedWrite(t *testing.T) {
 
 	if err := r.ensureVClusterControlPlaneEgress(context.Background(), newPlatform(ctrlTestPlatform, "team")); !errors.Is(err, refused) {
 		t.Errorf("ensureVClusterControlPlaneEgress = %v, want the refusal", err)
+	}
+}
+
+// asObject is v as an unstructured object, failing the test when it is not one.
+func asObject(t *testing.T, v interface{}, what string) map[string]interface{} {
+	t.Helper()
+	m, ok := v.(map[string]interface{})
+	if !ok {
+		t.Fatalf("%s is %T, not an object: %v", what, v, v)
+	}
+	return m
+}
+
+// TestVClusterPoliciesOnTheKubernetesEngine: the standard twins scope their
+// reach as the Cilium ones do. The control plane's egress selects that pod
+// alone and reaches the host apiserver on 443 and 6443 and kube-dns on 53. The
+// API access reaches the control-plane pod alone on its backend port, and the
+// vcluster's own CoreDNS on its DNS ports. Selecting every pod would hand each
+// tenant workload the host API, which the tier exists to keep from them.
+func TestVClusterPoliciesOnTheKubernetesEngine(t *testing.T) {
+	ctx := context.Background()
+	p := newPlatform(ctrlTestPlatform, "team")
+	cl := newPolicyClient(t)
+	r := &PlatformReconciler{Client: cl, NetworkEngine: "kubernetes"}
+	if err := r.ensureVClusterControlPlaneEgress(ctx, p); err != nil {
+		t.Fatalf("ensureVClusterControlPlaneEgress: %v", err)
+	}
+	if err := r.ensureVClusterAPIAccess(ctx, p); err != nil {
+		t.Fatalf("ensureVClusterAPIAccess: %v", err)
+	}
+
+	cp := fetchPolicy(t, cl, p, "vcluster-control-plane")
+	if !maps.Equal(cp.Spec.PodSelector.MatchLabels, vclusterControlPlaneSelector()) || len(cp.Spec.PodSelector.MatchExpressions) != 0 {
+		t.Errorf("vcluster-control-plane selects %+v, want the control-plane pod alone, %v", cp.Spec.PodSelector, vclusterControlPlaneSelector())
+	}
+	if len(cp.Spec.Egress) != 2 {
+		t.Fatalf("vcluster-control-plane carries %d egress rules, want the host apiserver and kube-dns: %+v", len(cp.Spec.Egress), cp.Spec.Egress)
+	}
+	if got := policyPorts(cp.Spec.Egress[0].Ports); !slices.Equal(got, []string{"443/TCP", "6443/TCP"}) {
+		t.Errorf("the host apiserver rule opens %v, want 443 and 6443 over TCP alone", got)
+	}
+	if got := policyPorts(cp.Spec.Egress[1].Ports); !slices.Equal(got, []string{"53/UDP", "53/TCP"}) {
+		t.Errorf("the DNS rule opens %v, want 53 over UDP and TCP", got)
+	}
+
+	access := fetchPolicy(t, cl, p, "vcluster-api-access")
+	if len(access.Spec.Egress) != 2 {
+		t.Fatalf("vcluster-api-access carries %d egress rules, want the vcluster apiserver and its DNS: %+v", len(access.Spec.Egress), access.Spec.Egress)
+	}
+	toAPI, toDNS := access.Spec.Egress[0], access.Spec.Egress[1]
+	if len(toAPI.To) != 1 || toAPI.To[0].PodSelector == nil || toAPI.To[0].NamespaceSelector != nil ||
+		!maps.Equal(toAPI.To[0].PodSelector.MatchLabels, vclusterControlPlaneSelector()) {
+		t.Errorf("the API rule reaches %+v, want the control-plane pod alone, %v", toAPI.To, vclusterControlPlaneSelector())
+	}
+	if got := policyPorts(toAPI.Ports); !slices.Equal(got, []string{fmt.Sprintf("%d/TCP", vclusterAPIBackendPort)}) {
+		t.Errorf("the API rule opens %v, want the backend port %d over TCP alone", got, vclusterAPIBackendPort)
+	}
+	if len(toDNS.To) != 1 || toDNS.To[0].PodSelector == nil || toDNS.To[0].NamespaceSelector != nil ||
+		!maps.Equal(toDNS.To[0].PodSelector.MatchLabels, map[string]string{"k8s-app": vclusterDNSLabel}) {
+		t.Errorf("the DNS rule reaches %+v, want the vcluster's own CoreDNS", toDNS.To)
+	}
+	wantDNS := make([]string, 0, 2*len(vclusterDNSBackendPorts))
+	for _, port := range vclusterDNSBackendPorts {
+		wantDNS = append(wantDNS, fmt.Sprintf("%d/UDP", port), fmt.Sprintf("%d/TCP", port))
+	}
+	if got := policyPorts(toDNS.Ports); !slices.Equal(got, wantDNS) {
+		t.Errorf("the DNS rule opens %v, want %v", got, wantDNS)
 	}
 }

@@ -84,7 +84,6 @@ const minRenderers = 14
 // selector written as a map key, in a literal or by assignment, whether the key
 // is named by a literal or by any constant expression scope.stringValue reads.
 func rendersAuthorization(file *ast.File, pkgPath string, consts stringConstants) bool {
-	aliases := importedAs(file, rbacAPIPath, networkingAPIPath)
 	sc := newScope(file, pkgPath, consts)
 	isSelector := func(expr ast.Expr) bool {
 		value, ok := sc.stringValue(expr)
@@ -102,7 +101,7 @@ func rendersAuthorization(file *ast.File, pkgPath string, consts stringConstants
 				found = true
 			}
 		case *ast.CompositeLit:
-			found = isAuthorizationType(x.Type, aliases)
+			found = isAuthorizationType(x.Type, sc)
 		case *ast.KeyValueExpr:
 			found = isSelector(x.Key)
 		case *ast.AssignStmt:
@@ -117,45 +116,40 @@ func rendersAuthorization(file *ast.File, pkgPath string, consts stringConstants
 	return found
 }
 
-// importedAs maps each of paths to the names a file imports it under: its
-// alias, or the last element of the path. A path the file does not import maps
-// to no names.
-func importedAs(file *ast.File, paths ...string) map[string]map[string]bool {
-	names := map[string]map[string]bool{}
-	for _, path := range paths {
-		names[path] = map[string]bool{}
-	}
-	for _, imp := range file.Imports {
-		path, err := strconv.Unquote(imp.Path.Value)
-		if err != nil || names[path] == nil {
-			continue
-		}
-		if imp.Name != nil {
-			names[path][imp.Name.Name] = true
-		} else {
-			names[path][path[strings.LastIndex(path, "/")+1:]] = true
-		}
-	}
-	return names
-}
-
 // isAuthorizationType reports whether a composite literal's type is, or is a
 // slice or map of, an RBAC grant type, a policy document type or a
-// networking/v1 admission type.
-func isAuthorizationType(expr ast.Expr, aliases map[string]map[string]bool) bool {
+// networking/v1 admission type. The two APIs' types are read through the
+// file's imports as the scope reads them: by alias, by the path's last
+// element, or with no qualifier from a dot import.
+func isAuthorizationType(expr ast.Expr, sc scope) bool {
+	isAPIType := func(path, name string) bool {
+		switch path {
+		case rbacAPIPath:
+			return rbacGrantTypes[name]
+		case networkingAPIPath:
+			return networkAdmissionTypes[name]
+		}
+		return false
+	}
 	switch t := expr.(type) {
 	case *ast.ArrayType:
-		return isAuthorizationType(t.Elt, aliases)
+		return isAuthorizationType(t.Elt, sc)
 	case *ast.MapType:
-		return isAuthorizationType(t.Value, aliases)
+		return isAuthorizationType(t.Value, sc)
 	case *ast.StarExpr:
-		return isAuthorizationType(t.X, aliases)
+		return isAuthorizationType(t.X, sc)
 	case *ast.Ident:
-		return policyDocumentTypes[t.Name]
+		if policyDocumentTypes[t.Name] {
+			return true
+		}
+		for _, path := range sc.dotted {
+			if isAPIType(path, t.Name) {
+				return true
+			}
+		}
 	case *ast.SelectorExpr:
 		pkg, ok := t.X.(*ast.Ident)
-		return ok && (aliases[rbacAPIPath][pkg.Name] && rbacGrantTypes[t.Sel.Name] ||
-			aliases[networkingAPIPath][pkg.Name] && networkAdmissionTypes[t.Sel.Name])
+		return ok && isAPIType(sc.imported[pkg.Name], t.Sel.Name)
 	}
 	return false
 }
@@ -287,6 +281,15 @@ var _ = v1.NetworkPolicyPeer{}`, true},
 		{"network policy spec", `package x
 import networkingv1 "k8s.io/api/networking/v1"
 var _ = networkingv1.NetworkPolicySpec{}`, true},
+		{"network policy egress rule", `package x
+import networkingv1 "k8s.io/api/networking/v1"
+var _ = []networkingv1.NetworkPolicyEgressRule{{}}`, true},
+		{"network policy port", `package x
+import networkingv1 "k8s.io/api/networking/v1"
+var _ = networkingv1.NetworkPolicyPort{}`, true},
+		{"network policy peer through a dot import", `package x
+import . "k8s.io/api/networking/v1"
+var _ = NetworkPolicyPeer{}`, true},
 		{"an address block", `package x
 import networkingv1 "k8s.io/api/networking/v1"
 var _ = &networkingv1.IPBlock{CIDR: "169.254.170.23/32"}`, true},

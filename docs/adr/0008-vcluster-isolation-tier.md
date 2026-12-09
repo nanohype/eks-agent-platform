@@ -143,8 +143,8 @@ alongside the existing `github.com/nanohype/*` and
 `oci://ghcr.io/nanohype/eks-agent-platform/charts/*` entries.
 
 **ArgoCD is a hard prerequisite for this tier.** The host-tier `ensureAppProject`
-tolerates ArgoCD being absent (`isNoKindMatch` → skip,
-`platform_reconcile.go:169`), because namespace isolation does not need it. The
+tolerates ArgoCD being absent (`isNoKindMatch` → skip, in the Platform
+reconciler's step loop), because namespace isolation does not need it. The
 vcluster tier does: no ArgoCD, no way to install the vcluster or register its
 destination. On a cluster without the ArgoCD CRDs, a Platform requesting
 `isolation: vcluster` must go to a `Failed`/degraded phase with a clear condition —
