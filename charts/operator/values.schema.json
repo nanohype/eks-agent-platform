@@ -479,7 +479,7 @@
       }
     },
     "tenantMetricsScrapers": {
-      "description": "Pods every Platform namespace admits metrics scrapes from: each entry admits the pods in its namespace that carry every label in podLabels, on the ports it lists, or on every port when it lists none. The operator decodes each entry with unknown fields refused, so check-runtime-contract.py holds the chart until appVersion names an operator that decodes every field admitted here.",
+      "description": "Pods every Platform namespace admits metrics scrapes from: each entry admits the pods in its namespace that carry every label in podLabels, on the ports it lists, or on every port when it lists none. The operator decodes each entry with unknown fields refused, so the chart is published only with an operator release that decodes every field admitted here.",
       "type": "array",
       "minItems": 1,
       "items": {

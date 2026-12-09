@@ -87,12 +87,12 @@ So every SSM read in the operator's code has to sit in the body of a function
 KNOWN_READERS names. A read is a call of one of the four reads SSM serves a
 parameter's value through, or one of them taken as a value, or a paginator over
 the sweep or a parameter's history. Three of the four are the ones the
-operator's SSM client declares; the fourth, GetParameterHistory, serves every
-version's value, and a read through it needs a client of its own, which it
-would be as invisible here without. A read anywhere else fails the run, a
-package-level initializer included, and so does an entry whose function no
-longer reads SSM. Each entry
-says how the keys its function reads reach this check, and where those keys are
+operator's SSM client declares. The fourth, GetParameterHistory, serves every
+version's value, and since that client does not declare it, a read through it
+comes through a client of its own, which this check sees all the same. A read
+anywhere else fails the run, a package-level initializer included, and so does
+an entry whose function no longer reads SSM. Each entry says how the keys its
+function reads reach this check, and where those keys are
 named outside the function, the run holds them to it: a list of keys may hold
 only keys a Config.assign arm decodes, and every call of a reader whose key its
 caller passes must pass a *ParamPath builder's result, or the cluster's prefix

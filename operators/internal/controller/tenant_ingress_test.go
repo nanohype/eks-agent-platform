@@ -140,6 +140,41 @@ func TestTenantIngressPolicyHoldsAScraperToItsPorts(t *testing.T) {
 	}
 }
 
+// Two scrapers that list ports get a rule each. Folded into one rule, the
+// rule's ports would admit each of its peers, so each scraper would reach the
+// ports the other lists. With no scraper on every port, no every-port rule is
+// rendered either, since a rule with no source admits every source.
+func TestTenantIngressPolicyKeepsEachScraperToItsOwnPorts(t *testing.T) {
+	prometheus := MetricsScraper{Namespace: "monitoring", Ports: []intstr.IntOrString{intstr.FromInt32(9090)}}
+	otel := MetricsScraper{
+		Namespace: "otel-agent",
+		PodLabels: map[string]string{"app.kubernetes.io/name": "otel-agent"},
+		Ports:     []intstr.IntOrString{intstr.FromString("metrics")},
+	}
+	np := renderTenantIngress(t, &PlatformReconciler{TenantMetricsScrapers: []MetricsScraper{prometheus, otel}})
+
+	if len(np.Spec.Ingress) != 3 {
+		t.Fatalf("tenant-ingress carries %d rules, want the gateway's and one for each scraper: %+v", len(np.Spec.Ingress), np.Spec.Ingress)
+	}
+	for i, s := range []MetricsScraper{prometheus, otel} {
+		rule := np.Spec.Ingress[1+i]
+		want := []MetricsScraper{{Namespace: s.Namespace, PodLabels: s.PodLabels}}
+		if got := scrapersAdmitted(t, rule); !reflect.DeepEqual(got, want) {
+			t.Errorf("rule %d admits %+v, want %+v alone", 1+i, got, want)
+		}
+		ports := make([]string, 0, len(rule.Ports))
+		for _, p := range rule.Ports {
+			if p.Port == nil {
+				t.Fatalf("rule %d carries a port with no number or name: %+v", 1+i, p)
+			}
+			ports = append(ports, p.Port.String())
+		}
+		if want := []string{s.Ports[0].String()}; !reflect.DeepEqual(ports, want) {
+			t.Errorf("rule %d admits ports %v, want %v alone", 1+i, ports, want)
+		}
+	}
+}
+
 // An empty list renders no scrape rule, never a rule with no source: a rule
 // that names no peer admits every source, so an empty list would otherwise
 // open every Platform namespace to the whole cluster. main.go refuses an empty
