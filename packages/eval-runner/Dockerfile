@@ -32,10 +32,11 @@ COPY . .
 
 RUN pnpm install --frozen-lockfile
 
-# `@nanohype/eks-agent-eval-runner...` selects eval-runner and every workspace package it
-# depends on (core, pricing), and pnpm runs each one's own build script in
-# dependency order, pricing's copy of its data file into dist among them. The
-# bundle inlines core and pricing from those dist entry points.
+# `@nanohype/eks-agent-eval-runner...` selects eval-runner and every
+# workspace package it depends on (core, pricing), and pnpm runs each one's
+# own build script in dependency order, pricing's copy of its data file into
+# dist among them. The bundle inlines core and pricing from those dist entry
+# points.
 RUN pnpm --filter "@nanohype/eks-agent-eval-runner..." build \
     && pnpm --filter @nanohype/eks-agent-eval-runner bundle
 

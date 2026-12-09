@@ -14,13 +14,14 @@ allowBuilds:
 minimumReleaseAge: 4320
 
 # Force patched transitive versions to clear known advisories. ws, form-data and
-# ip-address ship at runtime via @kubernetes/client-node inside @nanohype/eks-agent-client;
-# the rest are dev-tree (vitest/tsx, changesets). read-yaml-file is held on v2 so it
-# pulls js-yaml 4 and the vulnerable js-yaml 3.x line drops out entirely. It stops
-# at v2 because v3 is ESM-only: @manypkg/get-packages, through which every changesets
-# command reads the workspace, loads it with require, and on v3 every command fails
-# at startup. renovate.json holds it below 3, and CI's `pnpm changeset version`
-# rehearsal fails a change that breaks the release toolchain again.
+# ip-address ship at runtime via @kubernetes/client-node inside
+# @nanohype/eks-agent-client; the rest are dev-tree (vitest/tsx, changesets).
+# read-yaml-file is held on v2 so it pulls js-yaml 4 and the vulnerable js-yaml 3.x
+# line drops out entirely. It stops at v2 because v3 is ESM-only:
+# @manypkg/get-packages, through which every changesets command reads the workspace,
+# loads it with require, and on v3 every command fails at startup. renovate.json
+# holds it below 3, and CI's `pnpm changeset version` rehearsal fails a change that
+# breaks the release toolchain again.
 #
 # The dev-tree entries are load-bearing rather than cosmetic: a build-time package
 # executes in CI with this repo's credentials, so it is in scope for the same gate

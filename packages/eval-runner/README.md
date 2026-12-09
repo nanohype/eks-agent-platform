@@ -8,11 +8,12 @@ the tenant gateway, one `score` step grades the run, and the workflow patches
 `EvalSuite.status` with the result. Argo Rollouts gates a deploy on
 `status.lastScore` through the `eval-suite-gate` AnalysisTemplate.
 
-It is built on the platform packages — `@nanohype/eks-agent-core` for the typed error
-taxonomy (`AgentError` / `ErrorClass`) and the message + stop-reason vocabulary,
-and `@nanohype/eks-agent-pricing` for unpriced-aware cost accounting — so the eval path
-classifies errors, prices calls, and recognizes guardrail interventions exactly
-the way an application's own call through the gateway does.
+It is built on the platform packages — `@nanohype/eks-agent-core` for the typed
+error taxonomy (`AgentError` / `ErrorClass`) and the message + stop-reason
+vocabulary, and `@nanohype/eks-agent-pricing` for unpriced-aware cost accounting
+— so the eval path classifies errors, prices calls, and recognizes guardrail
+interventions exactly the way an application's own call through the gateway
+does.
 
 ## Case types
 
@@ -60,10 +61,10 @@ rendered as a decimal string to match the CRD's string-modeled
 empty suite scores 0 and fails.
 
 **Unpriced models fail closed.** When the gateway returns a model id with no
-entry in `@nanohype/eks-agent-pricing`, the cost is an unmetered 0 (`unpriced: true`),
-never a real $0 — a `maxCostUsd` assertion on such a case **fails** rather than
-passing on a cost we can't stand behind. Unpriced cases are counted and flagged
-in the HTML report.
+entry in `@nanohype/eks-agent-pricing`, the cost is an unmetered 0
+(`unpriced: true`), never a real $0 — a `maxCostUsd` assertion on such a case
+**fails** rather than passing on a cost we can't stand behind. Unpriced cases are
+counted and flagged in the HTML report.
 
 ## Contract
 

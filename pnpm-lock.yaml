@@ -81,12 +81,12 @@ importers:
 
   packages/client:
     dependencies:
-      '@nanohype/eks-agent-core':
-        specifier: workspace:*
-        version: link:../core
       '@kubernetes/client-node':
         specifier: ^1.4.0
         version: 1.4.0(bare-buffer@3.7.4)
+      '@nanohype/eks-agent-core':
+        specifier: workspace:*
+        version: link:../core
     devDependencies:
       typescript:
         specifier: ^6.0.3

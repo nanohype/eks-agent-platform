@@ -4,9 +4,9 @@
  *
  * The single source of truth for Bedrock model prices is
  * packages/pricing/src/data/bedrock-pricing.json — the same file the
- * TypeScript @nanohype/eks-agent-pricing package imports. This script renders that
- * data into terraform/components/cost-pipeline/lambda/pricing_data.py so the
- * Lambda meters spend against the identical numbers, with no second
+ * TypeScript @nanohype/eks-agent-pricing package imports. This script renders
+ * that data into terraform/components/cost-pipeline/lambda/pricing_data.py so
+ * the Lambda meters spend against the identical numbers, with no second
  * hand-maintained table to drift.
  *
  * Usage:

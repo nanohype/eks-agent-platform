@@ -38,8 +38,8 @@
     "test:coverage": "vitest run src --coverage"
   },
   "dependencies": {
-    "@nanohype/eks-agent-core": "workspace:*",
-    "@kubernetes/client-node": "^1.4.0"
+    "@kubernetes/client-node": "^1.4.0",
+    "@nanohype/eks-agent-core": "workspace:*"
   },
   "devDependencies": {
     "typescript": "^6.0.3",
