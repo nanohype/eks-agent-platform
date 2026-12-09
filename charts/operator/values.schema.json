@@ -327,7 +327,7 @@
     "networkPolicy": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["metricsScrapers"],
+      "required": ["metricsScrapers", "tenantMetricsScrapers"],
       "properties": {
         "enabled": {
           "type": "boolean"
@@ -339,25 +339,10 @@
           "type": "string"
         },
         "metricsScrapers": {
-          "type": "array",
-          "minItems": 1,
-          "items": {
-            "type": "object",
-            "additionalProperties": false,
-            "required": ["namespace"],
-            "properties": {
-              "namespace": {
-                "type": "string",
-                "minLength": 1
-              },
-              "podLabels": {
-                "type": "object",
-                "additionalProperties": {
-                  "type": "string"
-                }
-              }
-            }
-          }
+          "$ref": "#/$defs/metricsScrapers"
+        },
+        "tenantMetricsScrapers": {
+          "$ref": "#/$defs/metricsScrapers"
         }
       }
     },
@@ -446,6 +431,37 @@
     "global": {
       "type": "object",
       "description": "Helm's reserved parent/subchart channel. Declared so additionalProperties:false does not reject it."
+    }
+  },
+  "$defs": {
+    "metricsScrapers": {
+      "description": "Pods admitted to scrape metrics: each entry admits the pods in its namespace that carry every label in podLabels. One definition for both lists, so neither can tighten without the other. Namespaces and pod labels are held to Kubernetes' own syntax, so a typo fails the render rather than the operator's start or the API server's write.",
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["namespace"],
+        "properties": {
+          "namespace": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 63,
+            "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$"
+          },
+          "podLabels": {
+            "type": "object",
+            "propertyNames": {
+              "pattern": "^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?[A-Za-z0-9]([-A-Za-z0-9_.]*[A-Za-z0-9])?$"
+            },
+            "additionalProperties": {
+              "type": "string",
+              "maxLength": 63,
+              "pattern": "^(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])?$"
+            }
+          }
+        }
+      }
     }
   }
 }

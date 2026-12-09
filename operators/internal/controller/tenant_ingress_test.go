@@ -8,11 +8,14 @@ package controller
 
 import (
 	"context"
+	"reflect"
 	"testing"
 
 	networkingv1 "k8s.io/api/networking/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+
+	platformv1alpha1 "github.com/nanohype/eks-agent-platform/operators/api/platform/v1alpha1"
 )
 
 // The tenant boundary is two policies, and this pins the second one.
@@ -23,20 +26,8 @@ import (
 // SandboxPool pods each carry their own deny-all, so the pods this covers that
 // nothing else does are the tenant's own application pods.
 func TestTenantIngressPolicyDeniesByDefault(t *testing.T) {
-	s := fleetScheme(t)
-	p := readyPlatformIn()
-	cl := fake.NewClientBuilder().WithScheme(s).WithObjects(p).Build()
-	r := &PlatformReconciler{Client: cl, Scheme: s}
-
-	if err := r.ensureTenantIngressPolicy(context.Background(), p); err != nil {
-		t.Fatalf("ensureTenantIngressPolicy: %v", err)
-	}
-
-	var np networkingv1.NetworkPolicy
-	key := types.NamespacedName{Namespace: PlatformNamespace(p), Name: "tenant-ingress"}
-	if err := cl.Get(context.Background(), key, &np); err != nil {
-		t.Fatalf("tenant-ingress not created: %v", err)
-	}
+	scraper := MetricsScraper{Namespace: "otel-agent"}
+	np := renderTenantIngress(t, &PlatformReconciler{TenantMetricsScrapers: []MetricsScraper{scraper}})
 
 	// Naming the Ingress policy type is what makes this a deny rather than a
 	// silence. Without it every rule below is decoration.
@@ -58,22 +49,18 @@ func TestTenantIngressPolicyDeniesByDefault(t *testing.T) {
 
 	// Two allows, and no more. Each one is a path that fails silently when
 	// absent, which is why they are named rather than left to the tenant chart.
-	var sameNamespaceGateway, fromCollector bool
-	for _, rule := range np.Spec.Ingress {
-		for _, peer := range rule.From {
-			switch {
-			case peer.NamespaceSelector == nil && peer.PodSelector != nil:
-				// No NamespaceSelector means this namespace. Scoped to the
-				// gateway port: an application pod may reach its own Envoy, and
-				// the egress rule that lets it send is useless without this.
-				for _, port := range rule.Ports {
-					if port.Port != nil && port.Port.IntValue() == 8080 {
-						sameNamespaceGateway = true
-					}
-				}
-			case peer.NamespaceSelector != nil:
-				if peer.NamespaceSelector.MatchLabels["kubernetes.io/metadata.name"] == collectorNamespace {
-					fromCollector = true
+	if len(np.Spec.Ingress) != 2 {
+		t.Fatalf("tenant-ingress carries %d rules, want the gateway's and the scrapers': %+v", len(np.Spec.Ingress), np.Spec.Ingress)
+	}
+	var sameNamespaceGateway bool
+	for _, peer := range np.Spec.Ingress[0].From {
+		// No NamespaceSelector means this namespace. Scoped to the gateway
+		// port: an application pod may reach its own Envoy, and the egress rule
+		// that lets it send is useless without this.
+		if peer.NamespaceSelector == nil && peer.PodSelector != nil {
+			for _, port := range np.Spec.Ingress[0].Ports {
+				if port.Port != nil && port.Port.IntValue() == 8080 {
+					sameNamespaceGateway = true
 				}
 			}
 		}
@@ -82,10 +69,124 @@ func TestTenantIngressPolicyDeniesByDefault(t *testing.T) {
 		t.Errorf("tenant-ingress does not allow same-namespace ingress to the gateway on 8080; "+
 			"model calls would time out against a Gateway reporting healthy (rules: %+v)", np.Spec.Ingress)
 	}
-	if !fromCollector {
-		t.Errorf("tenant-ingress does not allow ingress from %q; a metrics scrape is ingress, and "+
-			"blocking it reads as a quiet workload rather than a blocked one", collectorNamespace)
+	if got := scrapersAdmitted(t, np.Spec.Ingress[1]); !reflect.DeepEqual(got, []MetricsScraper{scraper}) {
+		t.Errorf("tenant-ingress admits scrapes from %+v, want the scraper it was given, %+v; a metrics "+
+			"scrape is ingress, and blocking it reads as a quiet workload rather than a blocked one", got, scraper)
 	}
+}
+
+// The scrapers the chart lists are the ones admitted, each as it is written:
+// an entry with pod labels admits only the pods in its namespace that carry
+// them, not the namespace.
+func TestTenantIngressPolicyAdmitsEachScraperAsItIsListed(t *testing.T) {
+	scrapers := []MetricsScraper{
+		{Namespace: "monitoring"},
+		{Namespace: "otel-agent", PodLabels: map[string]string{
+			"app.kubernetes.io/name":     "otel-agent",
+			"app.kubernetes.io/instance": "node",
+		}},
+	}
+	np := renderTenantIngress(t, &PlatformReconciler{TenantMetricsScrapers: scrapers})
+
+	if len(np.Spec.Ingress) != 2 {
+		t.Fatalf("tenant-ingress carries %d rules, want the gateway's and one for every scraper: %+v", len(np.Spec.Ingress), np.Spec.Ingress)
+	}
+	scrape := np.Spec.Ingress[1]
+	if got := scrapersAdmitted(t, scrape); !reflect.DeepEqual(got, scrapers) {
+		t.Errorf("tenant-ingress admits %+v, want %+v", got, scrapers)
+	}
+	// Any port: a tenant workload's metrics port is its own chart's business,
+	// and naming one here would refuse every scrape of any other.
+	if len(scrape.Ports) != 0 {
+		t.Errorf("the scrape rule names ports %+v; the operator cannot know a tenant's metrics port", scrape.Ports)
+	}
+}
+
+// An empty list renders no scrape rule, never a rule with no source: a rule
+// that names no peer admits every source, so an empty list would otherwise
+// open every Platform namespace to the whole cluster. main.go refuses an empty
+// list at startup; this holds a reconciler constructed without one.
+func TestTenantIngressPolicyWithNoScrapersAdmitsNoScrape(t *testing.T) {
+	np := renderTenantIngress(t, &PlatformReconciler{})
+
+	if len(np.Spec.Ingress) != 1 {
+		t.Fatalf("tenant-ingress with no scrapers carries %d rules, want the gateway's alone: %+v", len(np.Spec.Ingress), np.Spec.Ingress)
+	}
+	for _, rule := range np.Spec.Ingress {
+		if len(rule.From) == 0 {
+			t.Errorf("tenant-ingress carries a rule with no source, which admits every source: %+v", rule)
+		}
+	}
+}
+
+// A changed list replaces the one rendered before rather than adding to it:
+// the catalog moving its scraper out of a namespace takes that namespace's
+// admission away.
+func TestTenantIngressPolicyFollowsAChangedList(t *testing.T) {
+	s := fleetScheme(t)
+	p := readyPlatformIn()
+	cl := fake.NewClientBuilder().WithScheme(s).WithObjects(p).Build()
+
+	before := &PlatformReconciler{Client: cl, Scheme: s, TenantMetricsScrapers: []MetricsScraper{{Namespace: "monitoring"}}}
+	if err := before.ensureTenantIngressPolicy(context.Background(), p); err != nil {
+		t.Fatalf("ensureTenantIngressPolicy: %v", err)
+	}
+	after := []MetricsScraper{{Namespace: "otel-agent"}}
+	np := renderTenantIngress(t, &PlatformReconciler{Client: cl, Scheme: s, TenantMetricsScrapers: after}, p)
+
+	if len(np.Spec.Ingress) != 2 {
+		t.Fatalf("after the list changed, tenant-ingress carries %d rules, want the gateway's and the new list's: %+v", len(np.Spec.Ingress), np.Spec.Ingress)
+	}
+	if got := scrapersAdmitted(t, np.Spec.Ingress[1]); !reflect.DeepEqual(got, after) {
+		t.Errorf("after the list changed, tenant-ingress admits %+v, want %+v alone", got, after)
+	}
+}
+
+// renderTenantIngress runs ensureTenantIngressPolicy and reads the policy
+// back. A reconciler with no Client gets a fake one, over a Platform of its
+// own unless one is given.
+func renderTenantIngress(t *testing.T, r *PlatformReconciler, platform ...*platformv1alpha1.Platform) networkingv1.NetworkPolicy {
+	t.Helper()
+	p := readyPlatformIn()
+	if len(platform) > 0 {
+		p = platform[0]
+	}
+	if r.Client == nil {
+		r.Scheme = fleetScheme(t)
+		r.Client = fake.NewClientBuilder().WithScheme(r.Scheme).WithObjects(p).Build()
+	}
+	if err := r.ensureTenantIngressPolicy(context.Background(), p); err != nil {
+		t.Fatalf("ensureTenantIngressPolicy: %v", err)
+	}
+	var np networkingv1.NetworkPolicy
+	key := types.NamespacedName{Namespace: PlatformNamespace(p), Name: "tenant-ingress"}
+	if err := r.Get(context.Background(), key, &np); err != nil {
+		t.Fatalf("tenant-ingress not created: %v", err)
+	}
+	return np
+}
+
+// scrapersAdmitted reads a rule's peers back into the scrapers they admit,
+// failing on a peer that is not one MetricsScraper's: a namespace selector by
+// name, with or without pod labels, and nothing else.
+func scrapersAdmitted(t *testing.T, rule networkingv1.NetworkPolicyIngressRule) []MetricsScraper {
+	t.Helper()
+	out := make([]MetricsScraper, 0, len(rule.From))
+	for _, peer := range rule.From {
+		if peer.IPBlock != nil || peer.NamespaceSelector == nil ||
+			len(peer.NamespaceSelector.MatchExpressions) != 0 || len(peer.NamespaceSelector.MatchLabels) != 1 {
+			t.Fatalf("peer %+v is not a scraper's: it must select one namespace by name and nothing else", peer)
+		}
+		s := MetricsScraper{Namespace: peer.NamespaceSelector.MatchLabels["kubernetes.io/metadata.name"]}
+		if peer.PodSelector != nil {
+			if len(peer.PodSelector.MatchExpressions) != 0 || len(peer.PodSelector.MatchLabels) == 0 {
+				t.Fatalf("peer %+v selects pods other than by the labels a scraper lists", peer)
+			}
+			s.PodLabels = peer.PodSelector.MatchLabels
+		}
+		out = append(out, s)
+	}
+	return out
 }
 
 // A read-only root filesystem is only usable alongside somewhere to write, so
