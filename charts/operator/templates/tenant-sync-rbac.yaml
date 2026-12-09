@@ -55,7 +55,8 @@ rules: []
 #   - a Pod, or a workload's pod template, naming a ServiceAccount the operator
 #     or Envoy Gateway owns: argocd-sync, or the gateway's <platform>-gateway
 #     outside Envoy Gateway's own chain. Pods are granted, so without the
-#     policy a tenant pod runs as either;
+#     policy a tenant pod runs as either. The tenant's own accounts,
+#     tenant-runtime and any its chart writes, are its to use;
 #   - a Secret of type kubernetes.io/service-account-token, which would hand a
 #     tenant pod a long-lived token for any ServiceAccount in the namespace;
 #   - a RoleBinding whose subjects reach outside the namespace: a User, a Group

@@ -125,7 +125,8 @@ NEVER_VERBS = {"*", "escalate", "bind", "impersonate"}
 OPERATOR_OWNED = {("", "resourcequotas"), ("", "limitranges")}
 # The External Secrets controller reads with its own role, and the catalog's
 # ClusterSecretStore admits every namespace, so any of its kinds in a tenant's
-# hands reaches secrets outside the tenant's own.
+# hands reaches secrets outside the tenant's own. Its generators sit in groups
+# under the same domain.
 EXTERNAL_SECRETS = "external-secrets.io"
 # What the namespace tier never holds: a way into another pod.
 INTO_ANOTHER_POD = {("", "pods/exec"), ("", "pods/attach"), ("", "pods/portforward"),
@@ -338,7 +339,7 @@ def left_out(group, resource, verb, denied, namespace_tier):
         return "the AppProject denies this group"
     if (group, resource) in OPERATOR_OWNED:
         return "the operator owns it"
-    if group == EXTERNAL_SECRETS:
+    if group == EXTERNAL_SECRETS or group.endswith("." + EXTERNAL_SECRETS):
         return "the External Secrets controller reads with its own role, past the tenant's secrets"
     if (group, resource) == ("apps", "daemonsets"):
         return "it places a tenant pod on every node"

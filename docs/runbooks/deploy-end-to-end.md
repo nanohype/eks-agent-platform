@@ -231,7 +231,8 @@ The order:
    - ship a `NetworkPolicy` that declares egress, or update or delete one the operator
      wrote.
 
-   Turn the switch on only once it does: the switch alone leaves these open.
+   Turn the switch on once it does. Until then the switch would close a tenant's
+   ExternalSecret read and its binding of `edit` or `admin`, but not these.
 5. In landing-zone's `cluster-bootstrap`, set Argo CD's
    `configs.cm."application.sync.impersonation.enabled"` to `"true"` and apply it.
 6. Sync a tenant's Application and a platform add-on's, and confirm both succeed. A
@@ -239,7 +240,10 @@ The order:
    fails with a forbidden error naming the kind. Widen the role with a ClusterRole
    carrying its aggregation label, as the chart's README describes, though never with
    an External Secrets kind: the External Secrets controller reads with its own role,
-   so a tenant's ExternalSecret reaches secrets that are not the tenant's.
+   so a tenant's ExternalSecret reaches secrets that are not the tenant's. A tenant
+   chart that ships an ExternalSecret reads those secrets through the Platform's
+   `spec.identity.directSecretReads` instead: its pods read them by the AWS SDK,
+   through the tenant role, from the tenant's own prefix.
 
 To back out, set it to `"false"`, and Argo CD syncs with its controller's rights again.
 

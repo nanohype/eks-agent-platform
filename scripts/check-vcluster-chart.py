@@ -37,10 +37,10 @@ WHAT IT DOES
     2. exports the operator's own values through TestExportVClusterValues, which
        calls buildVClusterValues rather than restating it;
     3. renders the chart against them, failing on a non-zero helm exit. It
-       renders for the minor of the org's EKS cluster version target, read from
-       the eval-runner image's kubectl pin, which renovate.json holds to that
-       minor. The chart's templates branch on the cluster's version (its host
-       Role grants pods/resize from 1.35), and helm's own default is the
+       renders for the minor of the org's EKS cluster version target, which
+       renovate.json states as the range it holds the eval-runner image's
+       kubectl to. The chart's templates branch on the cluster's version, so its
+       host Role's grants can differ by minor, and helm's own default is the
        Kubernetes its client was built against, which moves with helm;
     4. diffs the rendered (apiVersion, kind, name) set against
        scripts/vcluster-render-inventory.txt;
@@ -61,6 +61,7 @@ Refresh the inventory with --write after reviewing the diff.
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import pathlib
 import re
@@ -83,9 +84,17 @@ SYNC_TEMPLATE = "templates/tenant-sync-rbac.yaml"
 INVENTORY = REPO_ROOT / "scripts" / "vcluster-render-inventory.txt"
 OPERATORS = REPO_ROOT / "operators"
 SYNC_IDENTITY_GO = OPERATORS / "internal" / "controller" / "platform_sync_identity.go"
-# kubectl in this image stays on the minor of the EKS cluster version target
-# (renovate.json's rule for it), so its pin names the Kubernetes to render for.
-KUBECTL_PIN = REPO_ROOT / "packages" / "eval-runner" / "Dockerfile"
+# The org's EKS cluster version target, as this repository states it: the range
+# renovate.json holds the eval-runner image's kubectl to, naming landing-zone's
+# cluster_version default as its source. The image's own pin may sit a minor
+# either side, as kubectl's version skew allows, so the rule is read, not the pin.
+RENOVATE = REPO_ROOT / "renovate.json"
+TARGET_DEP = "kubernetes/kubernetes"
+TARGET_FILE = "packages/eval-runner/Dockerfile"
+# Long enough for a cold module cache and a slow chart repository; a hang ends
+# the job with its cause named rather than at the runner's limit.
+GO_TIMEOUT = 600
+HELM_TIMEOUT = 300
 
 # The release name and namespace the operator installs under. Both appear in
 # rendered object names, so they are part of what the inventory pins.
@@ -110,23 +119,29 @@ def pinned_chart() -> tuple[str, str]:
 
 def cluster_version() -> str:
     """The EKS cluster version target's minor, as vMAJOR.MINOR.0, from the
-    eval-runner image's kubectl pin."""
-    m = re.search(r"^ARG KUBECTL_VERSION=v(\d+)\.(\d+)\.\d+$", KUBECTL_PIN.read_text(), re.M)
+    renovate.json rule that holds the eval-runner image's kubectl to it."""
+    rules = [r for r in json.loads(RENOVATE.read_text()).get("packageRules", [])
+             if TARGET_DEP in r.get("matchDepNames", []) and TARGET_FILE in r.get("matchFileNames", [])]
+    allowed = rules[0].get("allowedVersions", "") if len(rules) == 1 else ""
+    m = re.fullmatch(r"/\^v(\d+)\\\.(\d+)\\\./", allowed)
     if not m:
-        sys.exit(f"FAIL  {KUBECTL_PIN.relative_to(REPO_ROOT)} pins no kubectl as "
-                 "ARG KUBECTL_VERSION=vMAJOR.MINOR.PATCH, so this gate cannot tell "
-                 "which Kubernetes the vcluster chart renders for")
+        sys.exit(f"FAIL  {RENOVATE.relative_to(REPO_ROOT)} holds no single rule for {TARGET_DEP} in "
+                 f"{TARGET_FILE} whose allowedVersions reads /^vMAJOR\\.MINOR\\./, so this gate "
+                 "cannot tell which Kubernetes the vcluster chart renders for")
     return f"v{m.group(1)}.{m.group(2)}.0"
 
 
 def export_values(dest: pathlib.Path) -> None:
     """Run the export seam. Its output IS buildVClusterValues' output."""
-    proc = subprocess.run(
-        ["go", "test", "./internal/controller/", "-run",
-         "TestExportVClusterValues", "-count=1"],
-        cwd=OPERATORS, capture_output=True, text=True,
-        env={**os.environ, "VCLUSTER_VALUES_OUT": str(dest)},
-    )
+    try:
+        proc = subprocess.run(
+            ["go", "test", "./internal/controller/", "-run",
+             "TestExportVClusterValues", "-count=1"],
+            cwd=OPERATORS, capture_output=True, text=True, timeout=GO_TIMEOUT,
+            env={**os.environ, "VCLUSTER_VALUES_OUT": str(dest)},
+        )
+    except subprocess.TimeoutExpired:
+        sys.exit(f"FAIL  exporting the vcluster values did not finish within {GO_TIMEOUT}s")
     if proc.returncode != 0:
         print(proc.stdout)
         sys.exit(f"FAIL  could not export vcluster values:\n{proc.stderr}")
@@ -140,12 +155,16 @@ def render(repo: str, version: str, values: pathlib.Path,
     """helm template the pinned chart for kube_version; exit non-zero if it
     rejects the values. Returns the (apiVersion, kind, name) lines and the
     rendered objects."""
-    proc = subprocess.run(
-        ["helm", "template", RELEASE, "vcluster", "--repo", repo,
-         "--version", version, "-n", NAMESPACE, "-f", str(values),
-         "--kube-version", kube_version],
-        capture_output=True, text=True,
-    )
+    try:
+        proc = subprocess.run(
+            ["helm", "template", RELEASE, "vcluster", "--repo", repo,
+             "--version", version, "-n", NAMESPACE, "-f", str(values),
+             "--kube-version", kube_version],
+            capture_output=True, text=True, timeout=HELM_TIMEOUT,
+        )
+    except subprocess.TimeoutExpired:
+        sys.exit(f"FAIL  helm did not render vcluster chart {version} from {repo} "
+                 f"within {HELM_TIMEOUT}s")
     if proc.returncode != 0:
         print(f"FAIL  vcluster chart {version} REJECTED the values the operator "
               f"emits.")
