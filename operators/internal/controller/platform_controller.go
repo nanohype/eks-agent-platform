@@ -80,6 +80,13 @@ type PlatformReconciler struct {
 	// would admit every source.
 	TenantMetricsScrapers []MetricsScraper
 
+	// APIReader reads the Platform's sync RoleBinding past the manager's cache
+	// (ensureTenantSyncIdentity), so the operator runs no cluster-wide
+	// RoleBinding informer, and a binding it has just deleted is never read back
+	// from the cache. SetupWithManager sets it to the manager's API reader when
+	// it is unset; with none set, Client is read.
+	APIReader client.Reader
+
 	// AWS — wired by main.go from operatorconfig + awsclients. May be nil
 	// in unit-test paths that exercise only k8s-side reconciliation.
 	IAM awsclients.IAM
@@ -137,6 +144,8 @@ type PlatformReconciler struct {
 // status and this one never writes it.
 // +kubebuilder:rbac:groups=governance.nanohype.dev,resources=slopolicies,verbs=get;list;watch
 // +kubebuilder:rbac:groups=rbac.authorization.k8s.io,resources=clusterroles;clusterrolebindings,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=rbac.authorization.k8s.io,resources=rolebindings,verbs=get;create;update;delete
+// +kubebuilder:rbac:groups=rbac.authorization.k8s.io,resources=clusterroles,verbs=bind,resourceNames=eks-agent-platform-tenant-sync;eks-agent-platform-tenant-sync-vcluster
 // +kubebuilder:rbac:groups="",resources=users,verbs=impersonate
 // vcluster tier: read the vcluster kubeconfig Secret + write the ArgoCD cluster-
 // registration Secret; discover the syncer-created host ServiceAccount + drain-
@@ -256,6 +265,7 @@ func (r *PlatformReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 		{"ensureTenantCiliumEgress", r.ensureTenantCiliumEgress},
 		{"ensureGatewayEgressPolicy", r.ensureGatewayEgressPolicy},
 		{"ensureGatewayCiliumEgress", r.ensureGatewayCiliumEgress},
+		{"ensureTenantSyncIdentity", r.ensureTenantSyncIdentity},
 		{"ensureAppProject", r.ensureAppProject},
 	}
 	for _, s := range steps {
@@ -652,6 +662,9 @@ func (r *PlatformReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	c := r.Concurrency
 	if c <= 0 {
 		c = 1
+	}
+	if r.APIReader == nil {
+		r.APIReader = mgr.GetAPIReader()
 	}
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&platformv1alpha1.Platform{}).

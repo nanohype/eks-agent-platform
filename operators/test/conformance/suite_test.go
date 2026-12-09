@@ -120,12 +120,14 @@ func TestMain(m *testing.M) {
 	utilruntime.Must(governancev1alpha1.AddToScheme(scheme))
 
 	testEnv = &envtest.Environment{
-		// Operator CRDs + minimal ArgoCD CRDs (Application/AppProject) so the
-		// vcluster tier's ArgoCD declarations and the AppProject destination
-		// scoping are exercised against a real API server.
+		// Operator CRDs, a minimal Argo CD Application CRD and Argo CD's own
+		// AppProject CRD, so the vcluster tier's Argo CD declarations, the
+		// AppProject's scoping and its sync identity are exercised against a
+		// real API server, the project under Argo CD's own schema.
 		CRDDirectoryPaths: []string{
 			filepath.Join("..", "..", "config", "crd", "bases"),
 			filepath.Join("testdata", "argocd-crds.yaml"),
+			filepath.Join("testdata", "argocd-appproject-crd.yaml"),
 		},
 		ErrorIfCRDPathMissing: true,
 	}

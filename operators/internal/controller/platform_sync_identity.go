@@ -1,0 +1,209 @@
+/*
+Copyright 2026 stxkxs.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+*/
+
+package controller
+
+import (
+	"context"
+	"fmt"
+
+	corev1 "k8s.io/api/core/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+
+	platformv1alpha1 "github.com/nanohype/eks-agent-platform/operators/api/platform/v1alpha1"
+)
+
+// The identity Argo CD syncs a tenant's Applications as, once sync impersonation
+// is on (application.sync.impersonation.enabled in argocd-cm). Without it a sync
+// holds the Argo CD controller's own rights, every verb on every resource, so a
+// tenant Application could bind itself any role in its namespace. With it,
+// Kubernetes' escalation check holds every Role and RoleBinding a sync writes
+// within the grants of the identity below.
+//
+// Every Platform carries it whether impersonation is on or not. Argo CD ignores
+// a project's destinationServiceAccounts while the switch is off, and once it is
+// on, by default, fails a sync that matches none, so rendering them only after
+// seeing the switch would strand every tenant until its next reconcile. The
+// switch covers every Application in the cluster, so it is turned on once every
+// Platform has reconciled under an operator that renders them and every other
+// project an Application syncs through names its own
+// (docs/runbooks/deploy-end-to-end.md).
+const (
+	// tenantSyncServiceAccount is the sync identity's ServiceAccount: in the
+	// tenant namespace on the host, and in kube-system inside a vcluster.
+	tenantSyncServiceAccount = "argocd-sync"
+
+	// tenantSyncClusterRole is what a tenant's Applications may write in its
+	// namespace. The operator chart ships it, aggregated from the ClusterRoles
+	// labelled agents.nanohype.dev/aggregate-to-tenant-sync, so the platform can
+	// widen it for a kind its tenants ship without an operator release.
+	tenantSyncClusterRole = "eks-agent-platform-tenant-sync"
+
+	// tenantSyncVClusterClusterRole is tenantSyncClusterRole and the vcluster
+	// chart's host Role, for a vcluster-tier Platform. The Platform's vcluster
+	// Application syncs through the same project into the host namespace, and
+	// Kubernetes refuses a Role that grants more than its writer holds. So on
+	// that tier any Application aimed at the host namespace holds the syncer's
+	// grants too, exec on pods among them.
+	tenantSyncVClusterClusterRole = "eks-agent-platform-tenant-sync-vcluster"
+
+	// vclusterSyncBindingName binds the sync ServiceAccount inside a vcluster.
+	vclusterSyncBindingName = "eks-agent-platform-argocd-sync"
+)
+
+// tenantSyncClusterRoleFor names the ClusterRole a Platform's sync identity is
+// bound to: the vcluster tier's adds the vcluster syncer's host rights.
+func tenantSyncClusterRoleFor(p *platformv1alpha1.Platform) string {
+	if p.Spec.Isolation == isolationVCluster {
+		return tenantSyncVClusterClusterRole
+	}
+	return tenantSyncClusterRole
+}
+
+// tenantDestinationServiceAccounts renders the AppProject's
+// destinationServiceAccounts: one entry for each destination the project allows,
+// so no destination is left without an identity once impersonation is on. A
+// vcluster destination syncs as the sync ServiceAccount inside the vcluster.
+func tenantDestinationServiceAccounts(p *platformv1alpha1.Platform, vcluster bool) []interface{} {
+	accounts := []interface{}{
+		map[string]interface{}{
+			"server":                hostClusterServer,
+			"namespace":             PlatformNamespace(p),
+			"defaultServiceAccount": tenantSyncServiceAccount,
+		},
+	}
+	if vcluster {
+		accounts = append(accounts, map[string]interface{}{
+			"server":                vclusterInClusterServer(p),
+			"namespace":             "*",
+			"defaultServiceAccount": metav1.NamespaceSystem + ":" + tenantSyncServiceAccount,
+		})
+	}
+	return accounts
+}
+
+// ensureTenantSyncIdentity writes the Platform's sync ServiceAccount and binds it
+// to its tier's ClusterRole in the tenant namespace. The binding is read past the
+// manager's cache (directReads), so the operator holds no informer over every
+// RoleBinding in the cluster, and a binding ensureSyncBinding has just deleted is
+// never read back from it.
+func (r *PlatformReconciler) ensureTenantSyncIdentity(ctx context.Context, p *platformv1alpha1.Platform) error {
+	ns := PlatformNamespace(p)
+	sa := &corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: tenantSyncServiceAccount, Namespace: ns}}
+	if _, err := controllerutil.CreateOrUpdate(ctx, r.Client, sa, func() error {
+		sa.Labels = r.labelsForPlatform(p)
+		return nil
+	}); err != nil {
+		return fmt.Errorf("ensure sync ServiceAccount: %w", err)
+	}
+
+	ref := rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: tenantSyncClusterRoleFor(p)}
+	if err := ensureSyncBinding(ctx, r.directReads(),
+		func() *rbacv1.RoleBinding {
+			return &rbacv1.RoleBinding{ObjectMeta: metav1.ObjectMeta{Name: tenantSyncServiceAccount, Namespace: ns}}
+		},
+		func(b *rbacv1.RoleBinding) *rbacv1.RoleRef { return &b.RoleRef },
+		ref,
+		func(b *rbacv1.RoleBinding) {
+			b.Labels = r.labelsForPlatform(p)
+			b.Subjects = []rbacv1.Subject{{Kind: rbacv1.ServiceAccountKind, Name: tenantSyncServiceAccount, Namespace: ns}}
+		},
+	); err != nil {
+		return fmt.Errorf("ensure sync RoleBinding: %w", err)
+	}
+	return nil
+}
+
+// ensureVClusterSyncIdentity writes, inside the virtual cluster, the identity
+// Argo CD syncs the tenant's Applications into it as: a ServiceAccount in
+// kube-system bound to cluster-admin, the rights the vcluster's own kubeconfig
+// gives Argo CD there. The tier gives the tenant an API server of its own, and
+// what impersonation narrows is the host. Writes go through the vcluster client,
+// which reads the vcluster's API server directly, never the host client.
+func (r *PlatformReconciler) ensureVClusterSyncIdentity(ctx context.Context, vc client.Client, p *platformv1alpha1.Platform) error {
+	sa := &corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: tenantSyncServiceAccount, Namespace: metav1.NamespaceSystem}}
+	if _, err := controllerutil.CreateOrUpdate(ctx, vc, sa, func() error {
+		sa.Labels = r.labelsForPlatform(p)
+		return nil
+	}); err != nil {
+		return fmt.Errorf("ensure vcluster-internal sync ServiceAccount: %w", err)
+	}
+	ref := rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: "cluster-admin"}
+	if err := ensureSyncBinding(ctx, vc,
+		func() *rbacv1.ClusterRoleBinding {
+			return &rbacv1.ClusterRoleBinding{ObjectMeta: metav1.ObjectMeta{Name: vclusterSyncBindingName}}
+		},
+		func(b *rbacv1.ClusterRoleBinding) *rbacv1.RoleRef { return &b.RoleRef },
+		ref,
+		func(b *rbacv1.ClusterRoleBinding) {
+			b.Labels = r.labelsForPlatform(p)
+			b.Subjects = []rbacv1.Subject{{Kind: rbacv1.ServiceAccountKind, Name: tenantSyncServiceAccount, Namespace: metav1.NamespaceSystem}}
+		},
+	); err != nil {
+		return fmt.Errorf("ensure vcluster-internal sync ClusterRoleBinding: %w", err)
+	}
+	return nil
+}
+
+// ensureSyncBinding writes the binding newBinding names, bound to ref and filled
+// by fill. A binding's roleRef cannot change once written, and the tenant's own
+// syncs can rewrite the bindings in its namespace and in its vcluster, so a live
+// binding under that name bound to any other role, whoever wrote it, is deleted
+// and written again. Without that, one rewrite would fail this step on every
+// pass, and every reconcile step after it. The replaced binding loses its
+// finalizers first, so its delete completes before the write. c must read past
+// any cache, or the write could find the deleted binding still there.
+func ensureSyncBinding[B client.Object](ctx context.Context, c client.Client, newBinding func() B, roleRef func(B) *rbacv1.RoleRef, ref rbacv1.RoleRef, fill func(B)) error {
+	live := newBinding()
+	switch err := c.Get(ctx, client.ObjectKeyFromObject(live), live); {
+	case apierrors.IsNotFound(err):
+	case err != nil:
+		return fmt.Errorf("read it: %w", err)
+	case *roleRef(live) != ref:
+		bound := *roleRef(live)
+		if len(live.GetFinalizers()) > 0 {
+			live.SetFinalizers(nil)
+			if err := c.Update(ctx, live); client.IgnoreNotFound(err) != nil {
+				return fmt.Errorf("clear the finalizers of the one bound to %s %s: %w", bound.Kind, bound.Name, err)
+			}
+		}
+		if err := c.Delete(ctx, live); client.IgnoreNotFound(err) != nil {
+			return fmt.Errorf("delete the one bound to %s %s: %w", bound.Kind, bound.Name, err)
+		}
+	}
+	want := newBinding()
+	_, err := controllerutil.CreateOrUpdate(ctx, c, want, func() error {
+		*roleRef(want) = ref
+		fill(want)
+		return nil
+	})
+	return err
+}
+
+// directReads is Client with its Get read through APIReader, past the manager's
+// cache. With no APIReader set, as in unit tests that build the reconciler
+// directly, it is Client.
+func (r *PlatformReconciler) directReads() client.Client {
+	if r.APIReader == nil {
+		return r.Client
+	}
+	return directGets{Client: r.Client, reader: r.APIReader}
+}
+
+// directGets is a client whose Get reads through reader. Every other call,
+// writes included, goes through the embedded client.
+type directGets struct {
+	client.Client
+	reader client.Reader
+}
+
+func (d directGets) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	return d.reader.Get(ctx, key, obj, opts...)
+}

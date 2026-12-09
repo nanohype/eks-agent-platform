@@ -24,6 +24,10 @@ Two workload-isolation tiers, dialed per Platform by `spec.isolation` and immuta
 ### Identity
 
 - No long-lived credentials anywhere. Tenant pods get credentials from the EKS Pod Identity agent; the operator itself runs with an IRSA role, scoped to the tenant IAM path + Bedrock policy attach/detach. It makes no KMS API call at all — the tenant's key access is an IAM policy the operator writes, not a grant it issues.
+- A tenant's Argo CD Applications sync as their Platform's `argocd-sync` ServiceAccount once Argo CD's sync impersonation is on, bound to what a tenant chart may write (`charts/operator/README.md`, "Tenant sync identity"). Kubernetes' escalation check then holds every Role and RoleBinding a tenant ships within those grants, so a tenant cannot bind itself more of its namespace than they allow.
+  - On the namespace tier those grants hold no way into another pod: no exec, attach, port-forward or Pod update.
+  - On the vcluster tier they add the vcluster chart's host Role, exec on pods among them, because the operator's vcluster Application syncs through the same project. An Application aimed at the host namespace on that tier holds those grants.
+  - A tenant whose Applications sync through a shared project, as the default ApplicationSet path does through landing-zone's `platform`, holds what that project names for its namespace (`docs/runbooks/deploy-end-to-end.md`, B2b).
 - Tool credentials projected into agent pods via External Secrets Operator (already in `eks-gitops`), backed by AWS Secrets Manager. Tools run in the agent's own process, so a tool's credential is scoped to the agent that uses it rather than to a shared tool server.
 
 ### Encryption

@@ -278,7 +278,7 @@ func (r *PlatformReconciler) ensureVClusterApplication(ctx context.Context, p *p
 			},
 			"destination": map[string]interface{}{
 				"namespace": PlatformNamespace(p),
-				"server":    "https://kubernetes.default.svc",
+				"server":    hostClusterServer,
 			},
 			"syncPolicy": map[string]interface{}{
 				"automated": map[string]interface{}{
@@ -538,10 +538,11 @@ func (r *PlatformReconciler) ensureVClusterAPIAccess(ctx context.Context, p *pla
 }
 
 // ensureVClusterInternalBootstrap creates, inside the virtual cluster, the tenant
-// workload namespace and the tenant-runtime ServiceAccount. The SA is what
-// vcluster's syncer copies down to the host under a translated name — the whole
-// reason SA sync is enabled. Writes go through the vcluster client, never the
-// host client.
+// workload namespace and the tenant-runtime ServiceAccount, and the identity
+// Argo CD syncs the tenant's Applications into the vcluster as. The tenant SA is
+// what vcluster's syncer copies down to the host under a translated name — the
+// whole reason SA sync is enabled. Writes go through the vcluster client, never
+// the host client.
 func (r *PlatformReconciler) ensureVClusterInternalBootstrap(ctx context.Context, vc client.Client, p *platformv1alpha1.Platform) error {
 	ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: PlatformNamespace(p)}}
 	if _, err := controllerutil.CreateOrUpdate(ctx, vc, ns, func() error {
@@ -558,7 +559,7 @@ func (r *PlatformReconciler) ensureVClusterInternalBootstrap(ctx context.Context
 	if err := ensureTenantServiceAccount(ctx, vc, p); err != nil {
 		return fmt.Errorf("ensure vcluster-internal tenant ServiceAccount: %w", err)
 	}
-	return nil
+	return r.ensureVClusterSyncIdentity(ctx, vc, p)
 }
 
 // discoverSyncedHostSA finds the host ServiceAccount vcluster's syncer minted for

@@ -70,13 +70,32 @@ DOES NOT HOLD: a ClusterRole bound to the operator under a name carrying no
 the role from the binding graph — which ServiceAccount the Deployment runs as,
 and which roles are bound to it — rather than from a name.
 
-Compares at (apiGroup, resource, verb) granularity rather than per-rule, because
-the two files legitimately group resources differently — only the effective
-permission set has to match.
+Compares at (apiGroup, resource, verb, resourceName) granularity rather than
+per-rule, because the two files legitimately group resources differently — only
+the effective permission set has to match. A rule naming no resourceNames grants
+every name, so a chart rule that drops a marker's resourceNames is an extra grant
+the record must account for, and one naming fewer than the marker is a missing
+one. Without the name, `bind` on two ClusterRoles and `bind` on every ClusterRole,
+cluster-admin included, read as the same grant.
+
+THE TENANT SYNC ROLES
+
+templates/tenant-sync-rbac.yaml ships what each Platform's Argo CD sync identity
+holds, and says what it leaves out. Each tier's grants are read the way the
+cluster will read them: every rendered ClusterRole the aggregated role the
+operator binds selects (the two names platform_sync_identity.go declares). A role
+labelled into the namespace tier is then caught the same way as a widened base
+role. Neither tier may hold escalate, bind, impersonate, a wildcard, a group the
+AppProject denies (read from tenantDeniedNamespacedKinds), ResourceQuota,
+LimitRange or DaemonSets. The namespace tier also may not reach into another pod:
+no exec, attach, port-forward or ephemeral containers, and no Pod update or
+patch, which could replace a pod's image. The vcluster tier's exact grants are
+scripts/check-vcluster-chart.py's to hold.
 
 Exits non-zero and names every uncovered permission.
 """
 import argparse
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -94,6 +113,19 @@ GENERATED = ROOT / "operators" / "config" / "rbac" / "role.yaml"
 CHART_DIR = ROOT / "charts" / "operator"
 CHART = CHART_DIR / "templates" / "rbac.yaml"
 VALUES = CHART_DIR / "values.yaml"
+CONTROLLER = ROOT / "operators" / "internal" / "controller"
+SYNC_IDENTITY_GO = CONTROLLER / "platform_sync_identity.go"
+RECONCILE_GO = CONTROLLER / "platform_reconcile.go"
+
+# A rule that names no resourceNames grants every name of its resources.
+ANY_NAME = "*"
+
+# What a tenant's sync identity never holds, in either tier.
+NEVER_VERBS = {"*", "escalate", "bind", "impersonate"}
+OPERATOR_OWNED = {("", "resourcequotas"), ("", "limitranges")}
+# What the namespace tier never holds: a way into another pod.
+INTO_ANOTHER_POD = {("", "pods/exec"), ("", "pods/attach"), ("", "pods/portforward"),
+                    ("", "pods/ephemeralcontainers")}
 
 
 # Grants the rendered manager ClusterRole carries that no kubebuilder marker
@@ -184,15 +216,27 @@ def recorded_verbs(group, resource):
     return set(entry[0].split()) if entry else set()
 
 
-def triples(rules):
-    """Expand rules to the set of (group, resource, verb) they actually permit."""
+def grants(rules):
+    """Expand rules to the set of (group, resource, verb, name) they permit. A rule
+    naming no resourceNames permits every name, recorded as ANY_NAME."""
     out = set()
     for rule in rules or []:
+        names = rule.get("resourceNames") or [ANY_NAME]
         for group in rule.get("apiGroups", []):
             for resource in rule.get("resources", []):
                 for verb in rule.get("verbs", []):
-                    out.add((group, resource, verb))
+                    for name in names:
+                        out.add((group, resource, verb, name))
     return out
+
+
+def covered(grant, held):
+    """Whether held permits grant: on the same name, or on every name."""
+    return grant in held or (*grant[:3], ANY_NAME) in held
+
+
+def named(name):
+    return "" if name == ANY_NAME else f" (resourceNames {name})"
 
 
 def boolean_settings():
@@ -210,6 +254,17 @@ def boolean_settings():
     return sorted(found)
 
 
+def render_docs(overrides):
+    """helm template the operator chart and return every object it renders."""
+    argv = ["helm", "template", "rbac-check", str(CHART_DIR)]
+    for path, value in overrides:
+        argv += ["--set", f"{path}={str(value).lower()}"]
+    out = subprocess.run(argv, capture_output=True, text=True, timeout=180)
+    if out.returncode != 0:
+        sys.exit(f"helm template failed, so there is no rendered role to read:\n{out.stderr.strip()}")
+    return [doc for doc in yaml.safe_load_all(out.stdout) if doc]
+
+
 def render(overrides):
     """helm template the operator chart and return the manager ClusterRole's rules.
 
@@ -219,16 +274,10 @@ def render(overrides):
     sorts ahead of the real role is read in its place, which reports the real
     role's whole permission set as missing.
     """
-    argv = ["helm", "template", "rbac-check", str(CHART_DIR)]
-    for path, value in overrides:
-        argv += ["--set", f"{path}={str(value).lower()}"]
-    where = " ".join(argv[4:]) or "the chart defaults"
-    out = subprocess.run(argv, capture_output=True, text=True, timeout=180)
-    if out.returncode != 0:
-        sys.exit(f"helm template failed, so there is no rendered role to read:\n{out.stderr.strip()}")
+    where = " ".join(f"--set {path}={str(value).lower()}" for path, value in overrides) or "the chart defaults"
     matches = [
-        doc for doc in yaml.safe_load_all(out.stdout)
-        if doc and doc.get("kind") == "ClusterRole" and "manager" in str(doc["metadata"]["name"])
+        doc for doc in render_docs(overrides)
+        if doc.get("kind") == "ClusterRole" and "manager" in str(doc["metadata"]["name"])
     ]
     if len(matches) != 1:
         named = ", ".join(sorted(str(doc["metadata"]["name"]) for doc in matches)) or "none"
@@ -237,6 +286,80 @@ def render(overrides):
             f"compares one: {named}. Rendered with {where}."
         )
     return matches[0].get("rules", [])
+
+
+def go_constant(name):
+    """A string constant platform_sync_identity.go declares."""
+    m = re.search(rf'^\s*{name}\s*=\s*"([^"]+)"', SYNC_IDENTITY_GO.read_text(), re.M)
+    if not m:
+        sys.exit(f"{SYNC_IDENTITY_GO.relative_to(ROOT)} declares no {name}, so the tenant sync roles "
+                 "cannot be found")
+    return m.group(1)
+
+
+def denied_groups():
+    """The API groups tenantDeniedNamespacedKinds has the AppProject deny."""
+    m = re.search(r"^func tenantDeniedNamespacedKinds\(\) \[\]interface\{\} \{\n(.*?)^\}",
+                  RECONCILE_GO.read_text(), re.M | re.S)
+    groups = set(re.findall(r'"group":\s*"([^"]+)"', m.group(1))) if m else set()
+    if not groups:
+        sys.exit(f"{RECONCILE_GO.relative_to(ROOT)}: tenantDeniedNamespacedKinds names no group, so the "
+                 "tenant sync roles cannot be held out of the denied ones")
+    return groups
+
+
+def tier_grants(roles, name):
+    """What the aggregated ClusterRole `name` holds: the rules of every rendered
+    ClusterRole its aggregationRule selects. None when the render lacks it."""
+    role = roles.get(name)
+    if role is None:
+        return None
+    selectors = [s.get("matchLabels") or {} for s in
+                 (role.get("aggregationRule") or {}).get("clusterRoleSelectors", [])]
+    held = set()
+    for other in roles.values():
+        labels = other["metadata"].get("labels") or {}
+        if any(sel and all(labels.get(k) == v for k, v in sel.items()) for sel in selectors):
+            held |= grants(other.get("rules"))
+    return held
+
+
+def left_out(group, resource, verb, denied, namespace_tier):
+    """Why a tier's grant is one tenant-sync-rbac.yaml leaves out, or None."""
+    if verb in NEVER_VERBS:
+        return f"{verb} lets a sync grant or act past the role"
+    if "*" in (group, resource):
+        return "a wildcard grants kinds the role does not list"
+    if group in denied:
+        return "the AppProject denies this group"
+    if (group, resource) in OPERATOR_OWNED:
+        return "the operator owns it"
+    if (group, resource) == ("apps", "daemonsets"):
+        return "it places a tenant pod on every node"
+    if namespace_tier and (group, resource) in INTO_ANOTHER_POD:
+        return "it reaches into another pod"
+    if namespace_tier and (group, resource) == ("", "pods") and verb in ("update", "patch"):
+        return "it can replace another pod's image"
+    return None
+
+
+def tenant_sync_violations(docs):
+    """Each grant a tenant sync tier holds that tenant-sync-rbac.yaml leaves out."""
+    roles = {doc["metadata"]["name"]: doc for doc in docs if doc.get("kind") == "ClusterRole"}
+    denied = denied_groups()
+    found = []
+    for tier, constant, namespace_tier in (("namespace", "tenantSyncClusterRole", True),
+                                           ("vcluster", "tenantSyncVClusterClusterRole", False)):
+        name = go_constant(constant)
+        held = tier_grants(roles, name)
+        if not held:
+            found.append(f"the {tier} tier's {name} is not rendered, or selects no rules")
+            continue
+        for group, resource, verb, rname in sorted(held):
+            why = left_out(group, resource, verb, denied, namespace_tier)
+            if why:
+                found.append(f"the {tier} tier's {name}: {group or '(core)'} {resource} {verb}{named(rname)}: {why}")
+    return found
 
 
 def render_matrix():
@@ -252,33 +375,33 @@ def main():
         if not p.exists():
             sys.exit(f"missing: {p}")
 
-    generated = triples(yaml.safe_load(GENERATED.read_text()).get("rules"))
-    rendered = {label: triples(render(overrides)) for label, overrides in render_matrix()}
-    every_render = set.intersection(*rendered.values())
+    generated = grants(yaml.safe_load(GENERATED.read_text()).get("rules"))
+    rendered = {label: grants(render(overrides)) for label, overrides in render_matrix()}
     any_render = set.union(*rendered.values())
 
-    missing = sorted(generated - every_render)
+    missing = sorted(g for g in generated if not all(covered(g, carried) for carried in rendered.values()))
     if missing:
         print(f"✗ the chart's manager ClusterRole is missing {len(missing)} permission(s)")
         print("  that controller-gen generates from the kubebuilder markers:\n")
-        for group, resource, verb in missing:
-            absent = [label for label, carried in rendered.items() if (group, resource, verb) not in carried]
-            print(f"    {group or '(core)':32} {resource:28} {verb}")
+        for grant in missing:
+            group, resource, verb, name = grant
+            absent = [label for label, carried in rendered.items() if not covered(grant, carried)]
+            print(f"    {group or '(core)':32} {resource:28} {verb}{named(name)}")
             print(f"      absent under: {', '.join(absent)}")
         print("\n  The operator will fail at runtime on exactly these. Add them to")
         print(f"  {CHART.relative_to(ROOT)} — a kubebuilder marker is a promise the chart has to keep,")
         print("  in every cluster the chart can render, not in some of them.")
         return 1
 
-    unmarked = sorted(any_render - generated)
+    unmarked = sorted(g for g in any_render if not covered(g, generated))
     unaccounted = [t for t in unmarked if t[2] not in recorded_verbs(t[0], t[1])]
     if unaccounted:
         print(f"✗ the chart's manager ClusterRole carries {len(unaccounted)} grant(s) that no")
         print("  kubebuilder marker generates and nothing accounts for:\n")
-        for group, resource, verb in unaccounted:
+        for group, resource, verb, name in unaccounted:
             known = recorded_verbs(group, resource)
             note = f"(recorded for {'/'.join(sorted(known))}, not {verb})" if known else ""
-            print(f"    {group or '(core)':32} {resource:28} {verb:12} {note}")
+            print(f"    {group or '(core)':32} {resource:28} {verb:12}{named(name)} {note}")
         print("\n  A grant the code does not ask for is one nobody can remove safely later,")
         print("  because nothing records why it is there. Either declare it with a marker")
         print("  beside the code that needs it, or record it in UNMARKED_GRANTS with the")
@@ -286,7 +409,7 @@ def main():
         return 1
 
     carried = {}
-    for group, resource, verb in unmarked:
+    for group, resource, verb, _ in unmarked:
         carried.setdefault((group, resource), set()).add(verb)
     stale = sorted(
         (group, resource, verb)
@@ -301,8 +424,19 @@ def main():
         print("  record of a grant nothing carries.")
         return 1
 
+    left = tenant_sync_violations(render_docs([]))
+    if left:
+        print(f"✗ the tenant sync roles hold {len(left)} grant(s) that templates/tenant-sync-rbac.yaml")
+        print("  leaves out:\n")
+        for line in left:
+            print(f"    {line}")
+        print("\n  Each Platform's Argo CD syncs run as these once impersonation is on, and every Role")
+        print("  a tenant ships is held within them. Remove the grant, or the label that selects it.")
+        return 1
+
     print(f"✓ chart covers all {len(generated)} generated permissions in every one of "
-          f"{len(rendered)} render(s), and all {len(unmarked)} unmarked grant(s) are accounted for")
+          f"{len(rendered)} render(s), all {len(unmarked)} unmarked grant(s) are accounted for, "
+          "and the tenant sync roles hold nothing they leave out")
     return 0
 
 

@@ -119,14 +119,30 @@ rules:
   # `escalate` verb, which would let it mint a ClusterRole carrying ANY permission —
   # a blank cheque. Holding `impersonate` lets it grant only a SUBSET of what it
   # holds, and the controller only ever writes resourceNames=<the named operators>,
-  # never `impersonate *`. Binding needs no `bind` verb for the same reason: the
-  # operator holds a superset of the role it binds.
+  # never `impersonate *`. Binding those roles needs no `bind` verb for the same
+  # reason: the operator holds a superset of each role it binds. The tenant-sync
+  # roles below are the exception.
   - apiGroups: [""]
     resources: ["users"]
     verbs: ["impersonate"]
   - apiGroups: ["rbac.authorization.k8s.io"]
     resources: ["clusterroles", "clusterrolebindings"]
     verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  # Each Platform's Argo CD sync identity is a RoleBinding in its namespace to
+  # one of the two tenant-sync ClusterRoles (tenant-sync-rbac.yaml). The operator
+  # reads it past its cache and replaces it when it is bound elsewhere, so it
+  # neither lists, watches nor patches RoleBindings.
+  - apiGroups: ["rbac.authorization.k8s.io"]
+    resources: ["rolebindings"]
+    verbs: ["get", "create", "update", "delete"]
+  # Binding a role takes its grants or bind on it. The operator does not hold the
+  # tenant-sync roles' grants, so it holds bind on those two names alone. With
+  # clusterrolebindings above, that bind reaches every namespace and the cluster
+  # scope as well (ADR 0003, "What full operator compromise gets you").
+  - apiGroups: ["rbac.authorization.k8s.io"]
+    resources: ["clusterroles"]
+    resourceNames: ["eks-agent-platform-tenant-sync", "eks-agent-platform-tenant-sync-vcluster"]
+    verbs: ["bind"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
