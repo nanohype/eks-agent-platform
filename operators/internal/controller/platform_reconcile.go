@@ -416,6 +416,17 @@ func (r *PlatformReconciler) ensureTenantIngressPolicy(ctx context.Context, p *p
 // applications to prefer it. Widening the tenant list instead would hand every
 // pod a direct path to Bedrock.
 //
+// The selector is the three labels Envoy Gateway puts on its proxy pods, and any
+// pod in the namespace can carry labels. So the policy selects the gateway alone
+// only while an admission policy holds those labels to Envoy Gateway's own
+// chain, on create and on update, in an object's labels and in its pod template:
+// in a tenant namespace, a Deployment carrying them only from Envoy Gateway's
+// ServiceAccount, a ReplicaSet only from the deployment controller, and a Pod
+// only from the ReplicaSet controller. Without one, a pod a tenant ships wearing
+// them takes this policy's TCP 443, and with the tenant's role a direct path to
+// Bedrock past the gateway's guardrail and rate limits. ADR 0003 tracks that
+// policy.
+//
 // Emitted on non-cilium clusters only; ensureGatewayCiliumEgress is the twin.
 func (r *PlatformReconciler) ensureGatewayEgressPolicy(ctx context.Context, p *platformv1alpha1.Platform) error {
 	if r.NetworkEngine == NetworkEngineCilium {
