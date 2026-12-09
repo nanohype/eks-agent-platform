@@ -53,6 +53,51 @@ kubectl -n "$NS" get serviceaccount -l vcluster.loft.sh/managed-by=vcluster
 
 Once the vcluster control plane is healthy and the tenant SA has re-synced to the host, the operator's next Platform reconcile flips `VClusterReady=True` and rebinds Pod Identity; queued workload reconciles drain on their backoff. The alert, once eks-gitops defines it, resolves when the condition is no longer False.
 
+## Teardown held
+
+A deleted vcluster-tier `Platform` that stays, its finalizer held, is waiting on one of
+the teardown's two gates (ADR 0008, Teardown). The operator retries every 10 seconds
+and logs which gate held it:
+
+- `host objects labelled vcluster.loft.sh/managed-by=vcluster still present in <ns>`:
+  what the syncer created on the host has not gone yet.
+- `Argo CD is still uninstalling the vcluster Application argocd/<name>-vcluster`: Argo
+  CD's resources finalizer holds the Application until the release is uninstalled.
+
+```bash
+kubectl -n eks-agent-platform logs -l app.kubernetes.io/name=operator --tail=500 \
+  | grep "vcluster teardown in progress"
+# What lingers on the host
+kubectl -n "$NS" get all,serviceaccount,secret,configmap -l vcluster.loft.sh/managed-by=vcluster
+# The Application: deleting, held by Argo CD's finalizer, and Argo CD's reason
+kubectl -n argocd get application <name>-vcluster \
+  -o jsonpath='{.metadata.deletionTimestamp} {.metadata.finalizers}{"\n"}{range .status.conditions[*]}{.type}: {.message}{"\n"}{end}'
+# The project Argo CD uninstalls through, the identity it names, and that identity's binding
+kubectl -n argocd get appproject "$NS-vcluster" -o jsonpath='{.spec.destinationServiceAccounts}{"\n"}'
+kubectl -n "$NS" get rolebinding argocd-vcluster-sync -o jsonpath='{.roleRef.name} {.subjects}{"\n"}'
+```
+
+1. **Argo CD is not running.** Nothing finalizes the Application, and nothing updates its
+   conditions. Restore Argo CD's application controller (eks-gitops); the teardown
+   resumes on its own.
+2. **A `DeletionError` condition.** Argo CD tried to uninstall and was refused. Every
+   teardown pass writes the vcluster Application's identity, `argocd-vcluster-sync`, and
+   its binding again before it deletes the Application, so a refusal that persists has
+   another cause; its message names it. If the vcluster project (`$NS-vcluster`) is
+   gone, Argo CD cannot finalize the Application, and the operator does not write the
+   project during teardown: delete the objects the Application lists
+   (`kubectl -n argocd get application <name>-vcluster -o jsonpath='{range .status.resources[*]}{.kind}/{.name}{"\n"}{end}'`)
+   from `$NS` by hand, confirm none remain, then remove the Application's finalizer
+   (`kubectl -n argocd patch application <name>-vcluster --type json -p '[{"op":"remove","path":"/metadata/finalizers"}]'`).
+3. **Host objects linger.** The chart makes the vcluster's Service the owner of each
+   object its syncer creates, so the garbage collector removes them with it. One that
+   outlives the Service carries no reference to it: confirm the label, then delete it
+   by hand.
+
+Never remove the `Platform`'s own finalizer to unstick it: the host cleanup after the
+gates deletes the namespace, the IAM role and the Pod Identity associations, and a
+dropped finalizer leaves them behind.
+
 ## Postmortem
 
 Required if any tenant's fleet was unable to serve for > 30 minutes. Capture:

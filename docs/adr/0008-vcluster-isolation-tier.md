@@ -139,10 +139,11 @@ The Application's source is the `vcluster` chart from `https://charts.loft.sh`
 resolved chart version (see Version). Its `spec.source.helm.valuesObject` carries the
 per-Platform `vcluster.yaml` this ADR specifies (single-namespace mode, service-
 account sync on, the syncer's host RBAC left namespace-scoped). Its destination is
-`tenants-<platform>`; its `project` is the Platform's `AppProject`. The chart's
-`spec.source.repoURL` must be added to the `AppProject.sourceRepos` allow-list
-alongside the existing `github.com/nanohype/*` and
-`oci://ghcr.io/nanohype/eks-agent-platform/charts/*` entries.
+`tenants-<platform>`; its `project` is one of its own, `tenants-<platform>-vcluster`,
+the only project that admits the chart's `spec.source.repoURL`. The Platform's
+`AppProject` keeps its `github.com/nanohype/*` and
+`oci://ghcr.io/nanohype/eks-agent-platform/charts/*` entries and admits neither the
+chart's repository nor the kinds only the chart needs.
 
 **ArgoCD is a hard prerequisite for this tier.** The host-tier `ensureAppProject`
 tolerates ArgoCD being absent (`isNoKindMatch` → skip,
@@ -382,15 +383,17 @@ Once Argo CD's sync impersonation is on, a sync into the vcluster runs as
 vcluster's `cluster-admin`, the rights the vcluster's kubeconfig gives Argo CD there.
 The host side narrows instead. The vcluster Application syncs into `tenants-<platform>`
 through an Argo CD project of its own, admitting the vcluster chart's repository alone,
-as `argocd-vcluster-sync`, bound to `eks-agent-platform-vcluster-sync`: the chart's
-objects, and its host Role's grants so that Kubernetes admits that Role.
+as `argocd-vcluster-sync`, bound to `eks-agent-platform-vcluster-sync`: the verbs a
+sync sends on the chart's objects, and its host Role's grants so that Kubernetes admits
+that Role.
 `scripts/check-vcluster-chart.py` holds the role to exactly the chart's render. A
 tenant's Applications go through the Platform's project as `argocd-sync`, bound to the
 same grants as on the namespace tier, which hold no exec on pods. The host namespace
-still holds the chart's `vc-vcluster` ServiceAccount, bound to its Role's exec on pods,
-and those grants create pods there: a tenant Application can run one under that
-account until eks-gitops' admission policy refuses a pod under any account but the
-namespace's tenant runtime one (ADR 0003).
+still holds two accounts bound to exec on pods, the chart's `vc-vcluster` and the
+vcluster Application's own `argocd-vcluster-sync`, and those grants create pods there:
+a tenant Application can run one under either account until eks-gitops' admission
+policy refuses a pod under any account but the namespace's tenant runtime one
+(ADR 0003).
 
 Note the deliberate split, which mirrors the host tier exactly:
 
@@ -447,7 +450,7 @@ it.**
   Application can still run a pod there, outside the virtual cluster. The
   `vcluster-control-plane` policy admits pods carrying the control plane's labels to
   the host API server, and nothing holds those labels to the vcluster's own
-  StatefulSet yet (ADR 0003).
+  StatefulSet (ADR 0003).
 - **This ADR is the source of truth for the tier's isolation claim.** `SECURITY.md`
   and `docs/architecture/tenant-isolation-tiers.md` state API-server-level isolation
   because this section decides it; a change here moves them. Kernel-level isolation
@@ -519,8 +522,11 @@ The existing discipline — add the finalizer **before** any provisioning
    (`resources-finalizer.argocd.argoproj.io`), so Argo CD uninstalls the Helm release
    before the Application goes: the control-plane StatefulSet, the syncer, and the
    release's Services and RBAC. It does so through the vcluster Application's project,
-   as that project's identity. Without the finalizer, Argo CD deletes the Application
-   and leaves the release running. The **synced host objects** (pods, services, the
+   and once sync impersonation is on as the identity that project names. The operator
+   writes that identity again first, in case a sync or a hand removed its binding,
+   unless the tenant namespace is gone or terminating and takes the release with it.
+   Without the finalizer, Argo CD deletes the Application and leaves the release
+   running. The **synced host objects** (pods, services, the
    synced `tenant-runtime` SA) are not the release's: the chart makes the vcluster's
    Service their owner (`experimental.syncSettings.setOwner`, on by default, and the
    operator leaves it on), so the garbage collector removes them along with it.
@@ -547,7 +553,8 @@ both pass, the finalizer holds and the operator retries every 10 seconds, loggin
 gate held it — otherwise a deleted Platform orphans a running virtual cluster (cost and
 a live credential path) or leaves synced pods, a synced SA, and its Pod Identity
 association behind. If Argo CD cannot finish the uninstall, the Application stays, its
-status conditions say why, and the teardown holds with it. Each other step tolerates
+status conditions say why while Argo CD runs, and the teardown holds with it;
+`docs/runbooks/vcluster-down.md` covers a held teardown. Each other step tolerates
 NotFound/NoKindMatch so finalizer re-runs are safe, matching the existing cleanup
 helpers; the gates read a missing Argo CD as nothing left to wait for.
 

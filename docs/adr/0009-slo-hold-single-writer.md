@@ -58,7 +58,9 @@ re-deriving it. The comparison is strictly greater-than.
 **The hold is a deny `syncWindow` on the tenant's `AppProject`, authored by the
 Platform reconciler.** The SLO reconciler decides and records `HoldEngagedAt`; the
 Platform reconciler renders the window from that state, keeping the AppProject
-single-writer. A watch on `SLOPolicy` makes the decision reach the writer without
+single-writer. The window holds the Applications in that project, the tenant's. On the
+vcluster tier the operator's vcluster Application syncs through a project of its own,
+which carries no window, so a hold leaves the virtual cluster's own install syncing. A watch on `SLOPolicy` makes the decision reach the writer without
 waiting for a resync.
 
 **The event is the routing and audit path, not the action path.** `BurnRateBreach`

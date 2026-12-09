@@ -16,7 +16,10 @@ a page-tier burn — both windows of a pair over their factor — does three thi
    kill-switch EventBridge bus, which pages via the critical SNS topic,
 2. sets `status.holdEngagedAt` on the SLOPolicy,
 3. leads the Platform reconciler to render a deny `syncWindow` onto the tenant's ArgoCD
-   `AppProject`, which stops auto-sync for every Application in that project.
+   `AppProject`, which stops auto-sync for every Application in that project. On the
+   vcluster tier that leaves out the operator's own vcluster Application, which syncs
+   through its own project, `tenants-<platform>-vcluster`, and keeps syncing through a
+   hold.
 
 `manualSync` stays open. **A held tenant can still deploy by hand** — the hold stops
 automation from advancing a burning rollout, not a human from fixing it.
