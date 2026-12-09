@@ -13,6 +13,38 @@ import (
 	"github.com/prometheus/client_golang/prometheus/testutil"
 )
 
+// Every reason is exported at zero before any read is counted, so a rule's
+// increase() sees the first one. Read from a fresh counter, built the way the
+// registered one is, and through what it exports: WithLabelValues would create
+// the series it reads, and the package's other tests count reads on the
+// registered one.
+func TestBaselineGuardrailUnreadableTotalExportsEveryReasonAtZero(t *testing.T) {
+	reg := prometheus.NewPedanticRegistry()
+	reg.MustRegister(newBaselineGuardrailUnreadableTotal())
+	families, err := reg.Gather()
+	if err != nil {
+		t.Fatalf("gather: %v", err)
+	}
+	exported := map[string]float64{}
+	for _, family := range families {
+		for _, series := range family.GetMetric() {
+			for _, label := range series.GetLabel() {
+				if label.GetName() == "reason" {
+					exported[label.GetValue()] = series.GetCounter().GetValue()
+				}
+			}
+		}
+	}
+	if len(exported) != len(baselineUnreadableReasons) {
+		t.Errorf("the counter exports reasons %v before any read, want each of %v", exported, baselineUnreadableReasons)
+	}
+	for _, reason := range baselineUnreadableReasons {
+		if value, ok := exported[reason]; !ok || value != 0 {
+			t.Errorf("reason %q exports %v (present: %v) before any read, want 0", reason, value, ok)
+		}
+	}
+}
+
 // TestForgetPlatformSeries: a deleted Platform leaves none of its series
 // behind, and another Platform's series stay.
 func TestForgetPlatformSeries(t *testing.T) {

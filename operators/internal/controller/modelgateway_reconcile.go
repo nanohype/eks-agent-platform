@@ -417,6 +417,11 @@ const (
 	baselineNotApplicable = "not_applicable"
 )
 
+// baselineUnreadableReasons is every reason above. Each exports zero from
+// startup (newBaselineGuardrailUnreadableTotal), so a reason added here is one
+// an alert sees from its first event.
+var baselineUnreadableReasons = []string{baselineReadFailed, baselineNotApplicable}
+
 // errBaselineNotApplicable is what a read that kept the baseline because SSM
 // holds none a route can carry logs as its error.
 var errBaselineNotApplicable = errors.New("SSM holds no guardrail id with a numbered version")
