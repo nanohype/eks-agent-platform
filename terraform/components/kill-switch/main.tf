@@ -4,14 +4,17 @@ data "aws_partition" "current" {}
 # The operator role, tenant IAM path, and tenant baseline policy live in
 # landing-zone's canonical agent-iam component. Read them from the SSM contract
 # it publishes rather than carrying a duplicate agent-iam in this tree.
+# ssm-producer: landing-zone's agent-iam component.
 data "aws_ssm_parameter" "operator_role_arn" {
   name = "/eks-agent-platform/${var.cluster_name}/agent-iam/operator_role_arn"
 }
 
+# ssm-producer: landing-zone's agent-iam component.
 data "aws_ssm_parameter" "tenant_iam_path" {
   name = "/eks-agent-platform/${var.cluster_name}/agent-iam/tenant_iam_path"
 }
 
+# ssm-producer: landing-zone's agent-iam component.
 data "aws_ssm_parameter" "tenant_baseline_policy_arn" {
   name = "/eks-agent-platform/${var.cluster_name}/agent-iam/tenant_baseline_policy_arn"
 }

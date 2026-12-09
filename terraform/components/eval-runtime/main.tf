@@ -9,6 +9,7 @@ locals {
 # published under the per-cluster SSM contract. Its name is read here rather
 # than through a terraform input, so this component depends only on that
 # contract, not on a sibling terraform state.
+# ssm-producer: landing-zone's agent-iam component.
 data "aws_ssm_parameter" "eval_reports_bucket_name" {
   name = "/eks-agent-platform/${var.cluster_name}/model-artifacts/eval_reports_bucket_name"
 }
