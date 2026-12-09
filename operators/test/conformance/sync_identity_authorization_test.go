@@ -230,9 +230,9 @@ func TestSyncIdentity_UnderTheAPIServersAuthorization(t *testing.T) {
 			ObjectMeta: metav1.ObjectMeta{Name: "exec", Namespace: tenantNS},
 			Rules:      []rbacv1.PolicyRule{{APIGroups: []string{""}, Resources: []string{"pods/exec"}, Verbs: []string{"create"}}},
 		}))
-		refused("a RoleBinding to the vcluster tier's role", sync.Create(ctx, &rbacv1.RoleBinding{
+		refused("a RoleBinding to the vcluster Application's role", sync.Create(ctx, &rbacv1.RoleBinding{
 			ObjectMeta: metav1.ObjectMeta{Name: "wider", Namespace: tenantNS},
-			RoleRef:    rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: "eks-agent-platform-tenant-sync-vcluster"},
+			RoleRef:    rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: "eks-agent-platform-vcluster-sync"},
 			Subjects:   []rbacv1.Subject{{Kind: rbacv1.ServiceAccountKind, Name: "argocd-sync", Namespace: tenantNS}},
 		}))
 
@@ -269,6 +269,27 @@ func TestSyncIdentity_UnderTheAPIServersAuthorization(t *testing.T) {
 			Rules:      []rbacv1.PolicyRule{{APIGroups: []string{""}, Resources: []string{"configmaps"}, Verbs: []string{"get"}}},
 		}); err != nil {
 			t.Errorf("a Role within the tenant-sync grants was refused: %v", err)
+		}
+	})
+
+	t.Run("the vcluster Application's identity writes the chart's host Role, which the tenant's cannot", func(t *testing.T) {
+		// Bound here as the operator binds it on the vcluster tier, in a
+		// namespace whose tenant identity is refused the same Role above.
+		mustCreate(ctx, t, &corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: "argocd-vcluster-sync", Namespace: tenantNS}})
+		mustCreate(ctx, t, &rbacv1.RoleBinding{
+			ObjectMeta: metav1.ObjectMeta{Name: "argocd-vcluster-sync", Namespace: tenantNS},
+			RoleRef:    rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: "eks-agent-platform-vcluster-sync"},
+			Subjects:   []rbacv1.Subject{{Kind: rbacv1.ServiceAccountKind, Name: "argocd-vcluster-sync", Namespace: tenantNS}},
+		})
+		vclusterSync := actingAs(t, "system:serviceaccount:"+tenantNS+":argocd-vcluster-sync")
+		if err := vclusterSync.Create(ctx, &rbacv1.Role{
+			ObjectMeta: metav1.ObjectMeta{Name: "vc-vcluster", Namespace: tenantNS},
+			Rules: []rbacv1.PolicyRule{{
+				APIGroups: []string{""}, Resources: []string{"pods", "pods/attach", "pods/portforward", "pods/exec"},
+				Verbs: []string{"create", "delete", "patch", "update", "get", "list", "watch"},
+			}},
+		}); err != nil {
+			t.Errorf("the vcluster Application's identity was refused the chart's host Role: %v", err)
 		}
 	})
 }

@@ -145,7 +145,7 @@ type PlatformReconciler struct {
 // +kubebuilder:rbac:groups=governance.nanohype.dev,resources=slopolicies,verbs=get;list;watch
 // +kubebuilder:rbac:groups=rbac.authorization.k8s.io,resources=clusterroles;clusterrolebindings,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=rbac.authorization.k8s.io,resources=rolebindings,verbs=get;create;update;delete
-// +kubebuilder:rbac:groups=rbac.authorization.k8s.io,resources=clusterroles,verbs=bind,resourceNames=eks-agent-platform-tenant-sync;eks-agent-platform-tenant-sync-vcluster
+// +kubebuilder:rbac:groups=rbac.authorization.k8s.io,resources=clusterroles,verbs=bind,resourceNames=eks-agent-platform-tenant-sync;eks-agent-platform-vcluster-sync
 // +kubebuilder:rbac:groups="",resources=users,verbs=impersonate
 // vcluster tier: read the vcluster kubeconfig Secret + write the ArgoCD cluster-
 // registration Secret; discover the syncer-created host ServiceAccount + drain-

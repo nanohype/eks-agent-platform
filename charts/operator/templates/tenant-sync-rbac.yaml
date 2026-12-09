@@ -1,15 +1,18 @@
 {{- /*
-The grants each Platform's Argo CD sync identity holds in its tenant namespace,
-once Argo CD's sync impersonation is on (operators/internal/controller/
-platform_sync_identity.go). Kubernetes' escalation check holds every Role and
-RoleBinding a sync writes within them, so they are what a tenant's Applications
-may write, and what a tenant's own Roles may grant.
+The grants Argo CD's syncs hold in each Platform's tenant namespace once its
+sync impersonation is on (operators/internal/controller/platform_sync_identity.go).
+Kubernetes' escalation check holds every Role and RoleBinding a sync writes
+within them.
 
-The operator binds one of the first two by name: eks-agent-platform-tenant-sync
-on the namespace tier, eks-agent-platform-tenant-sync-vcluster on the vcluster
-tier. Both are aggregated, so a platform whose tenants ship another kind (Argo
-Rollouts, cert-manager) widens them with a ClusterRole of its own carrying the
-label, with no operator release.
+The operator binds two of these by name:
+  - eks-agent-platform-tenant-sync, on either tier, to the identity a tenant's
+    Applications sync as. It is aggregated, so a platform whose tenants ship
+    another kind (Argo Rollouts, cert-manager) widens it with a ClusterRole of
+    its own carrying the label, with no operator release. It is also what a
+    tenant's own Roles may grant.
+  - eks-agent-platform-vcluster-sync, on the vcluster tier, to the identity the
+    operator's vcluster Application syncs as, through a project of its own
+    (vcluster_sync_project.go). No tenant Application syncs as it.
 */ -}}
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
@@ -20,19 +23,6 @@ aggregationRule:
   clusterRoleSelectors:
     - matchLabels:
         agents.nanohype.dev/aggregate-to-tenant-sync: "true"
-rules: []
----
-apiVersion: rbac.authorization.k8s.io/v1
-kind: ClusterRole
-metadata:
-  name: eks-agent-platform-tenant-sync-vcluster
-  labels: {{- include "operator.labels" . | nindent 4 }}
-aggregationRule:
-  clusterRoleSelectors:
-    - matchLabels:
-        agents.nanohype.dev/aggregate-to-tenant-sync: "true"
-    - matchLabels:
-        agents.nanohype.dev/aggregate-to-tenant-sync-vcluster: "true"
 rules: []
 ---
 # What a tenant chart may write in its namespace. Left out on purpose:
@@ -99,21 +89,29 @@ rules:
     resources: ["externalsecrets"]
     verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
 ---
-# What the vcluster chart's host Role grants its syncer, for the vcluster tier:
-# the Platform's vcluster Application writes that Role through the same project,
-# and Kubernetes refuses a Role granting more than its writer holds. So on that
-# tier any Application aimed at the host namespace holds these grants as well,
-# exec on pods among them. scripts/check-vcluster-chart.py holds these rules to
-# exactly the pinned chart's render, and scripts/check-chart-rbac.py holds this
-# role out of the namespace tier's.
+# What the operator's vcluster Application writes into the tenant namespace: the
+# vcluster chart's objects, and every grant of the chart's host Role among them,
+# since Kubernetes refuses a Role that grants more than its writer holds. It is
+# not aggregated: nothing widens it but the chart it installs.
+# scripts/check-vcluster-chart.py holds it to exactly the pinned chart's render,
+# and scripts/check-chart-rbac.py holds it out of the tenant role.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
-  name: eks-agent-platform-tenant-sync-vcluster-syncer
-  labels:
-    {{- include "operator.labels" . | nindent 4 }}
-    agents.nanohype.dev/aggregate-to-tenant-sync-vcluster: "true"
+  name: eks-agent-platform-vcluster-sync
+  labels: {{- include "operator.labels" . | nindent 4 }}
 rules:
+  # The chart's objects, each written, read for the diff, and pruned.
+  - apiGroups: ["apps"]
+    resources: ["statefulsets"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: ["rbac.authorization.k8s.io"]
+    resources: ["roles", "rolebindings"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: [""]
+    resources: ["secrets", "services", "serviceaccounts"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  # The chart's host Role, grant for grant.
   - apiGroups: [""]
     resources: ["configmaps", "secrets", "services", "pods", "pods/attach", "pods/portforward", "pods/exec", "persistentvolumeclaims"]
     verbs: ["create", "delete", "patch", "update", "get", "list", "watch"]

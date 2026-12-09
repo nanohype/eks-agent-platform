@@ -8,6 +8,7 @@ package conformance
 
 import (
 	"context"
+	"reflect"
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
@@ -216,6 +217,32 @@ func TestPlatformReconciler_VClusterTier_ObservablyChangesReconciliation(t *test
 		t.Errorf("Application destination namespace: got %q want %q", destNS, tenantNS)
 	}
 
+	// 1b. The vcluster Application syncs through a project of its own, not the
+	//     Platform's, admitting the vcluster chart's repository alone and naming
+	//     the vcluster Application's identity for the tenant namespace.
+	projectName, _, _ := unstructured.NestedString(app.Object, "spec", "project")
+	if projectName == "" || projectName == p.Name {
+		t.Errorf("the vcluster Application syncs through project %q, want one of its own, not the Platform's", projectName)
+	} else {
+		project := &unstructured.Unstructured{}
+		project.SetGroupVersionKind(schema.GroupVersionKind{Group: "argoproj.io", Version: "v1alpha1", Kind: "AppProject"})
+		if err := k8sClient.Get(ctx, types.NamespacedName{Name: projectName, Namespace: "argocd"}, project); err != nil {
+			t.Errorf("the vcluster Application's project %s was not written: %v", projectName, err)
+		} else {
+			repos, _, _ := unstructured.NestedStringSlice(project.Object, "spec", "sourceRepos")
+			if len(repos) != 1 {
+				t.Errorf("the vcluster project admits repositories %v, want the vcluster chart's alone", repos)
+			}
+			accounts, _, _ := unstructured.NestedSlice(project.Object, "spec", "destinationServiceAccounts")
+			want := []interface{}{map[string]interface{}{
+				"server": "https://kubernetes.default.svc", "namespace": tenantNS, "defaultServiceAccount": "argocd-vcluster-sync",
+			}}
+			if !reflect.DeepEqual(accounts, want) {
+				t.Errorf("the vcluster project's destinationServiceAccounts are %v, want %v", accounts, want)
+			}
+		}
+	}
+
 	// 2. The tenant ServiceAccount landed in the VIRTUAL cluster (target-client
 	//    swap), NOT on the host — the whole point of the tier.
 	var vcSA corev1.ServiceAccount
@@ -230,14 +257,20 @@ func TestPlatformReconciler_VClusterTier_ObservablyChangesReconciliation(t *test
 		t.Fatalf("unexpected error getting host tenant-runtime SA: %v", err)
 	}
 
-	// 2b. The Argo CD sync identity: on the host, bound to what the vcluster
-	//     tier's Applications may write there, the vcluster syncer's rights among
-	//     them; inside the vcluster, a ServiceAccount holding its cluster-admin.
-	var syncBinding rbacv1.RoleBinding
-	if err := k8sClient.Get(ctx, types.NamespacedName{Name: "argocd-sync", Namespace: tenantNS}, &syncBinding); err != nil {
-		t.Errorf("the host sync RoleBinding was not written: %v", err)
-	} else if syncBinding.RoleRef.Name != "eks-agent-platform-tenant-sync-vcluster" {
-		t.Errorf("the host sync RoleBinding binds %q, want eks-agent-platform-tenant-sync-vcluster", syncBinding.RoleRef.Name)
+	// 2b. The Argo CD sync identities: on the host, the tenant's bound to what a
+	//     tenant's Applications may write, as on the namespace tier, and the
+	//     vcluster Application's bound to what installing the vcluster takes;
+	//     inside the vcluster, a ServiceAccount holding its cluster-admin.
+	for sa, role := range map[string]string{
+		"argocd-sync":          "eks-agent-platform-tenant-sync",
+		"argocd-vcluster-sync": "eks-agent-platform-vcluster-sync",
+	} {
+		var syncBinding rbacv1.RoleBinding
+		if err := k8sClient.Get(ctx, types.NamespacedName{Name: sa, Namespace: tenantNS}, &syncBinding); err != nil {
+			t.Errorf("the host RoleBinding for %s was not written: %v", sa, err)
+		} else if syncBinding.RoleRef.Name != role {
+			t.Errorf("the host RoleBinding for %s binds %q, want %s", sa, syncBinding.RoleRef.Name, role)
+		}
 	}
 	var vcSyncSA corev1.ServiceAccount
 	if err := vc.Get(ctx, types.NamespacedName{Name: "argocd-sync", Namespace: "kube-system"}, &vcSyncSA); err != nil {
@@ -427,6 +460,16 @@ func TestPlatformReconciler_VClusterTier_FinalizerTearsDownInOrder(t *testing.T)
 	}
 	if len(secrets.Items) != 0 {
 		t.Errorf("vcluster ArgoCD cluster Secret not deleted on teardown: %d remain", len(secrets.Items))
+	}
+	// Both of the Platform's projects are gone: its own, and the vcluster
+	// Application's, removed once the drain gate passed.
+	projects := &unstructured.UnstructuredList{}
+	projects.SetGroupVersionKind(schema.GroupVersionKind{Group: "argoproj.io", Version: "v1alpha1", Kind: "AppProjectList"})
+	if err := k8sClient.List(ctx, projects, client.InNamespace("argocd"), client.MatchingLabels{"agents.nanohype.dev/platform": p.Name}); err != nil {
+		t.Fatalf("list AppProjects post-teardown: %v", err)
+	}
+	if len(projects.Items) != 0 {
+		t.Errorf("%d of the Platform's AppProjects remain after teardown, want none", len(projects.Items))
 	}
 	// The Platform finalizer dropped (object gone).
 	if err := k8sClient.Get(ctx, types.NamespacedName{Name: p.Name, Namespace: p.Namespace}, &platformv1alpha1.Platform{}); err == nil {

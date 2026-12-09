@@ -80,10 +80,11 @@ func argoCDSyncServiceAccount(accounts []interface{}, server, namespace string) 
 
 // TestEveryPlatformProjectNamesASyncServiceAccount: once Argo CD's sync
 // impersonation is on, a sync to a destination its project names no
-// ServiceAccount for fails. So on either tier, every destination a Platform's
-// AppProject allows matches an entry, as Argo CD matches, and the entry names a
-// ServiceAccount the operator writes in the API that destination serves.
-// Turning the switch on cannot strand a tenant.
+// ServiceAccount for fails. So on either tier, every destination of every
+// project the operator writes for a Platform (its own, and on the vcluster tier
+// the vcluster Application's) matches an entry, as Argo CD matches, and the
+// entry names a ServiceAccount the operator writes in the API that destination
+// serves. Turning the switch on cannot strand a tenant or its vcluster.
 func TestEveryPlatformProjectNamesASyncServiceAccount(t *testing.T) {
 	for _, isolation := range []string{"namespace", isolationVCluster} {
 		t.Run(isolation, func(t *testing.T) {
@@ -106,46 +107,62 @@ func TestEveryPlatformProjectNamesASyncServiceAccount(t *testing.T) {
 			if err := r.ensureAppProject(ctx, p); err != nil {
 				t.Fatalf("ensureAppProject: %v", err)
 			}
-			ap := &unstructured.Unstructured{}
-			ap.SetGroupVersionKind(appProjectGVK)
-			if err := host.Get(ctx, client.ObjectKey{Namespace: argoCDNamespace, Name: p.Name}, ap); err != nil {
-				t.Fatalf("get AppProject: %v", err)
+			projects := map[string]int{p.Name: 1}
+			if isolation == isolationVCluster {
+				if err := r.ensureVClusterSyncProject(ctx, p, r.VClusterCfg); err != nil {
+					t.Fatalf("ensureVClusterSyncProject: %v", err)
+				}
+				projects = map[string]int{p.Name: 2, vclusterProjectName(p): 1}
 			}
-			destinations, _, _ := unstructured.NestedSlice(ap.Object, "spec", "destinations")
-			accounts, _, _ := unstructured.NestedSlice(ap.Object, "spec", "destinationServiceAccounts")
-			if want := map[string]int{"namespace": 1, isolationVCluster: 2}[isolation]; len(destinations) != want {
-				t.Fatalf("the %s tier's project allows %d destinations, want %d: %v", isolation, len(destinations), want, destinations)
-			}
-			for _, raw := range destinations {
-				d, _ := raw.(map[string]interface{})
-				server, _ := d["server"].(string)
-				pattern, _ := d["namespace"].(string)
-				namespaces := []string{pattern}
-				if pattern == "*" {
-					namespaces = []string{"default", PlatformNamespace(p), metav1.NamespaceSystem}
+			for name, want := range projects {
+				ap := &unstructured.Unstructured{}
+				ap.SetGroupVersionKind(appProjectGVK)
+				if err := host.Get(ctx, client.ObjectKey{Namespace: argoCDNamespace, Name: name}, ap); err != nil {
+					t.Fatalf("get AppProject %s: %v", name, err)
 				}
-				api := map[string]client.Client{hostClusterServer: host, vclusterInClusterServer(p): vc}[server]
-				if api == nil {
-					t.Fatalf("destination server %q is neither the host nor the Platform's vcluster", server)
+				destinations, _, _ := unstructured.NestedSlice(ap.Object, "spec", "destinations")
+				accounts, _, _ := unstructured.NestedSlice(ap.Object, "spec", "destinationServiceAccounts")
+				if len(destinations) != want {
+					t.Fatalf("project %s allows %d destinations, want %d: %v", name, len(destinations), want, destinations)
 				}
-				for _, ns := range namespaces {
-					saNamespace, saName, ok := argoCDSyncServiceAccount(accounts, server, ns)
-					if !ok {
-						t.Errorf("no destinationServiceAccounts entry matches %s %s: with impersonation on, its syncs fail", server, ns)
-						continue
-					}
-					sa := &corev1.ServiceAccount{}
-					if err := api.Get(ctx, client.ObjectKey{Namespace: saNamespace, Name: saName}, sa); err != nil {
-						t.Errorf("%s %s syncs as %s/%s, which the operator did not write there: %v", server, ns, saNamespace, saName, err)
-					}
-				}
+				namesAnAccount(ctx, t, p, destinations, accounts, map[string]client.Client{hostClusterServer: host, vclusterInClusterServer(p): vc})
 			}
 		})
 	}
 }
 
+// namesAnAccount checks that each destination matches an entry of accounts, as
+// Argo CD matches, naming a ServiceAccount that exists in the API serving it.
+func namesAnAccount(ctx context.Context, t *testing.T, p *platformv1alpha1.Platform, destinations, accounts []interface{}, apis map[string]client.Client) {
+	t.Helper()
+	for _, raw := range destinations {
+		d, _ := raw.(map[string]interface{})
+		server, _ := d["server"].(string)
+		pattern, _ := d["namespace"].(string)
+		namespaces := []string{pattern}
+		if pattern == "*" {
+			namespaces = []string{"default", PlatformNamespace(p), metav1.NamespaceSystem}
+		}
+		api := apis[server]
+		if api == nil {
+			t.Fatalf("destination server %q is neither the host nor the Platform's vcluster", server)
+		}
+		for _, ns := range namespaces {
+			saNamespace, saName, ok := argoCDSyncServiceAccount(accounts, server, ns)
+			if !ok {
+				t.Errorf("no destinationServiceAccounts entry matches %s %s: with impersonation on, its syncs fail", server, ns)
+				continue
+			}
+			sa := &corev1.ServiceAccount{}
+			if err := api.Get(ctx, client.ObjectKey{Namespace: saNamespace, Name: saName}, sa); err != nil {
+				t.Errorf("%s %s syncs as %s/%s, which the operator did not write there: %v", server, ns, saNamespace, saName, err)
+			}
+		}
+	}
+}
+
 // TestTenantSyncIdentityRepairsItsBinding: the sync ServiceAccount is bound to
-// what its tier's Applications may write. A binding under the operator's name
+// what a tenant's Applications may write, on either tier. A binding under the operator's name
 // bound to anything else, a namespaced Role sharing the ClusterRole's name
 // among them, is deleted and written again, finalizers and all, since a
 // RoleBinding's roleRef cannot change and the tenant's own syncs can rewrite
@@ -173,17 +190,17 @@ func TestTenantSyncIdentityRepairsItsBinding(t *testing.T) {
 		wantDeletes int
 	}{
 		{name: "none yet, namespace tier", isolation: "namespace", wantRole: tenantSyncClusterRole},
-		{name: "none yet, vcluster tier", isolation: isolationVCluster, wantRole: tenantSyncVClusterClusterRole},
+		{name: "none yet, vcluster tier", isolation: isolationVCluster, wantRole: tenantSyncClusterRole},
 		{name: "bound right, wrong subjects", isolation: "namespace", live: []client.Object{live(clusterRole(tenantSyncClusterRole))},
 			wantRole: tenantSyncClusterRole},
-		{name: "bound to the other tier's role", isolation: "namespace", live: []client.Object{live(clusterRole(tenantSyncVClusterClusterRole))},
+		{name: "bound to the vcluster Application's role", isolation: isolationVCluster, live: []client.Object{live(clusterRole(vclusterSyncClusterRole))},
 			wantRole: tenantSyncClusterRole, wantDeletes: 1},
 		{name: "bound to a namespaced Role of the same name", isolation: "namespace",
 			live:     []client.Object{live(rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "Role", Name: tenantSyncClusterRole})},
 			wantRole: tenantSyncClusterRole, wantDeletes: 1},
 		{name: "bound elsewhere and held by a finalizer", isolation: isolationVCluster,
 			live:     []client.Object{live(clusterRole("admin"), "tenant.example/hold")},
-			wantRole: tenantSyncVClusterClusterRole, wantDeletes: 1},
+			wantRole: tenantSyncClusterRole, wantDeletes: 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			deletes := 0
@@ -311,7 +328,7 @@ func TestSyncIdentityReportsARefusedWrite(t *testing.T) {
 	s := syncIdentityScheme(t)
 	staleBinding := &rbacv1.RoleBinding{
 		ObjectMeta: metav1.ObjectMeta{Name: tenantSyncServiceAccount, Namespace: PlatformNamespace(syncIdentityPlatform(""))},
-		RoleRef:    rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: tenantSyncClusterRole},
+		RoleRef:    rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: vclusterSyncClusterRole},
 	}
 	heldBinding := staleBinding.DeepCopy()
 	heldBinding.Finalizers = []string{"tenant.example/hold"}
@@ -338,12 +355,12 @@ func TestSyncIdentityReportsARefusedWrite(t *testing.T) {
 				return c.Get(ctx, key, obj, opts...)
 			}}},
 		{name: "stale RoleBinding delete", isolation: isolationVCluster, objects: []client.Object{staleBinding},
-			want: "delete the one bound to ClusterRole " + tenantSyncClusterRole, funcs: interceptor.Funcs{
+			want: "delete the one bound to ClusterRole " + vclusterSyncClusterRole, funcs: interceptor.Funcs{
 				Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
 					return refused
 				}}},
 		{name: "held binding's finalizers", isolation: isolationVCluster, objects: []client.Object{heldBinding},
-			want: "clear the finalizers of the one bound to ClusterRole " + tenantSyncClusterRole, funcs: interceptor.Funcs{
+			want: "clear the finalizers of the one bound to ClusterRole " + vclusterSyncClusterRole, funcs: interceptor.Funcs{
 				Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
 					if _, ok := obj.(*rbacv1.RoleBinding); ok {
 						return refused

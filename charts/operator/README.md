@@ -60,20 +60,24 @@ unrelated.
 
 ## Tenant sync identity
 
-`templates/tenant-sync-rbac.yaml` ships the grants each Platform's Argo CD sync identity holds in its tenant namespace, once Argo CD's sync impersonation is on (`application.sync.impersonation.enabled`, set where Argo CD is installed: landing-zone's `cluster-bootstrap`). The operator writes each Platform's `argocd-sync` ServiceAccount, names it in the Platform's AppProject (`destinationServiceAccounts`), and binds it to one of two aggregated ClusterRoles:
+`templates/tenant-sync-rbac.yaml` ships the grants Argo CD's syncs hold in each Platform's tenant namespace, once Argo CD's sync impersonation is on (`application.sync.impersonation.enabled`, set where Argo CD is installed: landing-zone's `cluster-bootstrap`). The operator writes two identities in the namespace, names each in the project its syncs go through (`destinationServiceAccounts`), and binds it by name:
 
-| ClusterRole | Bound on | Aggregates the ClusterRoles labelled |
-|---|---|---|
-| `eks-agent-platform-tenant-sync` | the namespace tier | `agents.nanohype.dev/aggregate-to-tenant-sync: "true"` |
-| `eks-agent-platform-tenant-sync-vcluster` | the vcluster tier | that label, or `agents.nanohype.dev/aggregate-to-tenant-sync-vcluster: "true"` |
+| ServiceAccount | Syncs | Through project | Bound to |
+|---|---|---|---|
+| `argocd-sync` | a tenant's Applications, on either tier | the Platform's | `eks-agent-platform-tenant-sync`, aggregating the ClusterRoles labelled `agents.nanohype.dev/aggregate-to-tenant-sync: "true"` |
+| `argocd-vcluster-sync` | the operator's vcluster Application, on the vcluster tier | its own, `tenants-<platform>-vcluster`, admitting the vcluster chart's repository alone | `eks-agent-platform-vcluster-sync` |
 
-The chart labels two ClusterRoles into them:
-- `eks-agent-platform-tenant-sync-base` is what a tenant chart may write. It leaves out every way into another pod: exec, attach, port-forward, ephemeral containers, and updating or patching a Pod, which could replace its image. A tenant chart's pods come from its Deployments, StatefulSets and Jobs, and a bare Pod it ships is created and deleted, not changed in place. It also leaves out DaemonSets, the operator's ResourceQuota and LimitRange, and the groups the AppProject denies. `scripts/check-chart-rbac.py` holds each tier, as its aggregation selects it, to that list.
-- `eks-agent-platform-tenant-sync-vcluster-syncer` is the vcluster chart's host Role, which the Platform's vcluster Application writes through the same project. `scripts/check-vcluster-chart.py` holds it to exactly the pinned chart's render. Because of it, an Application aimed at the host namespace on the vcluster tier holds exec on pods there.
+- `eks-agent-platform-tenant-sync-base`, labelled into the tenant role, is what a tenant chart may write.
+  - It leaves out every way into another pod: exec, attach, port-forward, ephemeral containers, and updating or patching a Pod, which could replace its image. A tenant chart's pods come from its Deployments, StatefulSets and Jobs, and a bare Pod it ships is created and deleted, not changed in place.
+  - It also leaves out DaemonSets, the operator's ResourceQuota and LimitRange, and the groups the AppProject denies.
+  - `scripts/check-chart-rbac.py` holds the tenant role, as its aggregation selects it, to that list.
+- `eks-agent-platform-vcluster-sync` is what the vcluster Application writes: the vcluster chart's objects, and its host Role's grants, exec on pods among them, which Kubernetes requires of the Role's writer.
+  - `scripts/check-vcluster-chart.py` holds it to exactly the pinned chart's render.
+  - Its own project keeps those grants from every tenant Application, on both tiers.
 
-Kubernetes' escalation check holds every Role and RoleBinding a sync writes within these grants, so they are also what a tenant's own Roles may grant. A platform whose tenants ship another kind (Argo Rollouts, cert-manager) widens them with a ClusterRole of its own carrying the label, with no operator release.
+Kubernetes' escalation check holds every Role and RoleBinding a sync writes within these grants, so the tenant role is also what a tenant's own Roles may grant. A platform whose tenants ship another kind (Argo Rollouts, cert-manager) widens it with a ClusterRole of its own carrying the label, with no operator release.
 
-The operator reads each Platform's binding past its cache, and replaces one that a sync has rebound to anything else, since a RoleBinding's roleRef cannot change. The switch itself covers every Application in the cluster, so every project an Application syncs through needs its own `destinationServiceAccounts` before it goes on (`docs/runbooks/deploy-end-to-end.md`, B2b).
+The operator reads each binding past its cache, and replaces one that a sync has rebound to anything else, since a RoleBinding's roleRef cannot change. The switch itself covers every Application in the cluster, so every project an Application syncs through needs its own `destinationServiceAccounts` before it goes on (`docs/runbooks/deploy-end-to-end.md`, B2b).
 
 ## Required cluster capabilities
 

@@ -379,12 +379,12 @@ Once Argo CD's sync impersonation is on, a sync into the vcluster runs as
 `kube-system:argocd-sync` inside it, which the operator writes and binds to the
 vcluster's `cluster-admin`, the rights the vcluster's kubeconfig gives Argo CD there.
 The host side narrows instead. The vcluster Application syncs into `tenants-<platform>`
-as the Platform's host sync identity, bound to `eks-agent-platform-tenant-sync-vcluster`,
-which carries the vcluster chart's host Role so that Kubernetes admits it;
-`scripts/check-vcluster-chart.py` holds the two together, grant for grant. Because the
-vcluster Application shares the Platform's project, any Application aimed at the host
-namespace on this tier holds those grants too, exec on pods among them, where the
-namespace tier's identity holds no way into another pod.
+through an Argo CD project of its own, admitting the vcluster chart's repository alone,
+as `argocd-vcluster-sync`, bound to `eks-agent-platform-vcluster-sync`: the chart's
+objects, and its host Role's grants so that Kubernetes admits that Role.
+`scripts/check-vcluster-chart.py` holds the role to exactly the chart's render. A
+tenant's Applications go through the Platform's project as `argocd-sync`, bound to the
+same grants as on the namespace tier, so none of them holds the syncer's exec on pods.
 
 Note the deliberate split, which mirrors the host tier exactly:
 

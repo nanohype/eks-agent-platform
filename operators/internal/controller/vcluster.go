@@ -252,7 +252,7 @@ var argoApplicationGVK = schema.GroupVersionKind{Group: "argoproj.io", Version: 
 
 // ensureVClusterApplication declares (idempotently) the ArgoCD Application whose
 // source is the upstream vcluster chart pinned to cfg.ChartVersion, destination
-// the tenant host namespace, project the Platform's AppProject. ArgoCD performs
+// the tenant host namespace, project its own (vclusterProjectName). ArgoCD performs
 // the Helm install; the operator never shells out to Helm. Returns a NoKindMatch
 // error when ArgoCD's CRDs are absent — the caller maps that to errArgoCDRequired
 // (fail closed, never a silent downgrade).
@@ -264,7 +264,7 @@ func (r *PlatformReconciler) ensureVClusterApplication(ctx context.Context, p *p
 	_, err := controllerutil.CreateOrUpdate(ctx, r.Client, app, func() error {
 		app.SetLabels(r.labelsForPlatform(p))
 		spec := map[string]interface{}{
-			"project": p.Name,
+			"project": vclusterProjectName(p),
 			"source": map[string]interface{}{
 				"repoURL":        cfg.ChartRepoURL,
 				"chart":          "vcluster",
@@ -753,6 +753,15 @@ func (r *PlatformReconciler) reconcileVClusterTier(ctx context.Context, p *platf
 	if r.VCluster == nil {
 		return false, errVClusterFactoryUnset
 	}
+	// 0. The vcluster Application syncs through a project of its own, as an
+	//    identity of its own (ensureVClusterSyncProject); both exist before the
+	//    Application names the project.
+	if err := r.ensureVClusterSyncProject(ctx, p, r.VClusterCfg); err != nil {
+		if isNoKindMatch(err) {
+			return false, errArgoCDRequired
+		}
+		return false, err
+	}
 	// 1. Declare the vcluster Application (ArgoCD installs it). ArgoCD is a hard
 	//    prerequisite — no silent downgrade to namespace isolation.
 	if err := r.ensureVClusterApplication(ctx, p, r.VClusterCfg); err != nil {
@@ -814,9 +823,11 @@ func (r *PlatformReconciler) reconcileVClusterTier(ctx context.Context, p *platf
 //  3. delete the vcluster Application (ArgoCD uninstalls the release),
 //  4. delete the synced-SA Pod Identity association (AWS-side; a namespace delete
 //     will NOT reap it),
-//  5. gate: refuse to return clean until no vcluster-managed host objects remain.
+//  5. gate: refuse to return clean until no vcluster-managed host objects remain,
+//  6. delete the vcluster Application's project, whose identity Argo CD
+//     uninstalled the release as.
 //
-// Steps 1–4 are idempotent and NotFound/NoKindMatch-tolerant so finalizer
+// Steps 1–4 and 6 are idempotent and NotFound/NoKindMatch-tolerant so finalizer
 // re-runs are safe. The host cleanup runs after this in the finalizer flow, the
 // same for both isolation tiers: Reconcile calls cleanupTenantResources and the
 // steps after it, which remove the namespace and AppProject, the bucket-policy
@@ -852,5 +863,5 @@ func (r *PlatformReconciler) cleanupVClusterResources(ctx context.Context, p *pl
 		return fmt.Errorf("vcluster teardown in progress: host objects labelled %s=%s still present in %s",
 			vclusterManagedByLabel, vclusterInstanceName, PlatformNamespace(p))
 	}
-	return nil
+	return r.deleteVClusterProject(ctx, p)
 }

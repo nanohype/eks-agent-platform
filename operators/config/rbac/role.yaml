@@ -277,7 +277,7 @@ rules:
   - rbac.authorization.k8s.io
   resourceNames:
   - eks-agent-platform-tenant-sync
-  - eks-agent-platform-tenant-sync-vcluster
+  - eks-agent-platform-vcluster-sync
   resources:
   - clusterroles
   verbs:

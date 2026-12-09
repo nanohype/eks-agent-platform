@@ -41,31 +41,29 @@ const (
 	tenantSyncServiceAccount = "argocd-sync"
 
 	// tenantSyncClusterRole is what a tenant's Applications may write in its
-	// namespace. The operator chart ships it, aggregated from the ClusterRoles
-	// labelled agents.nanohype.dev/aggregate-to-tenant-sync, so the platform can
-	// widen it for a kind its tenants ship without an operator release.
+	// namespace, on either tier. The operator chart ships it, aggregated from
+	// the ClusterRoles labelled agents.nanohype.dev/aggregate-to-tenant-sync, so
+	// the platform can widen it for a kind its tenants ship without an operator
+	// release.
 	tenantSyncClusterRole = "eks-agent-platform-tenant-sync"
 
-	// tenantSyncVClusterClusterRole is tenantSyncClusterRole and the vcluster
-	// chart's host Role, for a vcluster-tier Platform. The Platform's vcluster
-	// Application syncs through the same project into the host namespace, and
-	// Kubernetes refuses a Role that grants more than its writer holds. So on
-	// that tier any Application aimed at the host namespace holds the syncer's
-	// grants too, exec on pods among them.
-	tenantSyncVClusterClusterRole = "eks-agent-platform-tenant-sync-vcluster"
+	// vclusterSyncServiceAccount is the identity the operator's vcluster
+	// Application syncs as, in the tenant namespace on the host. It is not the
+	// tenant's: the Application syncs through a project of its own
+	// (vclusterProjectName), so no Application of the tenant's can sync as it.
+	vclusterSyncServiceAccount = "argocd-vcluster-sync"
+
+	// vclusterSyncClusterRole is what the vcluster Application writes into the
+	// host namespace: the vcluster chart's objects, and the grants of the host
+	// Role among them, since Kubernetes refuses a Role that grants more than its
+	// writer holds. The operator chart ships it, and
+	// scripts/check-vcluster-chart.py holds it to exactly the pinned chart's
+	// render.
+	vclusterSyncClusterRole = "eks-agent-platform-vcluster-sync"
 
 	// vclusterSyncBindingName binds the sync ServiceAccount inside a vcluster.
 	vclusterSyncBindingName = "eks-agent-platform-argocd-sync"
 )
-
-// tenantSyncClusterRoleFor names the ClusterRole a Platform's sync identity is
-// bound to: the vcluster tier's adds the vcluster syncer's host rights.
-func tenantSyncClusterRoleFor(p *platformv1alpha1.Platform) string {
-	if p.Spec.Isolation == isolationVCluster {
-		return tenantSyncVClusterClusterRole
-	}
-	return tenantSyncClusterRole
-}
 
 // tenantDestinationServiceAccounts renders the AppProject's
 // destinationServiceAccounts: one entry for each destination the project allows,
@@ -90,7 +88,7 @@ func tenantDestinationServiceAccounts(p *platformv1alpha1.Platform, vcluster boo
 }
 
 // ensureTenantSyncIdentity writes the Platform's sync ServiceAccount and binds it
-// to its tier's ClusterRole in the tenant namespace. The binding is read past the
+// to tenantSyncClusterRole in the tenant namespace, on either tier. The binding is read past the
 // manager's cache (directReads), so the operator holds no informer over every
 // RoleBinding in the cluster, and a binding ensureSyncBinding has just deleted is
 // never read back from it.
@@ -104,21 +102,27 @@ func (r *PlatformReconciler) ensureTenantSyncIdentity(ctx context.Context, p *pl
 		return fmt.Errorf("ensure sync ServiceAccount: %w", err)
 	}
 
-	ref := rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: tenantSyncClusterRoleFor(p)}
-	if err := ensureSyncBinding(ctx, r.directReads(),
-		func() *rbacv1.RoleBinding {
-			return &rbacv1.RoleBinding{ObjectMeta: metav1.ObjectMeta{Name: tenantSyncServiceAccount, Namespace: ns}}
-		},
-		func(b *rbacv1.RoleBinding) *rbacv1.RoleRef { return &b.RoleRef },
-		ref,
-		func(b *rbacv1.RoleBinding) {
-			b.Labels = r.labelsForPlatform(p)
-			b.Subjects = []rbacv1.Subject{{Kind: rbacv1.ServiceAccountKind, Name: tenantSyncServiceAccount, Namespace: ns}}
-		},
-	); err != nil {
+	if err := r.ensureHostSyncBinding(ctx, p, tenantSyncServiceAccount, tenantSyncClusterRole); err != nil {
 		return fmt.Errorf("ensure sync RoleBinding: %w", err)
 	}
 	return nil
+}
+
+// ensureHostSyncBinding binds the ServiceAccount sa in the Platform's tenant
+// namespace to the ClusterRole role, under the ServiceAccount's own name.
+func (r *PlatformReconciler) ensureHostSyncBinding(ctx context.Context, p *platformv1alpha1.Platform, sa, role string) error {
+	ns := PlatformNamespace(p)
+	return ensureSyncBinding(ctx, r.directReads(),
+		func() *rbacv1.RoleBinding {
+			return &rbacv1.RoleBinding{ObjectMeta: metav1.ObjectMeta{Name: sa, Namespace: ns}}
+		},
+		func(b *rbacv1.RoleBinding) *rbacv1.RoleRef { return &b.RoleRef },
+		rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: role},
+		func(b *rbacv1.RoleBinding) {
+			b.Labels = r.labelsForPlatform(p)
+			b.Subjects = []rbacv1.Subject{{Kind: rbacv1.ServiceAccountKind, Name: sa, Namespace: ns}}
+		},
+	)
 }
 
 // ensureVClusterSyncIdentity writes, inside the virtual cluster, the identity

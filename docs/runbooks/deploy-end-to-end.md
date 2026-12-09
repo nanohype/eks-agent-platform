@@ -224,7 +224,7 @@ The order:
 4. In landing-zone's `cluster-bootstrap`, set Argo CD's
    `configs.cm."application.sync.impersonation.enabled"` to `"true"` and apply it.
 5. Sync a tenant's Application and a platform add-on's, and confirm both succeed. A
-   tenant Application that writes a kind outside its tier's tenant-sync ClusterRole now
+   tenant Application that writes a kind outside the tenant-sync ClusterRole now
    fails with a forbidden error naming the kind. Widen the role with a ClusterRole
    carrying its aggregation label, as the chart's README describes.
 
