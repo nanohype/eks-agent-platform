@@ -81,19 +81,53 @@ kubectl -n "$NS" get rolebinding argocd-vcluster-sync -o jsonpath='{.roleRef.nam
 1. **Argo CD is not running.** Nothing finalizes the Application, and nothing updates its
    conditions. Restore Argo CD's application controller (eks-gitops); the teardown
    resumes on its own.
-2. **A `DeletionError` condition.** Argo CD tried to uninstall and was refused. Every
-   teardown pass writes the vcluster Application's identity, `argocd-vcluster-sync`, and
-   its binding again before it deletes the Application, so a refusal that persists has
-   another cause; its message names it. If the vcluster project (`$NS-vcluster`) is
-   gone, Argo CD cannot finalize the Application, and the operator does not write the
-   project during teardown: delete the objects the Application lists
+2. **A `DeletionError` condition.** Argo CD tried to uninstall and was refused. While
+   the Application is there, every teardown pass writes the vcluster project
+   (`$NS-vcluster`), its identity `argocd-vcluster-sync` and that identity's binding
+   again before it deletes the Application, so a refusal that persists has another
+   cause; its message names it. If an AppProject the operator did not write holds the
+   vcluster project's name, the Platform carries an `AppProjectNotOwned` Warning event,
+   and the teardown holds until that project goes. To uninstall by hand instead, delete
+   the objects the Application lists
    (`kubectl -n argocd get application <name>-vcluster -o jsonpath='{range .status.resources[*]}{.kind}/{.name}{"\n"}{end}'`)
-   from `$NS` by hand, confirm none remain, then remove the Application's finalizer
+   from `$NS`, confirm none remain, then remove the Application's finalizer
    (`kubectl -n argocd patch application <name>-vcluster --type json -p '[{"op":"remove","path":"/metadata/finalizers"}]'`).
 3. **Host objects linger.** The chart makes the vcluster's Service the owner of each
    object its syncer creates, so the garbage collector removes them with it. One that
    outlives the Service carries no reference to it: confirm the label, then delete it
    by hand.
+
+### A release orphaned by operator 0.8.1 or earlier
+
+Operators up to 0.8.1 wrote the vcluster Application without Argo CD's resources
+finalizer, so deleting a vcluster-tier Platform under one of them removed the
+Application at once and left the release running. Its teardown then holds on the
+first gate forever: the release's syncer keeps its host objects, and nothing
+uninstalls it. A later operator readies an Application that is still there before
+deleting it, but cannot uninstall through one already gone. The signs: the Platform
+held in deletion, no vcluster Application, and the release's objects still in the
+namespace, under the names the pinned chart renders
+(`scripts/vcluster-render-inventory.txt`).
+
+```bash
+kubectl -n argocd get application <name>-vcluster   # NotFound
+kubectl -n "$NS" get statefulset/vcluster service/vcluster service/vcluster-headless \
+  role/vc-vcluster rolebinding/vc-vcluster secret/vc-config-vcluster \
+  serviceaccount/vc-vcluster serviceaccount/vc-workload-vcluster
+```
+
+Delete them by hand. The vcluster's Service owns the objects its syncer created, so
+the garbage collector removes those with it, and the drain gate clears on a
+following pass.
+
+```bash
+kubectl -n "$NS" delete statefulset vcluster
+kubectl -n "$NS" delete service vcluster vcluster-headless
+kubectl -n "$NS" delete rolebinding vc-vcluster
+kubectl -n "$NS" delete role vc-vcluster
+kubectl -n "$NS" delete secret vc-config-vcluster
+kubectl -n "$NS" delete serviceaccount vc-vcluster vc-workload-vcluster
+```
 
 Never remove the `Platform`'s own finalizer to unstick it: the host cleanup after the
 gates deletes the namespace, the IAM role and the Pod Identity associations, and a
