@@ -36,7 +36,12 @@ WHAT IT DOES
        what ships;
     2. exports the operator's own values through TestExportVClusterValues, which
        calls buildVClusterValues rather than restating it;
-    3. renders the chart against them, failing on a non-zero helm exit;
+    3. renders the chart against them, failing on a non-zero helm exit. It
+       renders for the minor of the org's EKS cluster version target, read from
+       the eval-runner image's kubectl pin, which renovate.json holds to that
+       minor. The chart's templates branch on the cluster's version (its host
+       Role grants pods/resize from 1.35), and helm's own default is the
+       Kubernetes its client was built against, which moves with helm;
     4. diffs the rendered (apiVersion, kind, name) set against
        scripts/vcluster-render-inventory.txt;
     5. holds the vcluster Application's Argo CD sync identity to the render.
@@ -56,6 +61,7 @@ from __future__ import annotations
 import argparse
 import os
 import pathlib
+import re
 import subprocess
 import sys
 
@@ -75,6 +81,9 @@ SYNC_TEMPLATE = "templates/tenant-sync-rbac.yaml"
 INVENTORY = REPO_ROOT / "scripts" / "vcluster-render-inventory.txt"
 OPERATORS = REPO_ROOT / "operators"
 SYNC_IDENTITY_GO = OPERATORS / "internal" / "controller" / "platform_sync_identity.go"
+# kubectl in this image stays on the minor of the EKS cluster version target
+# (renovate.json's rule for it), so its pin names the Kubernetes to render for.
+KUBECTL_PIN = REPO_ROOT / "packages" / "eval-runner" / "Dockerfile"
 
 # The release name and namespace the operator installs under. Both appear in
 # rendered object names, so they are part of what the inventory pins.
@@ -97,6 +106,17 @@ def pinned_chart() -> tuple[str, str]:
     return repo, str(version)
 
 
+def cluster_version() -> str:
+    """The EKS cluster version target's minor, as vMAJOR.MINOR.0, from the
+    eval-runner image's kubectl pin."""
+    m = re.search(r"^ARG KUBECTL_VERSION=v(\d+)\.(\d+)\.\d+$", KUBECTL_PIN.read_text(), re.M)
+    if not m:
+        sys.exit(f"FAIL  {KUBECTL_PIN.relative_to(REPO_ROOT)} pins no kubectl as "
+                 "ARG KUBECTL_VERSION=vMAJOR.MINOR.PATCH, so this gate cannot tell "
+                 "which Kubernetes the vcluster chart renders for")
+    return f"v{m.group(1)}.{m.group(2)}.0"
+
+
 def export_values(dest: pathlib.Path) -> None:
     """Run the export seam. Its output IS buildVClusterValues' output."""
     proc = subprocess.run(
@@ -113,12 +133,15 @@ def export_values(dest: pathlib.Path) -> None:
                  "is gone or was skipped")
 
 
-def render(repo: str, version: str, values: pathlib.Path) -> tuple[list[str], list[dict]]:
-    """helm template the pinned chart; exit non-zero if it rejects the values.
-    Returns the (apiVersion, kind, name) lines and the rendered objects."""
+def render(repo: str, version: str, values: pathlib.Path,
+           kube_version: str) -> tuple[list[str], list[dict]]:
+    """helm template the pinned chart for kube_version; exit non-zero if it
+    rejects the values. Returns the (apiVersion, kind, name) lines and the
+    rendered objects."""
     proc = subprocess.run(
         ["helm", "template", RELEASE, "vcluster", "--repo", repo,
-         "--version", version, "-n", NAMESPACE, "-f", str(values)],
+         "--version", version, "-n", NAMESPACE, "-f", str(values),
+         "--kube-version", kube_version],
         capture_output=True, text=True,
     )
     if proc.returncode != 0:
@@ -137,7 +160,6 @@ def render(repo: str, version: str, values: pathlib.Path) -> tuple[list[str], li
 
 def go_constant(name: str) -> str:
     """The value of a string constant in platform_sync_identity.go."""
-    import re
     m = re.search(rf'^\s*{name}\s*=\s*"([^"]+)"', SYNC_IDENTITY_GO.read_text(), re.M)
     if not m:
         sys.exit(f"FAIL  {SYNC_IDENTITY_GO.relative_to(REPO_ROOT)} declares no {name}; "
@@ -212,13 +234,14 @@ def main() -> int:
     require_binary("go", "resolve the operator constants the chart must agree with")
 
     repo, version = pinned_chart()
+    kube_version = cluster_version()
     print("── vcluster chart acceptance ──")
-    print(f"  pinned {repo} vcluster@{version}")
+    print(f"  pinned {repo} vcluster@{version}, rendered for Kubernetes {kube_version}")
 
     with tempfile.TemporaryDirectory() as tmp:
         values = pathlib.Path(tmp) / "values.yaml"
         export_values(values)
-        rendered, docs = render(repo, version, values)
+        rendered, docs = render(repo, version, values, kube_version)
 
     print(f"  ok    chart {version} accepts the operator's values "
           f"({len(rendered)} objects)")

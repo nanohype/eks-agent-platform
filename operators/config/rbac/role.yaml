@@ -288,6 +288,14 @@ rules:
   - rolebindings
   verbs:
   - create
+- apiGroups:
+  - rbac.authorization.k8s.io
+  resourceNames:
+  - argocd-sync
+  - argocd-vcluster-sync
+  resources:
+  - rolebindings
+  verbs:
   - delete
   - get
   - update

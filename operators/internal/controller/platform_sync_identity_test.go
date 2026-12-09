@@ -166,7 +166,8 @@ func namesAnAccount(ctx context.Context, t *testing.T, p *platformv1alpha1.Platf
 // bound to anything else, a namespaced Role sharing the ClusterRole's name
 // among them, is deleted and written again, finalizers and all, since a
 // RoleBinding's roleRef cannot change and the tenant's own syncs can rewrite
-// it; one already bound right is kept.
+// it; one already bound right is kept, its subjects put back to the sync
+// ServiceAccount alone, whatever a sync added beside it.
 func TestTenantSyncIdentityRepairsItsBinding(t *testing.T) {
 	ctx := context.Background()
 	s := syncIdentityScheme(t)
@@ -182,6 +183,13 @@ func TestTenantSyncIdentityRepairsItsBinding(t *testing.T) {
 	clusterRole := func(name string) rbacv1.RoleRef {
 		return rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: name}
 	}
+	// widened is the binding bound right, with a subject a sync added beside
+	// the sync ServiceAccount: RBAC grants a tenant's syncs RoleBindings whole.
+	widened := func(added rbacv1.Subject) client.Object {
+		rb := live(clusterRole(tenantSyncClusterRole)).(*rbacv1.RoleBinding)
+		rb.Subjects = []rbacv1.Subject{subject, added}
+		return rb
+	}
 	for _, tc := range []struct {
 		name        string
 		isolation   string
@@ -192,6 +200,12 @@ func TestTenantSyncIdentityRepairsItsBinding(t *testing.T) {
 		{name: "none yet, namespace tier", isolation: "namespace", wantRole: tenantSyncClusterRole},
 		{name: "none yet, vcluster tier", isolation: isolationVCluster, wantRole: tenantSyncClusterRole},
 		{name: "bound right, wrong subjects", isolation: "namespace", live: []client.Object{live(clusterRole(tenantSyncClusterRole))},
+			wantRole: tenantSyncClusterRole},
+		{name: "bound right, system:authenticated added", isolation: "namespace",
+			live:     []client.Object{widened(rbacv1.Subject{Kind: rbacv1.GroupKind, APIGroup: rbacv1.GroupName, Name: "system:authenticated"})},
+			wantRole: tenantSyncClusterRole},
+		{name: "bound right, another namespace's ServiceAccount added", isolation: "namespace",
+			live:     []client.Object{widened(rbacv1.Subject{Kind: rbacv1.ServiceAccountKind, Name: "default", Namespace: "elsewhere"})},
 			wantRole: tenantSyncClusterRole},
 		{name: "bound to the vcluster Application's role", isolation: isolationVCluster, live: []client.Object{live(clusterRole(vclusterSyncClusterRole))},
 			wantRole: tenantSyncClusterRole, wantDeletes: 1},

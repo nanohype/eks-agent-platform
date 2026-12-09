@@ -69,15 +69,17 @@ unrelated.
 
 - `eks-agent-platform-tenant-sync-base`, labelled into the tenant role, is what a tenant chart may write.
   - It leaves out every way into another pod: exec, attach, port-forward, ephemeral containers, and updating or patching a Pod, which could replace its image. A tenant chart's pods come from its Deployments, StatefulSets and Jobs, and a bare Pod it ships is created and deleted, not changed in place.
-  - It also leaves out DaemonSets, the operator's ResourceQuota and LimitRange, and the groups the AppProject denies.
+  - It also leaves out DaemonSets, the operator's ResourceQuota and LimitRange, the groups the AppProject denies, and every External Secrets kind: the External Secrets controller reads Secrets Manager with its own role, and eks-gitops' ClusterSecretStore admits every namespace, so a tenant's ExternalSecret could read another tenant's secrets.
   - `scripts/check-chart-rbac.py` holds the tenant role, as its aggregation selects it, to that list.
 - `eks-agent-platform-vcluster-sync` is what the vcluster Application writes: the vcluster chart's objects, and its host Role's grants, exec on pods among them, which Kubernetes requires of the Role's writer.
   - `scripts/check-vcluster-chart.py` holds it to exactly the pinned chart's render.
   - Its own project keeps those grants from every tenant Application, on both tiers.
 
-Kubernetes' escalation check holds every Role and RoleBinding a sync writes within these grants, so the tenant role is also what a tenant's own Roles may grant. A platform whose tenants ship another kind (Argo Rollouts, cert-manager) widens it with a ClusterRole of its own carrying the label, with no operator release.
+Kubernetes' escalation check holds every Role and RoleBinding a sync writes within these grants, so the tenant role is also what a tenant's own Roles may grant. A platform whose tenants ship another kind (Argo Rollouts, cert-manager) widens it with a ClusterRole of its own carrying the label, with no operator release, though never with an External Secrets kind, for the reason above.
 
-The operator reads each binding past its cache, and replaces one that a sync has rebound to anything else, since a RoleBinding's roleRef cannot change. The switch itself covers every Application in the cluster, so every project an Application syncs through needs its own `destinationServiceAccounts` before it goes on (`docs/runbooks/deploy-end-to-end.md`, B2b).
+RBAC grants a kind and a verb, not what an object says, so some writes these grants allow are eks-gitops' admission policy's to refuse in a tenant namespace: a pod run under `argocd-sync` or the gateway's ServiceAccount, a ServiceAccount token Secret, a RoleBinding to a subject outside the namespace, an egress `NetworkPolicy`, and an update or delete of the operator's policies (ADR 0003, Planned hardening). The template's own comment lists them. On the vcluster tier the namespace also holds the vcluster chart's `vc-vcluster` ServiceAccount, bound to its Role's exec on pods, and the StatefulSet that runs as it: a tenant pod run under it, a token minted for it, or a new image in that StatefulSet reaches exec there, and nothing refuses that yet (ADR 0003).
+
+The operator reads each binding past its cache, and replaces one that a sync has rebound to anything else, since a RoleBinding's roleRef cannot change. It writes the bindings on every pass, every 60–72 s unless it runs with `--disable-aws`, so a subject a sync adds is gone at the next one. It reads, replaces and deletes no RoleBinding but `argocd-sync` and `argocd-vcluster-sync`. The switch itself covers every Application in the cluster, so every project an Application syncs through needs its own `destinationServiceAccounts` before it goes on, and it waits for the admission policy above (`docs/runbooks/deploy-end-to-end.md`, B2b).
 
 ## Required cluster capabilities
 

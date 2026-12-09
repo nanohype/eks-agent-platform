@@ -16,14 +16,15 @@ import (
 
 // tenantSecretsPolicyName is the inline policy granting a tenant role read
 // access to the specific application secrets its pods resolve directly through
-// the pod role, declared in spec.identity.directSecretReads. Most secret
-// material reaches a tenant through the chart's ExternalSecret — projected by the
-// External Secrets controller's own identity — and needs no grant here; this
-// policy covers only the secrets a pod reads itself via the AWS SDK
-// (rotation-sensitive values cached by VersionId, or config bulk-loaded at
-// startup). Each declared name scopes to the tenant's own <platform>/<env>/<name>
-// secret, so a tenant can never read another tenant's secrets, and a tenant that
-// declares none holds no Secrets Manager grant at all.
+// the pod role, declared in spec.identity.directSecretReads. Secret material an
+// ExternalSecret projects is resolved by the External Secrets controller's own
+// identity and needs no grant here, though once Argo CD's sync impersonation is
+// on a tenant's own Applications cannot write one (ADR 0003): the controller
+// reads past the tenant's own secrets. This policy covers the secrets a pod reads
+// itself via the AWS SDK (rotation-sensitive values cached by VersionId, or
+// config bulk-loaded at startup). Each declared name scopes to the tenant's own
+// <platform>/<env>/<name> secret, so a tenant can never read another tenant's
+// secrets, and a tenant that declares none holds no Secrets Manager grant at all.
 const tenantSecretsPolicyName = "tenant-secrets"
 
 var tenantSecretsActions = []string{"secretsmanager:GetSecretValue", "secretsmanager:DescribeSecret"}
@@ -58,7 +59,7 @@ func tenantSecretsPolicyDoc(p *platformv1alpha1.Platform, env string, scope arnS
 
 // ensureTenantSecretsPolicy reconciles the tenant-secrets inline policy on a
 // tenant role from spec.identity.directSecretReads. Removed when none are
-// declared, so an ExternalSecret-only tenant holds no secretsmanager grant.
+// declared, so a tenant that declares none holds no secretsmanager grant.
 // Idempotent (read/diff/write via reconcileInlinePolicy). Callers MUST NOT invoke
 // this on a suspended role — ensureIamRole's suspension short-circuit returns
 // first, keeping the operator observe-only under the kill-switch.

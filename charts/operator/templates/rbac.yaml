@@ -128,14 +128,21 @@ rules:
   - apiGroups: ["rbac.authorization.k8s.io"]
     resources: ["clusterroles", "clusterrolebindings"]
     verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
-  # Each Platform's Argo CD sync identities are RoleBindings in its namespace to
-  # the tenant-sync ClusterRoles (tenant-sync-rbac.yaml): the tenant's, and on the
-  # vcluster tier the vcluster Application's. The operator
-  # reads it past its cache and replaces it when it is bound elsewhere, so it
-  # neither lists, watches nor patches RoleBindings.
+  # Each Platform's Argo CD sync identities are RoleBindings in its namespace,
+  # named after their ServiceAccounts: argocd-sync, the tenant's, and on the
+  # vcluster tier argocd-vcluster-sync, the vcluster Application's, each to its
+  # ClusterRole in tenant-sync-rbac.yaml. The operator reads them past its cache
+  # and replaces one bound elsewhere, so it neither lists, watches nor patches
+  # RoleBindings, and reads, replaces and deletes those two names alone. Creating
+  # cannot be held to a name: Kubernetes authorizes a create before the object
+  # has one to match.
   - apiGroups: ["rbac.authorization.k8s.io"]
     resources: ["rolebindings"]
-    verbs: ["get", "create", "update", "delete"]
+    verbs: ["create"]
+  - apiGroups: ["rbac.authorization.k8s.io"]
+    resources: ["rolebindings"]
+    resourceNames: ["argocd-sync", "argocd-vcluster-sync"]
+    verbs: ["get", "update", "delete"]
   # Binding a role takes its grants or bind on it. The operator does not hold the
   # two roles' grants, so it holds bind on those two names alone. With
   # clusterrolebindings above, that bind reaches every namespace and the cluster

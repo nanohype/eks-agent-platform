@@ -87,11 +87,11 @@ cluster will read it: an aggregated one as every rendered ClusterRole it selects
 so a role labelled into the tenant's is caught the same way as a widened base
 role. Neither may hold escalate, bind, impersonate, a wildcard, a group the
 AppProject denies (read from tenantDeniedNamespacedKinds), ResourceQuota,
-LimitRange or DaemonSets. The tenant role, bound on both tiers, also may not
-reach into another pod: no exec, attach, port-forward or ephemeral containers,
-and no Pod update or patch, which could replace a pod's image. The vcluster
-Application's role holds exec as the vcluster chart's host Role does, and its
-exact grants are scripts/check-vcluster-chart.py's to hold.
+LimitRange, DaemonSets or any External Secrets kind. The tenant role, bound on
+both tiers, also may not reach into another pod: no exec, attach, port-forward
+or ephemeral containers, and no Pod update or patch, which could replace a pod's
+image. The vcluster Application's role holds exec as the vcluster chart's host
+Role does, and its exact grants are scripts/check-vcluster-chart.py's to hold.
 
 Exits non-zero and names every uncovered permission.
 """
@@ -124,7 +124,11 @@ ANY_NAME = "*"
 # What a tenant's sync identity never holds, in either tier.
 NEVER_VERBS = {"*", "escalate", "bind", "impersonate"}
 OPERATOR_OWNED = {("", "resourcequotas"), ("", "limitranges")}
-# What the namespace tier never holds: a way into another pod.
+# The External Secrets controller reads with its own role, and the catalog's
+# ClusterSecretStore admits every namespace, so any of its kinds in a tenant's
+# hands reaches secrets outside the tenant's own.
+EXTERNAL_SECRETS = "external-secrets.io"
+# What the tenant role never holds, on either tier: a way into another pod.
 INTO_ANOTHER_POD = {("", "pods/exec"), ("", "pods/attach"), ("", "pods/portforward"),
                     ("", "pods/ephemeralcontainers")}
 
@@ -329,7 +333,7 @@ def tier_grants(roles, name):
 
 
 def left_out(group, resource, verb, denied, tenant):
-    """Why a tier's grant is one tenant-sync-rbac.yaml leaves out, or None."""
+    """Why a sync role's grant is one tenant-sync-rbac.yaml leaves out, or None."""
     if verb in NEVER_VERBS:
         return f"{verb} lets a sync grant or act past the role"
     if "*" in (group, resource):
@@ -338,6 +342,8 @@ def left_out(group, resource, verb, denied, tenant):
         return "the AppProject denies this group"
     if (group, resource) in OPERATOR_OWNED:
         return "the operator owns it"
+    if group == EXTERNAL_SECRETS:
+        return "the External Secrets controller reads with its own role, past the tenant's secrets"
     if (group, resource) == ("apps", "daemonsets"):
         return "it places a tenant pod on every node"
     if tenant and (group, resource) in INTO_ANOTHER_POD:
