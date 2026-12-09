@@ -16,10 +16,14 @@ main.go while the chart goes on passing them; that is exactly how the batch tier
 left, taking its types, controller, CRD and RBAC with it and leaving two arg
 lines behind.
 
-The chart side is scoped to the container `args:` block rather than the whole
-file. A bare `- --x` and a quoted `- "--x=1"` render identically to Helm, so a
-whole-file scan can be defeated by quoting, and a `--flag` mentioned in a comment
-elsewhere in the template would otherwise be read as passed.
+Both sides are read by scripts/_chart_flags.py: the chart's flags from the
+container's `args:` block alone, and the binary's from main.go read as code.
+
+This holds the chart to the binary built from the same tree. The binary a
+published chart runs is the one its appVersion names, an earlier release, and a
+flag added since then crashloops it the same way. check-runtime-contract.py
+holds the chart to that release before the charts-oci job publishes it, through
+the same reading of both sides (_chart_flags.py).
 
 Out of scope, deliberately and worth stating: `.Values.extraArgs` is rendered
 verbatim into the same args list (templates/deployment.yaml, values.yaml), so
@@ -34,29 +38,16 @@ import sys as _sys
 from pathlib import Path as _Path
 
 _sys.path.insert(0, str(_Path(__file__).resolve().parent))
-from _source_text import strip_comments
+from _chart_flags import defined_flags, passed_flags
 
 import argparse
 
 import pathlib
-import re
 import sys
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 DEPLOYMENT = ROOT / "charts" / "operator" / "templates" / "deployment.yaml"
 MAIN = ROOT / "operators" / "cmd" / "main.go"
-
-# The container's args list: the `args:` key and every line indented deeper than
-# it, so the scan stops at the sibling `env:` key rather than running to EOF.
-ARGS_BLOCK = re.compile(r"^(\s*)args:\s*$\n((?:\1[ \t].*\n|[ \t]*\n)*)", re.M)
-
-# A long flag as passed on the command line. Lowercase-and-dashes matches the
-# convention every flag in this binary already follows.
-PASSED_FLAG = re.compile(r"--([a-z][a-z0-9-]*)")
-
-# The name argument of a flag registration: flag.StringVar(&x, "name", ...) and
-# every other flag.<Type>Var in the package.
-DEFINED_FLAG = re.compile(r'flag\.\w+Var\([^,]+,\s*"([a-z][a-z0-9-]*)"')
 
 
 def main() -> int:
@@ -65,20 +56,14 @@ def main() -> int:
             print(f"FAIL  {path.relative_to(ROOT)} does not exist")
             return 1
 
-    block_match = ARGS_BLOCK.search(strip_comments(DEPLOYMENT.read_text(encoding="utf-8"), "yaml"))
-    if not block_match:
+    passed = passed_flags(DEPLOYMENT.read_text(encoding="utf-8"))
+    if passed is None:
         print(f"FAIL  no container args: block in {DEPLOYMENT.relative_to(ROOT)} —")
         print("      the parse matched nothing, so this check is asserting nothing.")
         return 1
 
-    passed = sorted(set(PASSED_FLAG.findall(block_match.group(2))))
-    # The Go side read as CODE, not as text. A commented-out flag.StringVar
-    # still looked like a definition, so a chart passing a flag the binary no
-    # longer defines passed this gate — while the real consequence is Go's flag
-    # package exiting on the unknown argument and every operator pod
-    # crashlooping at startup, which is the exact failure this gate exists to
-    # prevent. Verified by commenting one out and watching the gate pass.
-    defined = set(DEFINED_FLAG.findall(strip_comments(MAIN.read_text(encoding="utf-8"), "go")))
+    # The Go side read as CODE, not as text: see defined_flags.
+    defined = defined_flags(MAIN.read_text(encoding="utf-8"))
 
     # Neither side may be empty. Both are produced by regexes that a formatting
     # change could silently stop matching, and an empty set on either side makes

@@ -954,11 +954,12 @@ jobs:
   # rather than a mispaired release.
   #
   # The CRD half of the contract — the chart's CRDs decoding the same fields as
-  # the binary's — is reported here as a publication hold rather than failed:
-  # the chart's CRDs are generated from this tree's Go types, so a CRD change
-  # always merges ahead of the release that carries it. release.yaml's
-  # charts-oci job runs the same gate with --release and holds the operator
-  # chart until appVersion names that release.
+  # the binary's — and the flags the chart passes are reported here as a
+  # publication hold rather than failed: the chart's CRDs are generated from
+  # this tree's Go types and its flags are the ones this tree's binary defines,
+  # so a CRD change or a new flag always merges ahead of the release that
+  # carries it. release.yaml's charts-oci job runs the same gate with --release
+  # and holds the operator chart until appVersion names that release.
   #
   # fetch-depth: 0 because the check resolves appVersion to source through the
   # release tag, and a shallow checkout has no tags to resolve it with.
@@ -1072,9 +1073,7 @@ jobs:
                 --set evalRuntime.rollouts.enabled=true \
                 --set evalRuntime.evalReportsBucket=ci-smoke-bucket >/dev/null
               # networkPolicy.metricsScrapers under both engines, with an entry
-              # that carries pod labels, and the two inputs that would leave the
-              # metrics rule with no source, which admits every source, refused
-              # for that reason and no other.
+              # that carries pod labels.
               for engine in cilium kubernetes; do
                 helm template "$name" "$d" \
                   --set networkPolicy.engine="$engine" \
@@ -1082,20 +1081,53 @@ jobs:
                   --set 'networkPolicy.metricsScrapers[1].namespace=otel-agent' \
                   --set 'networkPolicy.metricsScrapers[1].podLabels.app\.kubernetes\.io/name=otel-agent' >/dev/null
               done
-              # The schema refuses each, and so does the template, for a render
-              # that skips the schema.
-              for refused in 'networkPolicy.metricsScrapers=null' 'networkPolicy.metricsScrapers=[]'; do
-                for flags in "--set-json" "--skip-schema-validation --set-json"; do
-                  # shellcheck disable=SC2086 # $flags splits into its flags on purpose
-                  if out=$(helm template "$name" "$d" $flags "$refused" 2>&1); then
-                    echo "::error::the operator chart rendered with $flags $refused, a metrics rule that admits every source"
-                    exit 1
-                  fi
-                  if ! grep -q metricsScrapers <<<"$out"; then
-                    echo "::error::the operator chart refused $flags $refused for another reason: $out"
-                    exit 1
-                  fi
+              # networkPolicy.tenantMetricsScrapers reaches the operator as the
+              # list written, pod labels included. The argument is the same under
+              # both engines, so one render reads it.
+              want='- "--tenant-metrics-scrapers=[{\"namespace\":\"otel-agent\",\"podLabels\":{\"app.kubernetes.io/name\":\"otel-agent\"}}]"'
+              rendered=$(helm template "$name" "$d" \
+                --set 'networkPolicy.tenantMetricsScrapers[0].namespace=otel-agent' \
+                --set 'networkPolicy.tenantMetricsScrapers[0].podLabels.app\.kubernetes\.io/name=otel-agent')
+              if ! grep -qF -- "$want" <<<"$rendered"; then
+                echo "::error::the operator chart does not pass networkPolicy.tenantMetricsScrapers to the operator as written; want $want"
+                exit 1
+              fi
+              # Both lists refuse the inputs that leave them naming no scraper:
+              # null, which Helm turns into an absent key, and []. The schema
+              # refuses each, and so does the template, for a render that skips
+              # the schema. Each leg is held to its own refuser's words, so a
+              # schema that stopped refusing cannot pass on the template's
+              # refusal. A namespace no namespace can have is refused by the
+              # schema too, as the operator refuses it at startup.
+              for key in metricsScrapers tenantMetricsScrapers; do
+                for refused in "networkPolicy.$key=null" "networkPolicy.$key=[]"; do
+                  for leg in schema template; do
+                    if [ "$leg" = schema ]; then
+                      flags="--set-json"
+                      says="values don't meet the specifications of the schema"
+                    else
+                      flags="--skip-schema-validation --set-json"
+                      says="networkPolicy.$key names no scraper"
+                    fi
+                    # shellcheck disable=SC2086 # $flags splits into its flags on purpose
+                    if out=$(helm template "$name" "$d" $flags "$refused" 2>&1); then
+                      echo "::error::the operator chart rendered with $flags $refused, a list naming no scraper"
+                      exit 1
+                    fi
+                    if ! grep -qF -- "$says" <<<"$out" || ! grep -q -- "$key" <<<"$out"; then
+                      echo "::error::the operator chart refused $flags $refused, but not by its $leg: $out"
+                      exit 1
+                    fi
+                  done
                 done
+                if out=$(helm template "$name" "$d" --set-json "networkPolicy.$key=[{\"namespace\":\"Bad_NS\"}]" 2>&1); then
+                  echo "::error::the operator chart rendered networkPolicy.$key naming the namespace Bad_NS"
+                  exit 1
+                fi
+                if ! grep -qF -- "/networkPolicy/$key/0/namespace" <<<"$out"; then
+                  echo "::error::the operator chart refused networkPolicy.$key naming Bad_NS for another reason: $out"
+                  exit 1
+                fi
               done
             else
               helm template "$name" "$d" >/dev/null
