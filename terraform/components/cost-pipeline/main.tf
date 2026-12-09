@@ -50,14 +50,17 @@ data "aws_region" "current" {}
 # `apply` whenever landing-zone's state was absent.
 ################################################################################
 
+# ssm-producer: landing-zone's org-cost component.
 data "aws_ssm_parameter" "cur_export_bucket" {
   name = "/platform/org/cost/cur-export-bucket"
 }
 
+# ssm-producer: landing-zone's org-cost component.
 data "aws_ssm_parameter" "cur_export_prefix" {
   name = "/platform/org/cost/cur-export-prefix"
 }
 
+# ssm-producer: landing-zone's org-cost component.
 data "aws_ssm_parameter" "cur_export_name" {
   name = "/platform/org/cost/cur-export-name"
 }
