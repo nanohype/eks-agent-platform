@@ -229,8 +229,6 @@ func sortedPorts(set map[int]bool) []int {
 var notEgressLegs = map[string]string{
 	"otelExporterEndpoint": "gives the address rather than allowing one — the other half of this seam, " +
 		"held by TestStampedEndpointAddressesThePortItsProtocolSpeaks",
-	"ensureTenantIngressPolicy": "the opposite direction: it admits the collector's scrape INTO the tenant " +
-		"namespace and names no OTLP port, so the address stamped on a pod says nothing about it",
 }
 
 func TestEveryFunctionNamingTheCollectorIsCovered(t *testing.T) {
@@ -244,7 +242,9 @@ func TestEveryFunctionNamingTheCollectorIsCovered(t *testing.T) {
 		covered[leg.name] = true
 	}
 
+	naming := map[string]bool{}
 	for _, fn := range functionsNamingTheCollector(t) {
+		naming[fn] = true
 		if covered[fn] {
 			continue
 		}
@@ -254,9 +254,15 @@ func TestEveryFunctionNamingTheCollectorIsCovered(t *testing.T) {
 		t.Errorf("%s names the collector namespace and no leg in telemetryEgressLegs covers it; "+
 			"its ports are never compared against the address the operator stamps", fn)
 	}
+	// An exemption outlives its reason in two ways: the function goes, or it
+	// stops naming the collector. Either way nothing reaches it, and it would
+	// excuse whatever next takes the name.
 	for name := range notEgressLegs {
-		if !nameIsDeclared(t, name) {
+		switch {
+		case !nameIsDeclared(t, name):
 			t.Errorf("notEgressLegs excuses %s, which this package does not declare; delete the entry rather than leaving an exemption nothing can reach", name)
+		case !naming[name]:
+			t.Errorf("notEgressLegs excuses %s, which no longer names the collector namespace; delete the entry rather than leaving an exemption nothing can reach", name)
 		}
 	}
 }

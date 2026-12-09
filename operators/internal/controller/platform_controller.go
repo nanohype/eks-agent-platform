@@ -71,6 +71,15 @@ type PlatformReconciler struct {
 	// endpoint) or a vanilla NetworkPolicy. Wired by main.go from the chart.
 	NetworkEngine string
 
+	// TenantMetricsScrapers are the pods each Platform namespace's tenant-ingress
+	// policy admits to scrape its workloads. Wired by main.go from
+	// --tenant-metrics-scrapers, which the chart renders from
+	// networkPolicy.tenantMetricsScrapers and main.go refuses when empty. Left
+	// empty here, as in unit-test paths that construct the reconciler directly,
+	// the policy carries no scrape rule rather than one with no source, which
+	// would admit every source.
+	TenantMetricsScrapers []MetricsScraper
+
 	// AWS — wired by main.go from operatorconfig + awsclients. May be nil
 	// in unit-test paths that exercise only k8s-side reconciliation.
 	IAM awsclients.IAM
