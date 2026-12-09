@@ -10,11 +10,13 @@ import (
 	"context"
 	"errors"
 	"path"
+	"reflect"
 	"strings"
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -85,7 +87,9 @@ func argoCDSyncServiceAccount(accounts []interface{}, server, namespace string) 
 // project the operator writes for a Platform (its own, and on the vcluster tier
 // the vcluster Application's) matches an entry, as Argo CD matches, and the
 // entry names a ServiceAccount the operator writes in the API that destination
-// serves. Turning the switch on cannot strand a tenant or its vcluster.
+// serves. Turning the switch on cannot strand a tenant or its vcluster. On the
+// vcluster tier the Platform's project reaches the vcluster alone, and nothing
+// of the tenant's sync identity is written on the host.
 func TestEveryPlatformProjectNamesASyncServiceAccount(t *testing.T) {
 	for _, isolation := range []string{"namespace", isolationVCluster} {
 		t.Run(isolation, func(t *testing.T) {
@@ -113,7 +117,23 @@ func TestEveryPlatformProjectNamesASyncServiceAccount(t *testing.T) {
 				if err := r.ensureVClusterSyncProject(ctx, p, r.VClusterCfg); err != nil {
 					t.Fatalf("ensureVClusterSyncProject: %v", err)
 				}
-				projects = map[string]int{p.Name: 2, vclusterProjectName(p): 1}
+				projects = map[string]int{p.Name: 1, vclusterProjectName(p): 1}
+				ap := &unstructured.Unstructured{}
+				ap.SetGroupVersionKind(appProjectGVK)
+				if err := host.Get(ctx, client.ObjectKey{Namespace: argoCDNamespace, Name: p.Name}, ap); err != nil {
+					t.Fatalf("get AppProject %s: %v", p.Name, err)
+				}
+				destinations, _, _ := unstructured.NestedSlice(ap.Object, "spec", "destinations")
+				if want := []interface{}{map[string]interface{}{"server": vclusterInClusterServer(p), "namespace": "*"}}; !reflect.DeepEqual(destinations, want) {
+					t.Errorf("the vcluster tier's Platform project allows %v, want its vcluster alone, %v", destinations, want)
+				}
+				key := client.ObjectKey{Namespace: PlatformNamespace(p), Name: tenantSyncServiceAccount}
+				if err := host.Get(ctx, key, &corev1.ServiceAccount{}); !apierrors.IsNotFound(err) {
+					t.Errorf("the host's %s ServiceAccount on the vcluster tier: %v, want none", tenantSyncServiceAccount, err)
+				}
+				if err := host.Get(ctx, key, &rbacv1.RoleBinding{}); !apierrors.IsNotFound(err) {
+					t.Errorf("the host's %s RoleBinding on the vcluster tier: %v, want none", tenantSyncServiceAccount, err)
+				}
 			}
 			for name, want := range projects {
 				ap := &unstructured.Unstructured{}
@@ -163,7 +183,7 @@ func namesAnAccount(ctx context.Context, t *testing.T, p *platformv1alpha1.Platf
 }
 
 // TestTenantSyncIdentityRepairsItsBinding: the sync ServiceAccount is bound to
-// what a tenant's Applications may write, on either tier. A binding under the operator's name
+// what a tenant's Applications may write, on the namespace tier. A binding under the operator's name
 // bound to anything else, a namespaced Role sharing the ClusterRole's name
 // among them, is deleted and written again, finalizers and all, since a
 // RoleBinding's roleRef cannot change and the tenant's own syncs can rewrite
@@ -200,8 +220,7 @@ func TestTenantSyncIdentityRepairsItsBinding(t *testing.T) {
 		wantRole    string
 		wantDeletes int
 	}{
-		{name: "none yet, namespace tier", isolation: "namespace", wantRole: tenantSyncClusterRole},
-		{name: "none yet, vcluster tier", isolation: isolationVCluster, wantRole: tenantSyncClusterRole},
+		{name: "none yet", isolation: "namespace", wantRole: tenantSyncClusterRole},
 		{name: "bound right, wrong subjects", isolation: "namespace", live: []client.Object{live(clusterRole(tenantSyncClusterRole))},
 			wantRole: tenantSyncClusterRole},
 		{name: "bound right, system:authenticated added", isolation: "namespace",
@@ -210,12 +229,12 @@ func TestTenantSyncIdentityRepairsItsBinding(t *testing.T) {
 		{name: "bound right, another namespace's ServiceAccount added", isolation: "namespace",
 			live:     []client.Object{widened(rbacv1.Subject{Kind: rbacv1.ServiceAccountKind, Name: "default", Namespace: "elsewhere"})},
 			wantRole: tenantSyncClusterRole},
-		{name: "bound to the vcluster Application's role", isolation: isolationVCluster, live: []client.Object{live(clusterRole(vclusterSyncClusterRole))},
+		{name: "bound to the vcluster Application's role", isolation: "namespace", live: []client.Object{live(clusterRole(vclusterSyncClusterRole))},
 			wantRole: tenantSyncClusterRole, wantDeletes: 1},
 		{name: "bound to a namespaced Role of the same name", isolation: "namespace",
 			live:     []client.Object{live(rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "Role", Name: tenantSyncClusterRole})},
 			wantRole: tenantSyncClusterRole, wantDeletes: 1},
-		{name: "bound elsewhere and held by a finalizer", isolation: isolationVCluster,
+		{name: "bound elsewhere and held by a finalizer", isolation: "namespace",
 			live:     []client.Object{live(clusterRole("admin"), "tenant.example/hold")},
 			wantRole: tenantSyncClusterRole, wantDeletes: 1},
 	} {
@@ -267,6 +286,37 @@ func TestTenantSyncIdentityRepairsItsBinding(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestVClusterTierWritesNoHostSyncIdentity: on the vcluster tier a tenant's
+// Applications sync into the vcluster alone, so the operator writes no sync
+// ServiceAccount or binding in the host namespace, and leaves one it finds
+// there as it is. A vcluster-tier Platform with no vcluster configured gets a
+// project with no destination at all, rather than the host namespace.
+func TestVClusterTierWritesNoHostSyncIdentity(t *testing.T) {
+	ctx := context.Background()
+	s := syncIdentityScheme(t)
+	p := syncIdentityPlatform(isolationVCluster)
+	key := client.ObjectKey{Namespace: PlatformNamespace(p), Name: tenantSyncServiceAccount}
+	cl := fake.NewClientBuilder().WithScheme(s).Build()
+	r := &PlatformReconciler{Client: cl, Scheme: s, VClusterCfg: testVClusterCfg}
+	if err := r.ensureTenantSyncIdentity(ctx, p); err != nil {
+		t.Fatalf("ensureTenantSyncIdentity: %v", err)
+	}
+	if err := cl.Get(ctx, key, &corev1.ServiceAccount{}); !apierrors.IsNotFound(err) {
+		t.Errorf("the host's %s ServiceAccount: %v, want none", tenantSyncServiceAccount, err)
+	}
+	if err := cl.Get(ctx, key, &rbacv1.RoleBinding{}); !apierrors.IsNotFound(err) {
+		t.Errorf("the host's %s RoleBinding: %v, want none", tenantSyncServiceAccount, err)
+	}
+
+	t.Run("no vcluster configured, no destination", func(t *testing.T) {
+		r := &PlatformReconciler{Client: fake.NewClientBuilder().WithScheme(s).Build(), Scheme: s}
+		destinations, accounts := r.tenantDestinations(p)
+		if len(destinations) != 0 || len(accounts) != 0 {
+			t.Errorf("destinations %v and accounts %v with no vcluster configured, want none", destinations, accounts)
+		}
+	})
 }
 
 // TestTenantSyncIdentityReadsItsBindingPastTheCache: the binding is read
@@ -384,12 +434,12 @@ func TestSyncIdentityReportsARefusedWrite(t *testing.T) {
 				}
 				return c.Get(ctx, key, obj, opts...)
 			}}},
-		{name: "stale RoleBinding delete", isolation: isolationVCluster, objects: []client.Object{staleBinding},
+		{name: "stale RoleBinding delete", isolation: "namespace", objects: []client.Object{staleBinding},
 			want: "delete the one bound to ClusterRole " + vclusterSyncClusterRole, funcs: interceptor.Funcs{
 				Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
 					return refused
 				}}},
-		{name: "held binding's finalizers", isolation: isolationVCluster, objects: []client.Object{heldBinding},
+		{name: "held binding's finalizers", isolation: "namespace", objects: []client.Object{heldBinding},
 			want: "clear the finalizers of the one bound to ClusterRole " + vclusterSyncClusterRole, funcs: interceptor.Funcs{
 				Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
 					if _, ok := obj.(*rbacv1.RoleBinding); ok {

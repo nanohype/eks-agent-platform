@@ -258,19 +258,35 @@ func TestPlatformReconciler_VClusterTier_ObservablyChangesReconciliation(t *test
 		t.Fatalf("unexpected error getting host tenant-runtime SA: %v", err)
 	}
 
-	// 2b. The Argo CD sync identities: on the host, the tenant's bound to what a
-	//     tenant's Applications may write, as on the namespace tier, and the
-	//     vcluster Application's bound to what installing the vcluster takes;
-	//     inside the vcluster, a ServiceAccount holding its cluster-admin.
-	for sa, role := range map[string]string{
-		"argocd-sync":          "eks-agent-platform-tenant-sync",
-		"argocd-vcluster-sync": "eks-agent-platform-vcluster-sync",
-	} {
-		var syncBinding rbacv1.RoleBinding
-		if err := k8sClient.Get(ctx, types.NamespacedName{Name: sa, Namespace: tenantNS}, &syncBinding); err != nil {
-			t.Errorf("the host RoleBinding for %s was not written: %v", sa, err)
-		} else if syncBinding.RoleRef.Name != role {
-			t.Errorf("the host RoleBinding for %s binds %q, want %s", sa, syncBinding.RoleRef.Name, role)
+	// 2b. The Argo CD sync identities: on the host, the vcluster Application's
+	//     alone, bound to what installing the vcluster takes; the tenant's
+	//     Applications sync into the vcluster only, as a ServiceAccount inside
+	//     it holding its cluster-admin, and the Platform's project names no
+	//     destination on the host.
+	var syncBinding rbacv1.RoleBinding
+	if err := k8sClient.Get(ctx, types.NamespacedName{Name: "argocd-vcluster-sync", Namespace: tenantNS}, &syncBinding); err != nil {
+		t.Errorf("the host RoleBinding for argocd-vcluster-sync was not written: %v", err)
+	} else if syncBinding.RoleRef.Name != "eks-agent-platform-vcluster-sync" {
+		t.Errorf("the host RoleBinding for argocd-vcluster-sync binds %q, want eks-agent-platform-vcluster-sync", syncBinding.RoleRef.Name)
+	}
+	for _, obj := range []client.Object{&rbacv1.RoleBinding{}, &corev1.ServiceAccount{}} {
+		if err := k8sClient.Get(ctx, types.NamespacedName{Name: "argocd-sync", Namespace: tenantNS}, obj); !apierrors.IsNotFound(err) {
+			t.Errorf("the host's argocd-sync %T on the vcluster tier: %v, want none", obj, err)
+		}
+	}
+	platformProject := &unstructured.Unstructured{}
+	platformProject.SetGroupVersionKind(schema.GroupVersionKind{Group: "argoproj.io", Version: "v1alpha1", Kind: "AppProject"})
+	if err := k8sClient.Get(ctx, types.NamespacedName{Name: p.Name, Namespace: "argocd"}, platformProject); err != nil {
+		t.Errorf("the Platform's project was not written: %v", err)
+	} else {
+		destinations, _, _ := unstructured.NestedSlice(platformProject.Object, "spec", "destinations")
+		for _, raw := range destinations {
+			if d, _ := raw.(map[string]interface{}); d["server"] == "https://kubernetes.default.svc" {
+				t.Errorf("the Platform's project on the vcluster tier allows the host destination %v, want its vcluster alone", d)
+			}
+		}
+		if len(destinations) != 1 {
+			t.Errorf("the Platform's project allows %d destinations, want its vcluster alone: %v", len(destinations), destinations)
 		}
 	}
 	var vcSyncSA corev1.ServiceAccount

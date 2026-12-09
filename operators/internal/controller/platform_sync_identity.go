@@ -37,11 +37,12 @@ import (
 // (docs/runbooks/deploy-end-to-end.md).
 const (
 	// tenantSyncServiceAccount is the sync identity's ServiceAccount: in the
-	// tenant namespace on the host, and in kube-system inside a vcluster.
+	// tenant namespace on the host on the namespace tier, and in kube-system
+	// inside the vcluster on the vcluster tier.
 	tenantSyncServiceAccount = "argocd-sync"
 
 	// tenantSyncClusterRole is what a tenant's Applications may write in its
-	// namespace, on either tier. The operator chart ships it, aggregated from
+	// namespace on the namespace tier. The operator chart ships it, aggregated from
 	// the ClusterRoles labelled agents.nanohype.dev/aggregate-to-tenant-sync, so
 	// the platform can widen it for a kind its tenants ship without an operator
 	// release.
@@ -51,8 +52,8 @@ const (
 	// Application syncs as, in the tenant namespace on the host. It is not the
 	// tenant's: the Application syncs through a project of its own
 	// (vclusterProjectName), so no Application of the tenant's can sync as it.
-	// A pod in that namespace can still run as it, as one can as the vcluster's
-	// own vc-vcluster, until eks-gitops' admission policy refuses both (ADR 0003).
+	// Nor can one run a pod as it, or as the vcluster's own vc-vcluster: on the
+	// vcluster tier the Platform's project holds no destination on the host.
 	vclusterSyncServiceAccount = "argocd-vcluster-sync"
 
 	// vclusterSyncClusterRole is what the vcluster Application writes into the
@@ -67,34 +68,49 @@ const (
 	vclusterSyncBindingName = "eks-agent-platform-argocd-sync"
 )
 
-// tenantDestinationServiceAccounts renders the AppProject's
-// destinationServiceAccounts: one entry for each destination the project allows,
-// so no destination is left without an identity once impersonation is on. A
-// vcluster destination syncs as the sync ServiceAccount inside the vcluster.
-func tenantDestinationServiceAccounts(p *platformv1alpha1.Platform, vcluster bool) []interface{} {
-	accounts := []interface{}{
-		map[string]interface{}{
-			"server":                hostClusterServer,
-			"namespace":             PlatformNamespace(p),
-			"defaultServiceAccount": tenantSyncServiceAccount,
-		},
+// tenantDestinations renders the Platform's AppProject's destinations and its
+// destinationServiceAccounts together, one identity for each destination, so
+// none is left without one once impersonation is on. The namespace tier
+// deploys into the tenant namespace on the host, as the sync ServiceAccount
+// there. The vcluster tier deploys into its registered vcluster alone, as the
+// sync ServiceAccount inside it, and holds no destination on the host, so no
+// tenant Application writes beside the vcluster's control plane (ADR 0008). A
+// vcluster-tier Platform with no vcluster configured has no destination at all.
+func (r *PlatformReconciler) tenantDestinations(p *platformv1alpha1.Platform) (destinations, accounts []interface{}) {
+	if p.Spec.Isolation != isolationVCluster {
+		return []interface{}{map[string]interface{}{
+				"server":    hostClusterServer,
+				"namespace": PlatformNamespace(p),
+			}}, []interface{}{map[string]interface{}{
+				"server":                hostClusterServer,
+				"namespace":             PlatformNamespace(p),
+				"defaultServiceAccount": tenantSyncServiceAccount,
+			}}
 	}
-	if vcluster {
-		accounts = append(accounts, map[string]interface{}{
+	if r.VClusterCfg.ChartRepoURL == "" {
+		return []interface{}{}, []interface{}{}
+	}
+	return []interface{}{map[string]interface{}{
+			"server":    vclusterInClusterServer(p),
+			"namespace": "*",
+		}}, []interface{}{map[string]interface{}{
 			"server":                vclusterInClusterServer(p),
 			"namespace":             "*",
 			"defaultServiceAccount": metav1.NamespaceSystem + ":" + tenantSyncServiceAccount,
-		})
-	}
-	return accounts
+		}}
 }
 
 // ensureTenantSyncIdentity writes the Platform's sync ServiceAccount and binds it
-// to tenantSyncClusterRole in the tenant namespace, on either tier. The binding
-// is read past the manager's cache (directReads), so the operator holds no
-// informer over every RoleBinding in the cluster, and a binding ensureSyncBinding
-// has just deleted is never read back from it.
+// to tenantSyncClusterRole in the tenant namespace, on the namespace tier. On the
+// vcluster tier the tenant's syncs go into the vcluster alone, as the identity
+// inside it (ensureVClusterSyncIdentity), so nothing is written on the host. The
+// binding is read past the manager's cache (directReads), so the operator holds
+// no informer over every RoleBinding in the cluster, and a binding
+// ensureSyncBinding has just deleted is never read back from it.
 func (r *PlatformReconciler) ensureTenantSyncIdentity(ctx context.Context, p *platformv1alpha1.Platform) error {
+	if p.Spec.Isolation == isolationVCluster {
+		return nil
+	}
 	if err := r.ensureSyncServiceAccount(ctx, p, tenantSyncServiceAccount); err != nil {
 		return fmt.Errorf("ensure sync ServiceAccount: %w", err)
 	}
