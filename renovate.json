@@ -27,6 +27,13 @@
       "groupName": "eval-runner-tools"
     },
     {
+      "description": "Envoy AI Gateway travels in its own PR rather than the all-non-major group. Its pin decides the CRDs `make gateway-crds` copies into operators/test/gatewaycontract/testdata, with those of the Envoy Gateway and Gateway API it runs on, so a bump leaves them at the previous release and the vendored-CRD drift check fails until the target is re-run. The gatewaycontract suite then says whether the operator still fits the new CRDs, and the doc-contract gate fails until the prose that names the AI Gateway version names the new one. That failure has to hold back only this PR.",
+      "matchManagers": ["custom.regex"],
+      "matchFileNames": ["operators/Makefile"],
+      "matchDepNames": ["github.com/envoyproxy/ai-gateway"],
+      "groupName": "gateway-data-plane"
+    },
+    {
       "description": "kubectl in the eval-runner image stays on the minor of the org's EKS cluster version target (landing-zone's cluster_version default), whose \u00b11 version-skew window also covers clusters one minor either side of it. Renovate proposes that minor's patches and nothing outside it. Moving the minor follows a change of the cluster version target, and is made in the same change that moves this range.",
       "matchManagers": ["custom.regex"],
       "matchFileNames": ["packages/eval-runner/Dockerfile"],
@@ -139,6 +146,14 @@
       "depNameTemplate": "kubernetes/kubernetes",
       "datasourceTemplate": "github-releases",
       "extractVersionTemplate": "^v?(?<version>\\d+\\.\\d+)"
+    },
+    {
+      "description": "The Envoy AI Gateway release the ModelGateway reconciler renders for. `make gateway-crds` copies its CRDs, and those of the Envoy Gateway and Gateway API releases it names, into the gatewaycontract suite.",
+      "customType": "regex",
+      "managerFilePatterns": ["/^operators/Makefile$/"],
+      "matchStrings": ["AI_GATEWAY_VERSION \\?= (?<currentValue>v\\S+)"],
+      "depNameTemplate": "github.com/envoyproxy/ai-gateway",
+      "datasourceTemplate": "go"
     },
     {
       "description": "promtool. The SLO assertions execute real PromQL against synthetic series through this binary, so its version decides what those tests actually prove \u2014 a pin ageing here is a silent change in the semantics being asserted, not a stale convenience.",

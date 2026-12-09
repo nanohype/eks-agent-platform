@@ -22,9 +22,10 @@ import (
 	platformv1alpha1 "github.com/nanohype/eks-agent-platform/operators/api/platform/v1alpha1"
 )
 
-// errAPIServer stands for any refusal from the API server that is neither
-// NotFound nor a missing kind: a failure the reconciler has to return for a
-// retry, never read as a state of the gateway.
+// errAPIServer stands for any failed API call that is neither NotFound, a
+// missing kind, nor the API server refusing the object as rendered, which
+// modelgateway_strict_test.go covers: a failure the reconciler has to return
+// for a retry, never read as a state of the gateway.
 var errAPIServer = errors.New("apiserver unavailable")
 
 // isKind reports whether obj is a generated resource of the given kind.
