@@ -314,8 +314,10 @@ func vclusterControlPlaneSelector() map[string]string {
 // but the vcluster syncer MUST reach the host API to read its config and sync
 // objects, or its pod crash-loops on `dial tcp <apiserver>:443: i/o timeout`.
 // Scoping the allowance to the vcluster pod's own labels (not the namespace-wide
-// selector) keeps the host API unreachable from every tenant workload pod, which
-// is the whole point of the tier — only the trusted syncer gets through.
+// selector) keeps the host API unreachable from tenant workload pods that do not
+// carry them. A tenant Application aimed at the host namespace can create a pod
+// with any labels, these among them, and nothing holds them to the vcluster's
+// own StatefulSet yet (ADR 0003).
 //
 // The rule is additive to the namespace-wide tenant egress under cilium (per-
 // endpoint allow-lists union), so the vcluster pod keeps DNS/gateway/OTel
