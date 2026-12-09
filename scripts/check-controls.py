@@ -931,6 +931,15 @@ CONTROLS = [
     ),
     Control(
         gate="check-ssm-contract.py",
+        path="operators/internal/controller/platform_datastore_policy.go",
+        before="out, err := r.SSM.GetParameter(ctx, &ssm.GetParameterInput{Name: aws.String(path)})",
+        after="var out *ssm.GetParameterOutput\n\tvar err error",
+        catches="a reader KNOWN_READERS still names after its SSM read moved elsewhere. The entry "
+        "would excuse whatever read next takes the function's name",
+        expect_output="KNOWN_READERS names functions that no longer read SSM",
+    ),
+    Control(
+        gate="check-ssm-contract.py",
         path="terraform/components/kill-switch/main.tf",
         # A parameter ADDED beside the others, not one renamed. Renaming a
         # published key also leaves the operator decoding a key nothing writes,
