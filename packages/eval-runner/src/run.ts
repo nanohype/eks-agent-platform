@@ -1,4 +1,4 @@
-import { AgentError } from '@eks-agent/core';
+import { AgentError } from '@nanohype/eks-agent-core';
 
 import { asAgentError } from './model.js';
 import type { CaseResult, EvalCase, ModelBackend } from './types.js';

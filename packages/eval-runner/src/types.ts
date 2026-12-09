@@ -1,4 +1,4 @@
-import type { StopReason } from '@eks-agent/core';
+import type { StopReason } from '@nanohype/eks-agent-core';
 
 /**
  * Re-exported so a consumer of the runner's result types gets the stop-reason

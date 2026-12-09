@@ -1,5 +1,5 @@
 {
-  "name": "@eks-agent/gateway-conformance",
+  "name": "@nanohype/eks-agent-gateway-conformance",
   "version": "0.1.0",
   "type": "module",
   "private": true,

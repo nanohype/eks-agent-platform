@@ -1,8 +1,8 @@
 ---
-'@eks-agent/core': minor
+'@nanohype/eks-agent-core': minor
 ---
 
-`@eks-agent/core` now carries the model-call message vocabulary: `Message` (with the prompt-cache breakpoint flag) and the `StopReason` union, exported from a new `messages` module.
+`@nanohype/eks-agent-core` now carries the model-call message vocabulary: `Message` (with the prompt-cache breakpoint flag) and the `StopReason` union, exported from a new `messages` module.
 
 These are plain types, not zod schemas, and the CRD drift gate deliberately does not see them — they describe a request a caller builds and a field it reads back, not a resource parsed off the API server.
 

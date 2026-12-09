@@ -35,7 +35,7 @@ one is configured, so imported spend can reach the kill-switch signal (see
 ``IMPORTED_ESTIMATE_USD_PER_M``).
 
 The pricing table is generated from the same JSON source of truth the
-TypeScript ``@eks-agent/pricing`` package imports
+TypeScript ``@nanohype/eks-agent-pricing`` package imports
 (``packages/pricing/src/data/bedrock-pricing.json``); a CI drift gate keeps the
 two in lockstep. Prices are USD per 1,000,000 tokens.
 

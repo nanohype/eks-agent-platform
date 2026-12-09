@@ -13,7 +13,7 @@ publish can succeed:
 
   publishConfig   Without a registry here, the publish goes wherever the
                   publishing machine's npm configuration points: a scoped
-                  registry entry sends @eks-agent/* elsewhere, and trusted
+                  registry entry sends @nanohype/eks-agent-* elsewhere, and trusted
                   publishing and provenance are the npm registry's. pnpm also
                   reads a `@<scope>:registry` key in publishConfig, ahead of
                   publishConfig.registry, so that key is held to npm too.

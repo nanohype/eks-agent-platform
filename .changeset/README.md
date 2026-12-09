@@ -1,6 +1,6 @@
 # Changesets
 
-This repo uses [changesets](https://github.com/changesets/changesets) to manage versioning + the CHANGELOG for the `@eks-agent/*` npm packages.
+This repo uses [changesets](https://github.com/changesets/changesets) to manage versioning + the CHANGELOG for the `@nanohype/eks-agent-*` npm packages.
 
 ## When to add a changeset
 
@@ -25,10 +25,10 @@ While the packages are below 1.0.0, a breaking change takes `minor`. Semver trea
 
 ## Linked packages
 
-The three published `@eks-agent/*` packages, `core`, `pricing` and `client`, are **linked** in `config.json`. Those released together take one version: the highest version any of the three holds, raised by the highest bump any released one carries. A linked package that is not being released keeps its version. `pricing` and `client` depend on `core`, so versions that move together tell consumers which releases belong together.
+The three published `@nanohype/eks-agent-*` packages, `core`, `pricing` and `client`, are **linked** in `config.json`. Those released together take one version: the highest version any of the three holds, raised by the highest bump any released one carries. A linked package that is not being released keeps its version. `pricing` and `client` depend on `core`, so versions that move together tell consumers which releases belong together.
 
 ## Commit-type convention
 
 Commit types like `feat:` and `fix:` do **not** auto-generate changesets — that's deliberate. Conventional-commits drives the commit-message gate (commitlint), changesets drives the release-bump gate. Both are required because they answer different questions: commitlint says "is this commit's intent legible?"; changesets says "what version should we ship?".
 
-`harden:` commits typically touch infra/security and don't need a changeset, but if a `harden:` commit happens to touch a published package (e.g., adding a security-related option to `@eks-agent/client`), include a changeset.
+`harden:` commits typically touch infra/security and don't need a changeset, but if a `harden:` commit happens to touch a published package (e.g., adding a security-related option to `@nanohype/eks-agent-client`), include a changeset.

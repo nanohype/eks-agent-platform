@@ -4,7 +4,7 @@
  *
  * The single source of truth for Bedrock model prices is
  * packages/pricing/src/data/bedrock-pricing.json — the same file the
- * TypeScript @eks-agent/pricing package imports. This script renders that
+ * TypeScript @nanohype/eks-agent-pricing package imports. This script renders that
  * data into terraform/components/cost-pipeline/lambda/pricing_data.py so the
  * Lambda meters spend against the identical numbers, with no second
  * hand-maintained table to drift.
@@ -48,10 +48,11 @@ function render() {
 # packages/pricing/src/data/bedrock-pricing.json — DO NOT EDIT.
 #
 # Bedrock on-demand prices, USD per 1,000,000 tokens. This table is the Python
-# projection of the pricing SSOT the TypeScript @eks-agent/pricing package
-# imports; a CI drift gate (\`node scripts/gen-lambda-pricing.mjs --check\`)
-# fails the build if the two diverge. To change a price, edit the JSON and
-# regenerate — never hand-edit this file.
+# projection of the pricing SSOT the TypeScript @nanohype/eks-agent-pricing
+# package imports; a CI drift gate
+# (\`node scripts/gen-lambda-pricing.mjs --check\`) fails the build if the two
+# diverge. To change a price, edit the JSON and regenerate — never hand-edit
+# this file.
 
 PRICING: dict[str, dict[str, float]] = {
 ${rows}

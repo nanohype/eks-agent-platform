@@ -3,7 +3,7 @@
 
 A ModelGateway route publishes a wire format on `status.routes[].api`. The
 operator forwards `string(route.API)` verbatim; the eval-runner branches on it to
-choose a request body; `@eks-agent/core` re-declares it as a zod enum for every
+choose a request body; `@nanohype/eks-agent-core` re-declares it as a zod enum for every
 other TypeScript consumer. Three declarations of one closed set, in two
 languages, with a JSON boundary between them.
 
@@ -20,7 +20,7 @@ Three sources, so three ways to drift:
     Go marker rather than trusting it: the marker only matters once
     controller-gen has run.
   * The eval-runner's `RouteAPI` union decides which request body is sent.
-  * `@eks-agent/core`'s zod enum validates CRs read back out of the cluster,
+  * `@nanohype/eks-agent-core`'s zod enum validates CRs read back out of the cluster,
     and zod strips what it does not model — so a missing member is silent
     there too.
 

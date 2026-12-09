@@ -20,7 +20,7 @@ WHAT COUNTS AS A NAMED PATH
 
 The second rule is deliberately narrow, and the narrowness is the design. A
 permissive detector reported 172 candidates here, almost all of them npm scopes
-(`@eks-agent/core`), branch prefixes (`feat/`), SSM parameter paths and bare
+(`@nanohype/eks-agent-core`), branch prefixes (`feat/`), SSM parameter paths and bare
 filenames whose directory the prose left implicit — and a gate whose output is
 mostly noise is a gate people stop reading, which is a slower way of not having
 one. Keying on the repo's real top-level directories separates a claim about
@@ -61,7 +61,7 @@ BACKTICK = re.compile(r"`([^`\n]+)`")
 
 # The repository's own top-level directories. A backticked token counts as a
 # claim about THIS repo only when it starts with one of these — which is what
-# separates `charts/tenant/values.yaml` from an npm scope (`@eks-agent/core`), a
+# separates `charts/tenant/values.yaml` from an npm scope (`@nanohype/eks-agent-core`), a
 # branch prefix (`feat/`), an SSM path (`/eks-agent-platform/...`) and a bare
 # filename whose directory the prose left implicit (`main.tf`).
 #

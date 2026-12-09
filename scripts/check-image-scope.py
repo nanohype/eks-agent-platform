@@ -101,7 +101,7 @@ IMAGES = {
             dockerfile="packages/eval-runner/Dockerfile",
             # The same selector as packages/eval-runner/Dockerfile's build step:
             # the scope is the set of packages that build compiles.
-            selector="@eks-agent/eval-runner...",
+            selector="@nanohype/eks-agent-eval-runner...",
             package_dir="packages/eval-runner/",
             inputs=(*ROOT_INPUTS, ".github/actions/eval-runner-image-check/"),
         ),
@@ -260,8 +260,8 @@ def self_test() -> int:
     root = ROOT.resolve()
     listing = json.dumps(
         [{"name": n, "path": str(root / d)} for n, d in (
-            ("@eks-agent/eval-runner", "packages/eval-runner"),
-            ("@eks-agent/pricing", "packages/pricing"),
+            ("@nanohype/eks-agent-eval-runner", "packages/eval-runner"),
+            ("@nanohype/eks-agent-pricing", "packages/pricing"),
         )]
     )
     if package_dirs(listing, eval_runner.package_dir) != ["packages/eval-runner/", "packages/pricing/"]:

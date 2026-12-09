@@ -14,7 +14,7 @@ allowBuilds:
 minimumReleaseAge: 4320
 
 # Force patched transitive versions to clear known advisories. ws, form-data and
-# ip-address ship at runtime via @kubernetes/client-node inside @eks-agent/client;
+# ip-address ship at runtime via @kubernetes/client-node inside @nanohype/eks-agent-client;
 # the rest are dev-tree (vitest/tsx, changesets). read-yaml-file is held on v2 so it
 # pulls js-yaml 4 and the vulnerable js-yaml 3.x line drops out entirely. It stops
 # at v2 because v3 is ESM-only: @manypkg/get-packages, through which every changesets

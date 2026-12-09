@@ -32,12 +32,12 @@ COPY . .
 
 RUN pnpm install --frozen-lockfile
 
-# `@eks-agent/eval-runner...` selects eval-runner and every workspace package it
+# `@nanohype/eks-agent-eval-runner...` selects eval-runner and every workspace package it
 # depends on (core, pricing), and pnpm runs each one's own build script in
 # dependency order, pricing's copy of its data file into dist among them. The
 # bundle inlines core and pricing from those dist entry points.
-RUN pnpm --filter "@eks-agent/eval-runner..." build \
-    && pnpm --filter @eks-agent/eval-runner bundle
+RUN pnpm --filter "@nanohype/eks-agent-eval-runner..." build \
+    && pnpm --filter @nanohype/eks-agent-eval-runner bundle
 
 # ── runtime stage: slim node + the OS tools the workflow shells to ──────────
 FROM node:26-trixie-slim@sha256:0266f6c9d930c7e62881a56f737231ea23fc02b0e96703da0784a09032f71389 AS runtime
