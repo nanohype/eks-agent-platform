@@ -8,9 +8,32 @@ package controller
 
 import (
 	"errors"
+	"unicode/utf8"
 
 	"github.com/aws/smithy-go"
 )
+
+// conditionMessageMax is the longest message a status condition holds. The
+// CRDs take metav1.Condition's schema, which caps message at 32768 characters,
+// and the API server refuses a status write carrying a longer one whole, so
+// the condition that would have reported a failure is never written.
+const conditionMessageMax = 32768
+
+// conditionMessageCut ends a message cut to fit.
+const conditionMessageCut = " … (cut to fit the condition; the operator's log has the whole text)"
+
+// boundedConditionMessage returns s, or s cut to fit a condition's message
+// with the cut marked. upsertCondition applies it to every condition: a message
+// carrying text another system wrote, such as the API server's refusal of a
+// rendered resource or an AWS error, has no length of its own to trust. Cut by
+// characters, as the schema counts them, never inside one.
+func boundedConditionMessage(s string) string {
+	if utf8.RuneCountInString(s) <= conditionMessageMax {
+		return s
+	}
+	keep := conditionMessageMax - utf8.RuneCountInString(conditionMessageCut)
+	return string([]rune(s)[:keep]) + conditionMessageCut
+}
 
 // conditionErrorText renders a failed pass's error for a status condition's
 // message.

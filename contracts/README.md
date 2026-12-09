@@ -19,12 +19,16 @@ An SSM parameter joins two things that never reference each other. When landing-
 
 A claim opens with the repository that publishes the key and, where there is one, the component: `ssm-producer: landing-zone's agent-iam component, ...`.
 
-The `ssm contract gate` job fails a pull request in five cases:
+The `ssm contract gate` job fails a pull request when the list could be wrong in any of these ways:
 - the committed file is not what the readers make;
-- a Terraform read of such a key makes no claim;
+- the operator reads SSM outside the body of a function the gate knows as a reader, so a key could be read without reaching the list;
+- a known reader is handed a key the gate cannot resolve: a caller passes one built some way other than a `*ParamPath` builder or a `Config.assign` arm's const, a reader's list names a key no arm decodes, or the reader is taken as a value;
+- a Terraform read of a key no component here writes makes no claim;
 - a claim does not open that way, or names a repository other than landing-zone;
 - a path has a slot no placeholder names;
 - two readers name different landing-zone components for one key.
+
+It also fails on this repository's own side of each key, such as a parameter written here that nothing reads. What a reader does with a key inside its own body is its reviewer's to read. `scripts/check-ssm-contract.py` describes every case.
 
 ### Format
 

@@ -10,14 +10,19 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	awshttp "github.com/aws/aws-sdk-go-v2/aws/transport/http"
 	iamtypes "github.com/aws/aws-sdk-go-v2/service/iam/types"
 	"github.com/aws/smithy-go"
 	smithyhttp "github.com/aws/smithy-go/transport/http"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/yaml"
 )
 
 // sdkError is an error in the shape the AWS SDK returns from an operation AWS
@@ -87,4 +92,119 @@ func TestConditionErrorText(t *testing.T) {
 			t.Errorf("got %q want %q", got, err.Error())
 		}
 	})
+}
+
+// A message within a condition's cap is kept as it is, and one over it is cut
+// to exactly the cap, the cut marked, counting characters as the schema does:
+// a message of multi-byte characters is longer in bytes than in characters,
+// and a cut inside one would not be valid text.
+func TestBoundedConditionMessageFitsTheCondition(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		in   string
+	}{
+		{"short", "ensure AIGatewayRoute p-gateway: refused"},
+		{"exactly the cap", strings.Repeat("x", conditionMessageMax)},
+		{"one past the cap", strings.Repeat("x", conditionMessageMax+1)},
+		{"multi-byte characters past the cap", strings.Repeat("é", conditionMessageMax+10)},
+		{"the cap in characters, over it in bytes", strings.Repeat("é", conditionMessageMax)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := boundedConditionMessage(tc.in)
+			if !utf8.ValidString(got) {
+				t.Fatal("the bounded message is not valid UTF-8")
+			}
+			n := utf8.RuneCountInString(got)
+			if n > conditionMessageMax {
+				t.Fatalf("the bounded message is %d characters, over the %d a condition holds", n, conditionMessageMax)
+			}
+			if utf8.RuneCountInString(tc.in) <= conditionMessageMax {
+				if got != tc.in {
+					t.Errorf("a message within the cap was changed")
+				}
+				return
+			}
+			if n != conditionMessageMax || !strings.HasSuffix(got, conditionMessageCut) {
+				t.Errorf("a message over the cap reads %d characters ending %q, want %d ending with the cut marked",
+					n, got[len(got)-min(len(got), 40):], conditionMessageMax)
+			}
+			if !strings.HasPrefix(tc.in, strings.TrimSuffix(got, conditionMessageCut)) {
+				t.Error("the bounded message is not the start of the original")
+			}
+		})
+	}
+}
+
+// TestConditionMessageMaxIsEveryCRDsLimit: the cut is taken at the length the
+// API server holds a condition's message to, in every CRD whose status carries
+// conditions, so a message is cut only when the write would be refused.
+func TestConditionMessageMaxIsEveryCRDsLimit(t *testing.T) {
+	paths, err := filepath.Glob(filepath.Join("..", "..", "config", "crd", "bases", "*.yaml"))
+	if err != nil || len(paths) == 0 {
+		t.Fatalf("found no CRDs under config/crd/bases (%v)", err)
+	}
+	checked := 0
+	for _, path := range paths {
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatalf("read %s: %v", path, err)
+		}
+		var crd struct {
+			Spec struct {
+				Versions []struct {
+					Name   string `json:"name"`
+					Schema struct {
+						OpenAPIV3Schema schemaNode `json:"openAPIV3Schema"`
+					} `json:"schema"`
+				} `json:"versions"`
+			} `json:"spec"`
+		}
+		if err := yaml.Unmarshal(raw, &crd); err != nil {
+			t.Fatalf("parse %s: %v", path, err)
+		}
+		for _, v := range crd.Spec.Versions {
+			conditions, ok := v.Schema.OpenAPIV3Schema.Properties["status"].Properties["conditions"]
+			if !ok {
+				continue
+			}
+			checked++
+			limit := conditions.Items.Properties["message"].MaxLength
+			if limit == nil || *limit != conditionMessageMax {
+				t.Errorf("%s %s: a condition's message is held to %v characters, and the operator cuts at %d",
+					filepath.Base(path), v.Name, limit, conditionMessageMax)
+			}
+		}
+	}
+	if checked == 0 {
+		t.Fatal("no CRD's status carries conditions, so nothing was compared")
+	}
+}
+
+// schemaNode is the part of an OpenAPI schema TestConditionMessageMaxIsEveryCRDsLimit walks.
+type schemaNode struct {
+	Properties map[string]schemaNode `json:"properties"`
+	Items      *schemaNode           `json:"items"`
+	MaxLength  *int                  `json:"maxLength"`
+}
+
+// TestUpsertConditionCutsEveryMessageToFit: every condition the operator
+// writes goes through upsertCondition, so a message too long for the condition
+// is stored cut, whichever reconciler wrote it, and one that fits is stored as
+// it is.
+func TestUpsertConditionCutsEveryMessageToFit(t *testing.T) {
+	long := strings.Repeat("throttled; ", conditionMessageMax/8)
+	var conditions []metav1.Condition
+	upsertCondition(&conditions, metav1.Condition{Type: "Ready", Status: metav1.ConditionFalse, Reason: "ReconcileError", Message: long})
+	upsertCondition(&conditions, metav1.Condition{Type: "Synced", Status: metav1.ConditionTrue, Reason: "Synced", Message: "fits"})
+	if got := conditions[0].Message; got != boundedConditionMessage(long) || utf8.RuneCountInString(got) != conditionMessageMax {
+		t.Errorf("a %d-character message was stored as %d characters, want it cut to %d",
+			utf8.RuneCountInString(long), utf8.RuneCountInString(got), conditionMessageMax)
+	}
+	if got := conditions[1].Message; got != "fits" {
+		t.Errorf("a message that fits was stored as %q", got)
+	}
+	upsertCondition(&conditions, metav1.Condition{Type: "Ready", Status: metav1.ConditionFalse, Reason: "ReconcileError", Message: long + "x"})
+	if got := conditions[0].Message; utf8.RuneCountInString(got) != conditionMessageMax {
+		t.Errorf("a replacing message was stored as %d characters, want it cut to %d", utf8.RuneCountInString(got), conditionMessageMax)
+	}
 }

@@ -17,9 +17,9 @@ import (
 	"time"
 
 	"github.com/go-logr/logr"
-	"github.com/prometheus/client_golang/prometheus/testutil"
 	clocktesting "k8s.io/utils/clock/testing"
 	"sigs.k8s.io/controller-runtime/pkg/log"
+	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 )
 
 // baselineStart is when the baseline tests' fake clocks start.
@@ -85,12 +85,13 @@ func changed(id, version, previousID, previousVersion string) string {
 		id, version, previousID, previousVersion)
 }
 
-// unreadableCounts is agents_baseline_guardrail_unreadable_total for each reason.
-func unreadableCounts() [2]float64 {
-	return [2]float64{
-		testutil.ToFloat64(baselineGuardrailUnreadableTotal.WithLabelValues(baselineReadFailed)),
-		testutil.ToFloat64(baselineGuardrailUnreadableTotal.WithLabelValues(baselineNotApplicable)),
-	}
+// unreadableCounts is agents_baseline_guardrail_unreadable_total's
+// (read_failed, not_applicable), as the operator's registry exports them, so a
+// count a test reads is one a scrape would see.
+func unreadableCounts(t *testing.T) [2]float64 {
+	t.Helper()
+	exported := exportedReasons(t, ctrlmetrics.Registry)
+	return [2]float64{exported["read_failed"], exported["not_applicable"]}
 }
 
 // within is how long a test waits on another goroutine before it fails rather
@@ -178,14 +179,14 @@ func TestBaselineKeepsTheLastValueWhenAReadFails(t *testing.T) {
 	src := &baselineSource{err: errors.New("ThrottlingException")}
 	r := &ModelGatewayReconciler{GuardrailID: "gr-1", GuardrailVersion: "3", ResolveBaseline: src.resolve, Clock: clk}
 	ctx, lines := loggedContext()
-	before := testutil.ToFloat64(baselineGuardrailUnreadableTotal.WithLabelValues(baselineReadFailed))
+	before := unreadableCounts(t)[0]
 
 	for range 2 {
 		if got := r.baseline(ctx); got != (guardrail{id: "gr-1", version: "3"}) || src.count() != 1 {
 			t.Fatalf("failed read: baseline %+v after %d reads, want the startup value after 1", got, src.count())
 		}
 	}
-	if got := testutil.ToFloat64(baselineGuardrailUnreadableTotal.WithLabelValues(baselineReadFailed)) - before; got != 1 {
+	if got := unreadableCounts(t)[0] - before; got != 1 {
 		t.Errorf("a failed read counted %v times, want once", got)
 	}
 	src.publish("gr-1", "4")
@@ -193,7 +194,7 @@ func TestBaselineKeepsTheLastValueWhenAReadFails(t *testing.T) {
 	if got := r.baseline(ctx); got != (guardrail{id: "gr-1", version: "4"}) || src.count() != 2 {
 		t.Fatalf("next read: baseline %+v after %d reads, want version 4 after 2", got, src.count())
 	}
-	if got := testutil.ToFloat64(baselineGuardrailUnreadableTotal.WithLabelValues(baselineReadFailed)) - before; got != 1 {
+	if got := unreadableCounts(t)[0] - before; got != 1 {
 		t.Errorf("a read that succeeds was counted: %v failures counted, want 1", got)
 	}
 
@@ -220,12 +221,12 @@ func TestBaselineReadCutShortByShutdownIsNotAFailure(t *testing.T) {
 			return "", "", readCtx.Err()
 		},
 	}
-	before := unreadableCounts()
+	before := unreadableCounts(t)
 
 	if got := r.baseline(ctx); got != (guardrail{id: "gr-1", version: "3"}) {
 		t.Fatalf("baseline = %+v, want the value read last", got)
 	}
-	if got := unreadableCounts(); got != before {
+	if got := unreadableCounts(t); got != before {
 		t.Errorf("a read cut short by shutdown was counted: %v, then %v", before, got)
 	}
 	if len(*lines) != 0 {
@@ -350,7 +351,7 @@ func TestBaselineKeepsAnApplicableGuardrailWhenSSMHoldsNone(t *testing.T) {
 			src := &baselineSource{id: tc.id, version: tc.version}
 			r := &ModelGatewayReconciler{GuardrailID: "gr-1", GuardrailVersion: "2", ResolveBaseline: src.resolve, Clock: clk}
 			ctx, lines := loggedContext()
-			before := unreadableCounts()
+			before := unreadableCounts(t)
 
 			for range 2 {
 				if got := r.baseline(ctx); got != (guardrail{id: "gr-1", version: "2"}) {
@@ -358,7 +359,7 @@ func TestBaselineKeepsAnApplicableGuardrailWhenSSMHoldsNone(t *testing.T) {
 				}
 				clk.Step(baselineRereadInterval)
 			}
-			after := unreadableCounts()
+			after := unreadableCounts(t)
 			if after[0] != before[0] || after[1]-before[1] != 2 {
 				t.Errorf("counts (read_failed, not_applicable) went from %v to %v, want two not_applicable", before, after)
 			}
@@ -383,7 +384,7 @@ func TestBaselineBeforeOneIsApplicableTakesWhatSSMHolds(t *testing.T) {
 	clk := clocktesting.NewFakeClock(baselineStart)
 	src := &baselineSource{id: "gr-1"}
 	r := &ModelGatewayReconciler{ResolveBaseline: src.resolve, Clock: clk}
-	before := unreadableCounts()
+	before := unreadableCounts(t)
 
 	for _, step := range []struct {
 		id, version string
@@ -394,7 +395,7 @@ func TestBaselineBeforeOneIsApplicableTakesWhatSSMHolds(t *testing.T) {
 		}
 		clk.Step(baselineRereadInterval)
 	}
-	if got := unreadableCounts(); got != before {
+	if got := unreadableCounts(t); got != before {
 		t.Errorf("reads before an applicable baseline were counted: %v, then %v", before, got)
 	}
 }
