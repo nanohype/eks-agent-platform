@@ -35,6 +35,10 @@ func (f *fakeSSM) GetParameter(context.Context, *ssm.GetParameterInput, ...func(
 	panic("GetParameter not used by Load")
 }
 
+func (f *fakeSSM) GetParameters(context.Context, *ssm.GetParametersInput, ...func(*ssm.Options)) (*ssm.GetParametersOutput, error) {
+	panic("GetParameters not used by Load")
+}
+
 func (f *fakeSSM) GetParametersByPath(_ context.Context, in *ssm.GetParametersByPathInput, _ ...func(*ssm.Options)) (*ssm.GetParametersByPathOutput, error) {
 	f.calls++
 	if f.err != nil {
@@ -145,6 +149,10 @@ func TestLoad_IgnoresNilNameOrValueParameters(t *testing.T) {
 type nilParamSSM struct{}
 
 func (nilParamSSM) GetParameter(context.Context, *ssm.GetParameterInput, ...func(*ssm.Options)) (*ssm.GetParameterOutput, error) {
+	panic("unused")
+}
+
+func (nilParamSSM) GetParameters(context.Context, *ssm.GetParametersInput, ...func(*ssm.Options)) (*ssm.GetParametersOutput, error) {
 	panic("unused")
 }
 

@@ -24,9 +24,21 @@ There is no guardrail component in this tree either. A model route that names no
 back to the cluster's baseline guardrail, which is the environment's: landing-zone's
 `bedrock-guardrail`, one per environment. landing-zone's `agent-iam` publishes its id and numbered
 version at `/eks-agent-platform/<cluster>/agent-iam/guardrail_id` and `guardrail_version`. The
-operator reads them once, at startup, and does not re-read them while it runs; a periodic re-read
-is not implemented. A new version therefore reaches gateways once the operator restarts:
+operator reads them at startup, and again on the first gateway pass once five minutes have passed
+since its last read. A new version, or a baseline published after the operator started, reaches
+every Ready gateway within about nine minutes, with no restart: five until a read is due, up to
+two for a gateway's pass to make it, and up to two for each Ready gateway's next pass to take what
+it read. A restart reads them at once:
 `kubectl --context <cluster> rollout restart deployment -n eks-agent-platform -l app.kubernetes.io/name=operator`.
+The baseline fails closed. Once the operator holds one a route can carry, an id and a numbered
+version, a read that finds none keeps it: the keys gone or empty, an id with no version, or a
+version that is not a number. So no read takes the guardrail off the routes, and withdrawing it on
+purpose takes a restart, which starts from what SSM holds. A read that fails keeps the version read
+last too. The operator logs each such read and counts it on
+`agents_baseline_guardrail_unreadable_total`, by reason (`not_applicable` or `read_failed`), and
+[baseline-guardrail.md](../docs/runbooks/baseline-guardrail.md) covers both. An operator that has
+never held an applicable baseline serves the routes without one, and each gateway's
+`GuardrailUnenforced` condition names them.
 
 ## Dependency graph
 
@@ -92,6 +104,11 @@ Consumers:
   - this tree's: `kill-switch.event_bus_name`, the `cost-pipeline.athena_workgroup`,
     `cost-pipeline.athena_database` and `cost-pipeline.cur_table_name` that `cost-access`
     republishes, and `eval-runtime.runner_namespace` and `eval-runtime.eval_reports_bucket`.
+
+  It reads three of them again while it runs: `agent-iam.guardrail_id` and
+  `agent-iam.guardrail_version` at most every five minutes, on a gateway's pass, and
+  `managed-monitoring.amp_endpoint` at most every five minutes, on an SLOPolicy's pass, until it
+  has one.
 
 ## Backends
 

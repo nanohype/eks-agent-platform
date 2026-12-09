@@ -350,8 +350,9 @@ does — upgrade it.
   guardrail, or `/eks-agent-platform/<cluster>/bedrock/baseline_guardrail_id`
   and `baseline_guardrail_version`, has them from the `bedrock` unit this tree
   carried through cb87d5e, which `COMPONENT=all` no longer reaches. The operator
-  reads its keys once, at startup, and an operator that finds no baseline serves
-  those routes without one, so retire the unit in this order:
+  reads the `agent-iam` keys at startup and again at most every five minutes,
+  and an operator that finds no baseline serves those routes without one, so
+  retire the unit in this order:
   1. Apply landing-zone's `bedrock-guardrail`, then `agent-iam` (B1 step 5).
   2. Roll out an operator release that reads the `agent-iam` keys.
   3. Check that no ModelGateway names a route as unguarded for want of a
