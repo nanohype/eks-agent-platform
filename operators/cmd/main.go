@@ -162,6 +162,7 @@ func main() {
 	var clusterName string
 	var region string
 	var networkEngine string
+	var tenantMetricsScrapersJSON string
 	var disableAWS bool
 
 	// vcluster hard-isolation tier config. The operator declares a per-Platform
@@ -221,6 +222,7 @@ func main() {
 	flag.StringVar(&dataClassification, "data-classification", os.Getenv("AGENTS_DATA_CLASSIFICATION"), "Org data-classification tag stamped on tenant roles.")
 	flag.StringVar(&compliance, "compliance", os.Getenv("AGENTS_COMPLIANCE"), "Org compliance tag stamped on tenant roles.")
 	flag.StringVar(&networkEngine, "network-engine", os.Getenv("AGENTS_NETWORK_ENGINE"), "Network policy engine for tenant/fleet egress: cilium (default; required so Pod Identity creds-endpoint egress is allowed) or kubernetes.")
+	flag.StringVar(&tenantMetricsScrapersJSON, "tenant-metrics-scrapers", os.Getenv("AGENTS_TENANT_METRICS_SCRAPERS"), `JSON array of the pods each Platform namespace admits metrics scrapes from, e.g. [{"namespace":"otel-agent","podLabels":{"app.kubernetes.io/name":"otel-agent"}}]. An entry admits the pods in its namespace that carry every label in podLabels; one with no podLabels admits every pod in it. Empty means `+defaultTenantMetricsScrapers+`, and an empty array is refused.`)
 	flag.BoolVar(&disableAWS, "disable-aws", false, "Skip AWS client init + SSM config load (k8s-side reconciliation only).")
 	flag.StringVar(&vclusterChartRepo, "vcluster-chart-repo", os.Getenv("AGENTS_VCLUSTER_CHART_REPO"), "vcluster Helm chart repository the operator declares per vcluster-tier Platform (default https://charts.loft.sh).")
 	flag.StringVar(&vclusterChartVersion, "vcluster-chart-version", os.Getenv("AGENTS_VCLUSTER_CHART_VERSION"), "Pinned vcluster chart version (targetRevision). Renovate proposes bumps; a human reviews — never auto-upgraded.")
@@ -231,6 +233,14 @@ func main() {
 	ctrl.SetLogger(zap.New(zap.UseFlagOptions(&opts)))
 	if networkEngine == "" {
 		networkEngine = controller.NetworkEngineCilium
+	}
+	// Refused here, once, rather than at every Platform's NetworkPolicy write,
+	// and before anything starts: a list that cannot be rendered is this
+	// process's own configuration and does not become correct later.
+	tenantMetricsScrapers, err := tenantMetricsScrapersFrom(tenantMetricsScrapersJSON)
+	if err != nil {
+		setupLog.Error(err, "invalid --tenant-metrics-scrapers (or AGENTS_TENANT_METRICS_SCRAPERS); refusing to start")
+		os.Exit(1)
 	}
 
 	// The cluster name qualifies every identity the operator mints or queries —
@@ -329,12 +339,13 @@ func main() {
 	// working one for as long as anybody looks.
 	wire := func(ctx context.Context, opConfig *operatorconfig.Config) error {
 		platformReconciler := &controller.PlatformReconciler{
-			Client:        mgr.GetClient(),
-			Scheme:        mgr.GetScheme(),
-			Concurrency:   platformWorkers,
-			NetworkEngine: networkEngine,
-			VCluster:      vclusterFactory,
-			VClusterCfg:   vclusterCfg,
+			Client:          mgr.GetClient(),
+			Scheme:          mgr.GetScheme(),
+			Concurrency:     platformWorkers,
+			NetworkEngine:   networkEngine,
+			MetricsScrapers: tenantMetricsScrapers,
+			VCluster:        vclusterFactory,
+			VClusterCfg:     vclusterCfg,
 			// Recorder carries the warnings a status condition alone would not
 			// reach: `kubectl describe platform` and anything watching events see a
 			// declared capability that resolved to no grant, without polling the CR.
@@ -612,6 +623,21 @@ func evalIdentityConfigFrom(cfg *operatorconfig.Config) controller.EvalIdentityC
 		Namespace:     cfg.EvalRunnerNamespace,
 		ReportsBucket: cfg.EvalReportsBucket,
 	}
+}
+
+// defaultTenantMetricsScrapers admits every pod in the monitoring namespace,
+// the one source tenant-ingress admitted before the list existed, and the
+// chart's default for networkPolicy.tenantMetricsScrapers.
+const defaultTenantMetricsScrapers = `[{"namespace":"monitoring"}]`
+
+// tenantMetricsScrapersFrom reads --tenant-metrics-scrapers. Empty is unset, as
+// it is for every flag here that falls back to an AGENTS_ variable, and means
+// the default; an empty array is a list, and ParseMetricsScrapers refuses it.
+func tenantMetricsScrapersFrom(raw string) ([]controller.MetricsScraper, error) {
+	if raw == "" {
+		raw = defaultTenantMetricsScrapers
+	}
+	return controller.ParseMetricsScrapers(raw)
 }
 
 func platformAWSConfigFrom(cfg *operatorconfig.Config, environment string) controller.PlatformAWSConfig {

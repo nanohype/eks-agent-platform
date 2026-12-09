@@ -1098,6 +1098,32 @@ jobs:
                   fi
                 done
               done
+              # networkPolicy.tenantMetricsScrapers reaches the operator as the
+              # list written, pod labels included, and the two inputs that would
+              # admit no scraper are refused, by the schema and by the template,
+              # for that reason and no other. The argument is the same under
+              # both engines, so one render reads it.
+              want='- "--tenant-metrics-scrapers=[{\"namespace\":\"otel-agent\",\"podLabels\":{\"app.kubernetes.io/name\":\"otel-agent\"}}]"'
+              rendered=$(helm template "$name" "$d" \
+                --set 'networkPolicy.tenantMetricsScrapers[0].namespace=otel-agent' \
+                --set 'networkPolicy.tenantMetricsScrapers[0].podLabels.app\.kubernetes\.io/name=otel-agent')
+              if ! grep -qF -- "$want" <<<"$rendered"; then
+                echo "::error::the operator chart does not pass networkPolicy.tenantMetricsScrapers to the operator as written; want $want"
+                exit 1
+              fi
+              for refused in 'networkPolicy.tenantMetricsScrapers=null' 'networkPolicy.tenantMetricsScrapers=[]'; do
+                for flags in "--set-json" "--skip-schema-validation --set-json"; do
+                  # shellcheck disable=SC2086 # $flags splits into its flags on purpose
+                  if out=$(helm template "$name" "$d" $flags "$refused" 2>&1); then
+                    echo "::error::the operator chart rendered with $flags $refused, a list that admits no scraper"
+                    exit 1
+                  fi
+                  if ! grep -q tenantMetricsScrapers <<<"$out"; then
+                    echo "::error::the operator chart refused $flags $refused for another reason: $out"
+                    exit 1
+                  fi
+                done
+              done
             else
               helm template "$name" "$d" >/dev/null
             fi

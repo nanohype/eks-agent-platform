@@ -78,13 +78,12 @@ config:
 
 # There are deliberately no kill-switch, guardrail or cost keys here.
 #
-# The operator resolves those at startup from SSM, in one recursive
-# GetParametersByPath sweep of /eks-agent-platform/<clusterName>/ — the event bus, the
-# baseline guardrail, the Athena workgroup, database and CUR table all arrive that way,
-# each published by the terraform component that owns it: the guardrail by
-# landing-zone's agent-iam, the rest by this repository's components. A Helm value for
-# any of them would be a second place the same thing is decided, and the chart's copy
-# would lose: nothing reads it.
+# The operator reads those from SSM, under /eks-agent-platform/<clusterName>/ — the
+# event bus, the baseline guardrail, the Athena workgroup, database and CUR table all
+# arrive that way, each published by the terraform component that owns it: the
+# guardrail by landing-zone's agent-iam, the rest by this repository's components. A
+# Helm value for any of them would be a second place the same thing is decided, and
+# the chart's copy would lose: nothing reads it.
 #
 # What belongs here is what Helm genuinely decides — the identity of the cluster this
 # operator serves, and the org-dimension tags it stamps on the roles it mints.
@@ -167,6 +166,18 @@ networkPolicy:
   # pod in a namespace: no entry here admits it from another node, and neither
   # engine lets a pod refuse its own node.
   metricsScrapers:
+    - namespace: monitoring
+      podLabels: {}
+  # The pods every Platform namespace admits metrics scrapes from, on any port,
+  # in metricsScrapers' shape: an entry admits the pods in `namespace` that
+  # carry every label in `podLabels`, and one with no podLabels admits every pod
+  # in its namespace. The operator renders it into each Platform namespace's
+  # tenant-ingress policy, which it writes whatever `enabled` says, so the list
+  # is passed to it as --tenant-metrics-scrapers. The default admits the
+  # monitoring namespace, the one source that policy admitted before this list.
+  # An empty list is refused, since every tenant's series would stop arriving,
+  # and the host-network caveat above holds here too.
+  tenantMetricsScrapers:
     - namespace: monitoring
       podLabels: {}
 
