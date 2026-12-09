@@ -781,6 +781,32 @@ CONTROLS = [
     ),
     Control(
         gate="check-image-refs.py",
+        path="charts/operator/values.yaml",
+        before="image:\n  repository: ghcr.io/nanohype/eks-agent-platform/operator\n",
+        after="sidecar:\n  image:\n# zzsynthetic: a comment at column 0, first in the block\n"
+        "    repository: docker.io/library/zzsynthetic-untagged\n\n"
+        "image:\n  repository: ghcr.io/nanohype/eks-agent-platform/operator\n",
+        args=["--offline"],
+        catches="an image block in values.yaml whose first line under the header is a comment at "
+        "column 0. A reader that ends the block at the first line not indented under the header "
+        "passes over the block, and the image with it",
+        expect_output="docker.io/library/zzsynthetic-untagged names no release",
+    ),
+    Control(
+        gate="check-image-refs.py",
+        path="charts/operator/values.yaml",
+        before="image:\n  repository: ghcr.io/nanohype/eks-agent-platform/operator\n",
+        after="sidecar:\n  image:\n    repository: docker.io/library/zzsynthetic-untagged\n"
+        "    extra:\n      tag: \"1.0\"\n\n"
+        "image:\n  repository: ghcr.io/nanohype/eks-agent-platform/operator\n",
+        args=["--offline"],
+        catches="an image block whose only tag is nested under another key. The template reads the "
+        "block's own tag, which is absent, so a reader taking the deeper one passes an image that "
+        "names no release",
+        expect_output="docker.io/library/zzsynthetic-untagged names no release",
+    ),
+    Control(
+        gate="check-image-refs.py",
         path="charts/operator/templates/deployment.yaml",
         before='          image: {{ include "operator.image" . }}\n',
         after='          image: {{ include "operator.image" . }}\n'
@@ -927,7 +953,7 @@ CONTROLS = [
         catches="an SSM read built inline, in a function that neither the Config.assign arms nor "
         "the *ParamPath builders account for. Its key never reaches the list landing-zone checks, "
         "so it can go unpublished with every check green",
-        expect_output="zzSyntheticSSMRead calls GetParameter",
+        expect_output="zzSyntheticSSMRead reads through GetParameter",
     ),
     Control(
         gate="check-ssm-contract.py",
@@ -939,7 +965,76 @@ CONTROLS = [
         "func (r *PlatformReconciler) readSSMParameter(",
         catches="an SSM read through a paginator, which reads with no GetParametersByPath call in "
         "sight. The operator's client satisfies the paginator, so a sweep can be built anywhere",
-        expect_output="zzSyntheticSSMSweep calls NewGetParametersByPathPaginator",
+        expect_output="zzSyntheticSSMSweep reads through NewGetParametersByPathPaginator",
+    ),
+    Control(
+        gate="check-ssm-contract.py",
+        path="operators/internal/controller/platform_datastore_policy.go",
+        # Just after readSSMParameter's body, where a read would once have been
+        # credited to the function before it, a known reader.
+        before="// ensureDatastorePolicy reconciles the datastore-access inline policy on a tenant\n",
+        after="var zzSyntheticSSMInit, _ = zzSyntheticClient.GetParameter(context.Background(), "
+        "&ssm.GetParameterInput{Name: aws.String(\"/eks-agent-platform/zz\")})\n\n"
+        "// ensureDatastorePolicy reconciles the datastore-access inline policy on a tenant\n",
+        catches="an SSM read in a package-level initializer, outside every function's body. Placed "
+        "after a known reader, it would pass as that reader's own read, and its key would never "
+        "reach the list landing-zone checks",
+        expect_output="(outside any function) reads through GetParameter",
+    ),
+    Control(
+        gate="check-ssm-contract.py",
+        path="operators/internal/controller/platform_datastore_policy.go",
+        before="func (r *PlatformReconciler) readSSMParameter(",
+        after="func (r *PlatformReconciler) zzSyntheticSSMValue(ctx context.Context) {\n"
+        "\tget := r.SSM.GetParameter\n"
+        "\t_, _ = get(ctx, &ssm.GetParameterInput{Name: aws.String(\"/eks-agent-platform/zz\")})\n"
+        "}\n\n"
+        "func (r *PlatformReconciler) readSSMParameter(",
+        catches="an SSM read through the client's method taken as a value, which reads with no call "
+        "of GetParameter in sight",
+        expect_output="zzSyntheticSSMValue reads through GetParameter",
+    ),
+    Control(
+        gate="check-ssm-contract.py",
+        path="operators/internal/controller/platform_datastore_policy.go",
+        before="func (r *PlatformReconciler) readSSMParameter(",
+        after="func (r *PlatformReconciler) zzSyntheticSSMCaller(ctx context.Context, clusterName string) {\n"
+        "\t_, _ = r.readSSMParameter(ctx, \"/eks-agent-platform/\"+clusterName+\"/zz/new-key\")\n"
+        "}\n\n"
+        "func (r *PlatformReconciler) readSSMParameter(",
+        catches="a known reader handed a key built inline by a new caller. The read is in a reader "
+        "the gate knows, and the key reaches no *ParamPath builder, so it never reaches the list "
+        "landing-zone checks",
+        expect_output="which is not a *ParamPath builder's result alone",
+    ),
+    Control(
+        gate="check-ssm-contract.py",
+        path="operators/internal/controller/platform_datastore_policy.go",
+        before="func (r *PlatformReconciler) readSSMParameter(",
+        after="func (r *PlatformReconciler) zzSyntheticSSMReader() any {\n"
+        "\treturn r.readSSMParameter\n"
+        "}\n\n"
+        "func (r *PlatformReconciler) readSSMParameter(",
+        catches="a known reader taken as a value, whose calls then pass keys the gate cannot find",
+        expect_output="takes readSSMParameter as a value",
+    ),
+    Control(
+        gate="check-ssm-contract.py",
+        path="operators/internal/operatorconfig/config.go",
+        before="return readOptional(ctx, ssmClient, clusterPrefix(clusterName)+ampEndpointKey)",
+        after="return readOptional(ctx, ssmClient, clusterPrefix(clusterName)+zzSyntheticKey)",
+        catches="a reader handed the cluster's prefix and a const no Config.assign arm decodes, so "
+        "its key never reaches the list landing-zone checks",
+        expect_output="whose zzSyntheticKey is not a const a Config.assign arm decodes",
+    ),
+    Control(
+        gate="check-ssm-contract.py",
+        path="operators/internal/operatorconfig/config.go",
+        before='"agent-iam/guardrail_version"}',
+        after='"agent-iam/guardrail_version", "zzsynthetic/key"}',
+        catches="a key added to a reader's list that no Config.assign arm decodes, so it never "
+        "reaches the list landing-zone checks",
+        expect_output="BaselineGuardrail reads zzsynthetic/key, which no Config.assign arm decodes",
     ),
     Control(
         gate="check-ssm-contract.py",

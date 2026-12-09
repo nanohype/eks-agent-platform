@@ -17,10 +17,13 @@ the other end of the reference exists.
 The references:
   * the operator's own (repository + tag, falling back to appVersion the way
     the template does);
-  * every image in values.yaml: a block of repository and tag, its header
-    line bare or carrying a comment; a flow mapping of them held on one line;
-    or one `image:` value, a sequence item's first key included. A flow
-    mapping that spans lines stops the run, since this reads lines, not YAML;
+  * every image key in values.yaml below its top level, each read or
+    reported: a block of repository and tag under an indented `image:` key,
+    comments and blank lines inside it included; a flow mapping of them held
+    on one line; or one `image:` value, a sequence item's first key included.
+    A null, a templated value, an empty flow mapping and a block with no
+    repository name no image. Any other image key stops the run, since this
+    reads lines, not YAML;
   * every `image:` line in templates/ that a template action does not render;
   * the literal `image:` lines in the files/ trees the chart ships verbatim;
   * the image references compiled into the operator: any string naming
@@ -70,6 +73,7 @@ import sys
 from typing import NamedTuple
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+from _source_text import strip_comments
 from _tooling import EXIT_CANNOT_EVALUATE, run_tool
 from pathlib import Path
 
@@ -110,9 +114,20 @@ IMAGE_LINE = re.compile(r"""^\s*(?:-\s+)?image:[ \t]*("[^"\s]+"|'[^'\s]+'|[^\s"'
 # an anchor, an alias, a tag or a block scalar's indicator.
 NOT_A_REFERENCE = tuple("{[&*!|>")
 
-# A values.yaml image block: an `image:` header, bare or carrying a comment, and
-# the lines indented under it.
-IMAGE_BLOCK = re.compile(r"^([ \t]+)image:[ \t]*(?:#[^\n]*)?\n((?:\1[ \t]+.*\n)+)", re.M)
+# YAML's null, as a value naming no image.
+NULLS = ("null", "Null", "NULL", "~")
+
+# An `image:` line's whole value, whatever it holds.
+IMAGE_VALUE = re.compile(r"^\s*(?:-\s+)?image:[ \t]*(?P<value>\S.*?)[ \t]*$")
+
+# A values.yaml image block, read with comments blanked: an indented `image:`
+# header with nothing after it, and the lines under it, indented deeper or blank.
+IMAGE_BLOCK = re.compile(r"^([ \t]+)image:[ \t]*\n((?:(?:\1[ \t]+\S.*|[ \t]*)\n)+)", re.M)
+
+# Any image key: a block mapping's, a sequence item's first, or one in a flow
+# mapping; plain or quoted. values_images reads each one below the top level or
+# reports it.
+IMAGE_KEY = re.compile(r"""(?:^[ \t]*(?:-[ \t]+)?|[{,][ \t]*)(?:image|"image"|'image')[ \t]*:(?=\s|$|["'{\[])""", re.M)
 
 # An `image:` line whose value is a flow mapping held on the line, and one that
 # opens a flow mapping and does not close it there.
@@ -233,7 +248,7 @@ def literal_images(text: str) -> list[tuple[int, str]]:
         if not m:
             continue
         literal = unquote(m.group(1))
-        if "{{" in literal or literal in ("null", "Null", "NULL", "~") or literal.startswith(NOT_A_REFERENCE):
+        if "{{" in literal or literal in NULLS or literal.startswith(NOT_A_REFERENCE):
             continue
         out.append((i, literal))
     return out
@@ -249,35 +264,72 @@ def flow_mapping(body: str) -> dict[str, str]:
     return out
 
 
+def block_scalar(body: str, key: str) -> str | None:
+    """A key's scalar at a block's own level, the indentation of its first line
+    that holds anything. A key nested deeper belongs to another mapping."""
+    first = next((line for line in body.splitlines() if line.strip()), "")
+    indent = first[: len(first) - len(first.lstrip())]
+    m = re.search(rf"""^{re.escape(indent)}{re.escape(key)}:[ \t]*("[^"\n]*"|'[^'\n]*'|[^\n]*?)[ \t]*$""", body, re.M)
+    return unquote(m.group(1)) if m else None
+
+
 def values_images(values_yaml: str) -> tuple[list[tuple[int, str]], list[str]]:
     """(line, ref) for each image a values file names below its top level, and
     the lines this cannot read.
 
-    A block with a repository and no tag still renders a reference, one that
-    names no release, so it is collected rather than passed over. A flow
-    mapping that spans lines is not read: it is reported, so the run stops
-    rather than passing an image it never saw.
+    Every image key below the top level is read or reported, so the run never
+    passes an image it did not see. Read with comments blanked, three shapes
+    are read: a block of repository and tag under an indented `image:` key,
+    blank lines and comments inside it included; a flow mapping of them held on
+    one line; and one `image:` value, a sequence item's first key included. A
+    block with a repository and no tag still renders a reference, one that
+    names no release, so it is collected rather than passed over. A null, a
+    templated value, an empty flow mapping and a block with no repository name
+    no image, and are left alone. Any other image key is reported: a block
+    under a sequence item's key, a quoted key, an anchor, alias, tag or block
+    scalar, and a flow mapping that nests or spans lines.
     """
+    code = strip_comments(values_yaml, "yaml")
     refs: list[tuple[int, str]] = []
-    unread: list[str] = []
-    for m in IMAGE_BLOCK.finditer(values_yaml):
-        nested = m.group(2)
-        nrepo = scalar(nested, "repository")
-        ntag = scalar(nested, "tag")
-        if nrepo:
-            refs.append((line_of(values_yaml, m.end(1)), f"{nrepo}:{ntag}" if ntag else nrepo))
-    for i, line in enumerate(values_yaml.splitlines(), 1):
+    read: set[int] = set()
+    for m in IMAGE_BLOCK.finditer(code):
+        line = line_of(code, m.end(1))
+        read.add(line)
+        repo = block_scalar(m.group(2), "repository")
+        if repo:
+            tag = block_scalar(m.group(2), "tag")
+            refs.append((line, f"{repo}:{tag}" if tag else repo))
+    spanning: set[int] = set()
+    for i, line in enumerate(code.splitlines(), 1):
         flow = FLOW_IMAGE.match(line)
+        value = IMAGE_VALUE.match(line)
         if flow:
+            read.add(i)
             fields = flow_mapping(flow.group("body"))
             if fields.get("repository"):
                 tag = fields.get("tag", "")
                 refs.append((i, f"{fields['repository']}:{tag}" if tag else fields["repository"]))
         elif OPEN_FLOW_IMAGE.match(line):
-            unread.append(f"line {i}: an image: flow mapping that spans lines; hold it on one line, or write a block")
+            spanning.add(i)
+        elif value and (unquote(value.group("value")) in NULLS or "{{" in value.group("value")):
+            read.add(i)
     # An image written as one value rather than a block: `image: <ref>`, at any
     # depth. A block's own `image:` line holds no value, so it is not read twice.
-    refs.extend(literal_images(values_yaml))
+    for i, literal in literal_images(code):
+        read.add(i)
+        refs.append((i, literal))
+    unread: list[str] = []
+    for m in IMAGE_KEY.finditer(code):
+        i = line_of(code, m.start())
+        if m.group(0).startswith("image") or i in read:
+            continue  # the top level's own image, which operator_image() reads, or one read above
+        if i in spanning:
+            unread.append(f"line {i}: an image: flow mapping that spans lines; hold it on one line, or write a block")
+        else:
+            unread.append(
+                f"line {i}: an image key this cannot read; write it as a block of repository and tag "
+                "under an indented image: key, a flow mapping of them on one line, or one value"
+            )
     return sorted(refs), unread
 
 
@@ -308,8 +360,8 @@ def chart_images() -> list[tuple[str, str]]:
     op = operator_image()
     refs.append((op.where, f"{op.repository}:{op.tag or op.app_version}"))
 
-    # Every other image values.yaml names: the nested blocks (evalRuntime today,
-    # anything added later for free), the flow mappings and the plain values.
+    # Every other image key values.yaml holds, each one read or reported: the
+    # blocks below the top level, the flow mappings and the plain values.
     nested, unread = values_images(values_yaml)
     if unread:
         for problem in unread:
@@ -531,6 +583,49 @@ def self_test() -> int:
         values_images("helper:\n  image: {repository: ghcr.io/o/help,\n    tag: '2.0'}\n")[1],
         ["line 2: an image: flow mapping that spans lines; hold it on one line, or write a block"],
     )
+    expect(
+        "a values.yaml block read through a column-0 comment and a blank line, its keys at its own "
+        "level only, and a templated value left alone",
+        values_images(
+            "evalRuntime:\n"
+            "  image:\n"
+            "# the runner\n"
+            "    repository: ghcr.io/o/eval\n"
+            "\n"
+            "    tag: \"0.1.3\"\n"
+            "  deep:\n"
+            "    image:\n"
+            "      repository: ghcr.io/o/deep\n"
+            "      extra:\n"
+            "        tag: not-this-one\n"
+            "  templated:\n"
+            "    image: \"{{ .Values.global.image }}\"\n"
+        ),
+        ([(2, "ghcr.io/o/eval:0.1.3"), (8, "ghcr.io/o/deep")], []),
+    )
+    expect(
+        "every other image key below the top level reported, not passed over: a block under a "
+        "sequence item, a nested flow mapping, a quoted key, an anchor, an alias, a key inside "
+        "another key's flow mapping",
+        [problem.split(":")[0] for problem in values_images(
+            "sidecars:\n"
+            "  - image:\n"
+            "      repository: quay.io/o/seq\n"
+            "      tag: '1.0'\n"
+            "helper:\n"
+            "  image: {repository: quay.io/o/nest, extra: {a: b}}\n"
+            "quoted:\n"
+            "  \"image\": {repository: quay.io/o/quoted, tag: '1.0'}\n"
+            "anchored:\n"
+            "  image: &img\n"
+            "    repository: quay.io/o/anchored\n"
+            "aliased:\n"
+            "  image: *img\n"
+            "inline:\n"
+            "  spec: {image: quay.io/o/inline:1.0}\n"
+        )[1]],
+        ["line 2", "line 6", "line 8", "line 10", "line 13", "line 15"],
+    )
 
     for literal, want in [
         ('"ghcr.io/o/r"', "ghcr.io/o/r"),
@@ -575,9 +670,9 @@ def self_test() -> int:
             print(f"  - {f}", file=sys.stderr)
         return 1
     print("✓ check-image-refs self-test: references split, YAML scalars and image lines read in "
-          "every quoting and as sequence items, values.yaml blocks read under a commented header "
-          "and flow mappings on one line, one spanning lines reported, rendered and "
-          "non-reference values left alone, Go references in either string form told from "
+          "every quoting and as sequence items, values.yaml blocks read through comments and blank "
+          "lines at their own level and flow mappings on one line, every other image key below "
+          "the top level reported, rendered and non-reference values left alone, Go references in either string form told from "
           "annotation keys, replaces scoped to their pipeline, and each release rule decided on "
           "fixed input")
     return 0

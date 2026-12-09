@@ -78,14 +78,22 @@ WHAT COUNTS AS A CONSUMED PATH
 
 Terraform `data "aws_ssm_parameter"` blocks, as before, and the operator's
 specific-path reads. The latter are found by convention: a function whose name
-ends in ParamPath returns an SSM parameter name, and there are three
-(sesDomainParamPath, masterSecretParamPath, tenantKeyParamPath). The convention
-is what makes them findable: a specific-path read built inline, without going
-through such a function or a Config.assign arm, would be invisible here in
-exactly the way an unmarked human consumer is. So every SSM read in the
-operator's code has to sit in a function KNOWN_READERS names, with how the keys
-it reads reach this check. A read anywhere else fails the run, and so does an
-entry whose function no longer reads SSM.
+ends in ParamPath returns an SSM parameter name. The convention is what makes
+them findable: a specific-path read built inline, without going through such a
+function or a Config.assign arm, would be invisible here in exactly the way an
+unmarked human consumer is.
+
+So every SSM read in the operator's code has to sit in the body of a function
+KNOWN_READERS names. A read is a call of one of the three reads the operator's
+SSM client declares, or one of them taken as a value, or a paginator over the
+sweep. A read anywhere else fails the run, a package-level initializer
+included, and so does an entry whose function no longer reads SSM. Each entry
+says how the keys its function reads reach this check, and where those keys are
+named outside the function, the run holds them to it: a list of keys may hold
+only keys a Config.assign arm decodes, and every call of a reader whose key its
+caller passes must pass a *ParamPath builder's result, or the cluster's prefix
+and a const an arm decodes. What a reader does with a key inside its own body is
+its reviewer's to read.
 
 The operator's GetParametersByPath sweep is not a consumed path. It reads a
 subtree and ignores what it does not recognise, so it names nothing.
@@ -143,51 +151,169 @@ COMPONENTS = REPO / "terraform" / "components"
 OPERATORS = REPO / "operators"
 OPERATOR_CONFIG = OPERATORS / "internal" / "operatorconfig" / "config.go"
 
-# Every function in the operator that calls SSM to read, and how the keys it
-# reads reach this check. The keys are found only through the Config.assign arms
-# and the *ParamPath builders, so a read outside these functions is a key the
-# list landing-zone checks never holds.
-KNOWN_READERS: dict[tuple[str, str], str] = {
-    ("operators/internal/operatorconfig/config.go", "Load"):
-        "the sweep of the cluster's prefix; the keys it keeps are Config.assign arms",
-    ("operators/internal/operatorconfig/config.go", "BaselineGuardrail"):
-        "baselineGuardrailKeys, decoded by the same Config.assign arms",
-    ("operators/internal/operatorconfig/config.go", "readOptional"):
-        "the one key its caller names: AMPEndpoint's ampEndpointKey, a Config.assign arm",
-    ("operators/internal/controller/platform_datastore_policy.go", "readSSMParameter"):
-        "the paths its callers build with the *ParamPath builders",
+class Reader:
+    """A function the operator reads SSM in, and how the keys it reads reach this check.
+
+    `how` says it in words. Where the keys are named outside the function, the
+    gate holds them to it: each key in `keys_var`, a []string declared in the
+    reader's file, must be one a Config.assign arm decodes, and every call of a
+    reader whose key its caller passes must pass it in the form `callers_pass`
+    names (see CALLER_KEY_FORMS). What a reader does with a key inside its own
+    body is its reviewer's to read.
+    """
+
+    def __init__(self, how: str, keys_var: str | None = None, callers_pass: str | None = None):
+        self.how = how
+        self.keys_var = keys_var
+        self.callers_pass = callers_pass
+
+
+# Every function in the operator that reads SSM, and how the keys it reads
+# reach this check. The keys are found only through the Config.assign arms and
+# the *ParamPath builders, so a read outside these functions is a key the list
+# landing-zone checks never holds.
+KNOWN_READERS: dict[tuple[str, str], Reader] = {
+    ("operators/internal/operatorconfig/config.go", "Load"): Reader(
+        "the sweep of the cluster's prefix, which names no key; the keys it keeps are Config.assign arms",
+    ),
+    ("operators/internal/operatorconfig/config.go", "BaselineGuardrail"): Reader(
+        "baselineGuardrailKeys, each a key a Config.assign arm decodes",
+        keys_var="baselineGuardrailKeys",
+    ),
+    ("operators/internal/operatorconfig/config.go", "readOptional"): Reader(
+        "the one key each caller passes: the cluster's prefix and a const a Config.assign arm decodes",
+        callers_pass="arm",
+    ),
+    ("operators/internal/controller/platform_datastore_policy.go", "readSSMParameter"): Reader(
+        "the path each caller passes, built by a *ParamPath builder",
+        callers_pass="builder",
+    ),
 }
 
-# A call that reads SSM parameters through the operator's client
-# (awsclients.SSM, which declares these three reads), or a paginator over
+# The forms a caller may pass a reader its key in, each one a key this gate
+# resolves: the result of a *ParamPath builder, called as the whole argument,
+# or the cluster's prefix and a string const a Config.assign arm decodes.
+CALLER_KEY_FORMS = {
+    "builder": "a *ParamPath builder's result, as the whole argument",
+    "arm": "clusterPrefix(...) + a const a Config.assign arm decodes",
+}
+ARM_KEY_ARG = re.compile(r"clusterPrefix\([^()]*\)\s*\+\s*(?P<const>[A-Za-z_]\w*)")
+BUILDER_KEY_ARG = re.compile(r"(?P<builder>\w+ParamPath)\s*\(")
+
+# A reference to one of the three reads the operator's SSM client declares
+# (awsclients.SSM), called or taken as a value, or to the paginator over
 # GetParametersByPath, which that client satisfies; and a top-level function's
 # declaration, its receiver if it has one, and its name.
-SSM_READ_CALL = re.compile(
-    r"\.(?P<call>GetParameter|GetParameters|GetParametersByPath)\("
-    r"|\b(?P<paginator>NewGetParametersByPathPaginator)\("
+SSM_READ = re.compile(
+    r"\.(?P<method>GetParametersByPath|GetParameters|GetParameter)\b"
+    r"|\b(?P<paginator>NewGetParametersByPathPaginator)\b"
 )
 GO_FUNC = re.compile(r"^func\s+(?:\([^)]*\)\s*)?(?P<name>\w+)", re.M)
+# The type keyword before a brace that opens a struct or interface type, not a body.
+TYPE_BRACE = re.compile(r"\b(?:struct|interface)\s*$")
+
+
+def _literal_end(src: str, start: int) -> int:
+    """The index just past the string, raw string or rune literal opening at start."""
+    quote = src[start]
+    i = start + 1
+    while i < len(src):
+        if src[i] == "\\" and quote != "`":
+            i += 2
+        elif src[i] == quote:
+            return i + 1
+        else:
+            i += 1
+    return len(src)
+
+
+def go_code(text: str) -> str:
+    """Go source as code alone: comments blanked, and the inside of every string,
+    raw string and rune literal blanked, with lengths and newlines kept. A brace
+    or a method name in a literal is then not read as code, and offsets and line
+    numbers still point into the file."""
+    src = strip_comments(text, "go")
+    out = list(src)
+    i = 0
+    while i < len(src):
+        if src[i] in "\"'`":
+            end = _literal_end(src, i)
+            for k in range(i + 1, end - 1):
+                if out[k] != "\n":
+                    out[k] = " "
+            i = end
+        else:
+            i += 1
+    return "".join(out)
+
+
+def closing(code: str, start: int) -> int:
+    """The index of the bracket that closes the one at start, in go_code output;
+    len(code) when it never closes."""
+    depth = 0
+    for i in range(start, len(code)):
+        if code[i] in "([{":
+            depth += 1
+        elif code[i] in ")]}":
+            depth -= 1
+            if depth == 0:
+                return i
+    return len(code)
+
+
+def go_func_bodies(code: str) -> list[tuple[str, int, int]]:
+    """(name, start, end) of each top-level function's body in go_code output,
+    from its opening brace to its closing one.
+
+    The body opens at the first brace after the signature that neither the
+    parameters nor a struct or interface type in the results open. A newline
+    reached outside the parameters before any such brace ends a declaration
+    with no body, as Go's semicolon rule has it.
+    """
+    bodies: list[tuple[str, int, int]] = []
+    for m in GO_FUNC.finditer(code):
+        i = m.end()
+        while i < len(code):
+            c = code[i]
+            if c in "([":
+                i = closing(code, i) + 1
+            elif c == "{" and TYPE_BRACE.search(code, m.start(), i):
+                i = closing(code, i) + 1
+            elif c == "{":
+                bodies.append((m.group("name"), i, closing(code, i)))
+                break
+            elif c == "\n":
+                break
+            else:
+                i += 1
+    return bodies
+
+
+def enclosing_function(bodies: list[tuple[str, int, int]], at: int) -> str:
+    """The top-level function whose body holds offset at, or "" outside every body."""
+    return next((name for name, start, end in bodies if start < at < end), "")
 
 
 def ssm_read_sites() -> list[tuple[str, str, int, str]]:
-    """(file, enclosing function, line, call) for every SSM read in the operator's code.
+    """(file, enclosing function, line, read) for every SSM read in the operator's code.
 
-    Read as code: a commented-out call reads nothing. A call outside any
-    function names "" as its function, which no reader matches.
+    Read as code: a commented-out read, or a method name in a string, reads
+    nothing. A read is credited to a function only when it sits in that
+    function's body, a closure inside it included. One anywhere else, such as a
+    package-level initializer, names "" as its function, which no reader matches.
     """
     sites: list[tuple[str, str, int, str]] = []
     for path in sorted(OPERATORS.rglob("*.go")):
         if path.name.endswith("_test.go"):
             continue
-        src = strip_comments(path.read_text(), "go")
-        funcs = [(m.start(), m.group("name")) for m in GO_FUNC.finditer(src)]
-        for m in SSM_READ_CALL.finditer(src):
-            enclosing = [name for start, name in funcs if start < m.start()]
+        code = go_code(path.read_text())
+        bodies = go_func_bodies(code)
+        for m in SSM_READ.finditer(code):
             sites.append((
                 str(path.relative_to(REPO)),
-                enclosing[-1] if enclosing else "",
-                src.count("\n", 0, m.start()) + 1,
-                m.group("call") or m.group("paginator"),
+                enclosing_function(bodies, m.start()),
+                code.count("\n", 0, m.start()) + 1,
+                m.group("method") or m.group("paginator"),
             ))
     return sites
 
@@ -195,13 +321,106 @@ def ssm_read_sites() -> list[tuple[str, str, int, str]]:
 def reader_problems(sites: list[tuple[str, str, int, str]]) -> tuple[list[str], list[str]]:
     """(reads outside a known reader, known readers that no longer read)."""
     unknown = [
-        f"{file}:{line}  {fn or '(outside any function)'} calls {call}"
-        for file, fn, line, call in sites
+        f"{file}:{line}  {fn or '(outside any function)'} reads through {read}"
+        for file, fn, line, read in sites
         if (file, fn) not in KNOWN_READERS
     ]
     reading = {(file, fn) for file, fn, _, _ in sites}
     stale = [f"{file}  {fn}" for file, fn in KNOWN_READERS if (file, fn) not in reading]
     return unknown, stale
+
+
+def call_arguments(code: str, open_paren: int) -> list[tuple[int, int]]:
+    """(start, end) of each top-level argument of the call whose '(' is at open_paren."""
+    close = closing(code, open_paren)
+    spans: list[tuple[int, int]] = []
+    depth, start = 0, open_paren + 1
+    for i in range(open_paren + 1, close):
+        if code[i] in "([{":
+            depth += 1
+        elif code[i] in ")]}":
+            depth -= 1
+        elif code[i] == "," and depth == 0:
+            spans.append((start, i))
+            start = i + 1
+    if code[start:close].strip():
+        spans.append((start, close))
+    return spans
+
+
+def caller_key_problem(form: str, key: str, key_code: str, builders: set[str],
+                       arm_consts: dict[str, str], arm_keys: set[str]) -> str | None:
+    """Why key, a call's key argument, is not in the form named, or None when it is."""
+    if form == "builder":
+        m = BUILDER_KEY_ARG.match(key_code)
+        if not m or closing(key_code, m.end() - 1) != len(key_code) - 1:
+            return f"passes {key}, which is not a *ParamPath builder's result alone"
+        if m.group("builder") not in builders:
+            return f"passes {m.group('builder')}(...), which is not a *ParamPath builder this gate reads"
+        return None
+    m = ARM_KEY_ARG.fullmatch(key_code)
+    if not m:
+        return f"passes {key}, which is not the cluster's prefix and a const"
+    if arm_consts.get(m.group("const")) not in arm_keys:
+        return f"passes {key}, whose {m.group('const')} is not a const a Config.assign arm decodes"
+    return None
+
+
+def reader_key_problems(builders: set[str], arm_keys: set[str]) -> tuple[list[str], int, int]:
+    """(problems, calls checked, listed keys checked) for the keys named outside a reader.
+
+    Each key a reader's keys_var lists must be a Config.assign arm's. Each call
+    of a reader whose key its caller passes must pass it in the reader's form;
+    the reader taken as a value fails, since the keys its calls pass then cannot
+    be found.
+    """
+    arm_consts = go_string_consts(strip_comments(OPERATOR_CONFIG.read_text(), "go"))
+    problems: list[str] = []
+    calls = listed = 0
+    files = [p for p in sorted(OPERATORS.rglob("*.go")) if not p.name.endswith("_test.go")]
+    texts = {p: strip_comments(p.read_text(), "go") for p in files}
+    codes = {p: go_code(p.read_text()) for p in files}
+    for (file, fn), reader in KNOWN_READERS.items():
+        if reader.keys_var:
+            src = texts.get(REPO / file, "")
+            m = re.search(rf"\bvar\s+{re.escape(reader.keys_var)}\s*=\s*\[\]string\{{(?P<keys>[^}}]*)\}}", src)
+            keys = re.findall(r'"([^"\n]*)"', m.group("keys")) if m else []
+            if not keys:
+                problems.append(f"{file}  {fn}: no []string named {reader.keys_var} lists its keys")
+            for key in keys:
+                listed += 1
+                if key not in arm_keys:
+                    problems.append(f"{file}  {fn} reads {key}, which no Config.assign arm decodes")
+        if not reader.callers_pass:
+            continue
+        # A reader whose key its caller passes is unexported, so only its own
+        # package can call it; a function of the same name elsewhere is another.
+        reference = re.compile(rf"\b{re.escape(fn)}\b")
+        for path, code in codes.items():
+            if path.parent != (REPO / file).parent:
+                continue
+            declared = {m.start("name") for m in GO_FUNC.finditer(code)}
+            for m in reference.finditer(code):
+                if m.start() in declared:
+                    continue
+                where = f"{path.relative_to(REPO)}:{code.count(chr(10), 0, m.start()) + 1}"
+                call = re.match(r"\s*\(", code[m.end():])
+                if not call:
+                    problems.append(f"{where}  takes {fn} as a value, so the keys its calls pass cannot be found")
+                    continue
+                calls += 1
+                args = call_arguments(code, m.end() + call.end() - 1)
+                if not args:
+                    problems.append(f"{where}  calls {fn} with no key")
+                    continue
+                start, end = args[-1]
+                problem = caller_key_problem(
+                    reader.callers_pass, " ".join(texts[path][start:end].split()), code[start:end].strip(),
+                    builders, arm_consts, arm_keys,
+                )
+                if problem:
+                    problems.append(f"{where}  {problem}; {fn} takes {CALLER_KEY_FORMS[reader.callers_pass]}")
+    return problems, calls, listed
 
 
 # The subtree the operator sweeps. A parameter under it is a candidate for rule
@@ -714,8 +933,9 @@ def main(args: argparse.Namespace) -> int:
     live = live_fields()
     consumed_paths = collect_consumed()
 
-    # Every SSM read sits in a function this gate knows, so no key is read past
-    # the conventions it finds keys by.
+    # Every SSM read sits in a function this gate knows, and every key named
+    # outside such a function is one it resolves, so no key is read past the
+    # conventions it finds keys by.
     sites = ssm_read_sites()
     if not sites:
         print(
@@ -725,7 +945,10 @@ def main(args: argparse.Namespace) -> int:
         )
         sys.exit(EXIT_CANNOT_EVALUATE)
     unknown, stale = reader_problems(sites)
-    if unknown or stale:
+    key_problems, reader_calls, listed_keys = reader_key_problems(
+        {c.fn for c in consumed_paths}, set(keys),
+    )
+    if unknown or stale or key_problems:
         out = sys.stderr if emit else sys.stdout
         if unknown:
             print("These SSM reads are in functions this gate does not know as readers:", file=out)
@@ -743,7 +966,24 @@ def main(args: argparse.Namespace) -> int:
             print(file=out)
             for entry in stale:
                 print(f"  {entry}", file=out)
+        if key_problems:
+            if unknown or stale:
+                print(file=out)
+            print("These keys reach a known reader in a form this gate cannot resolve:", file=out)
+            print(file=out)
+            for problem in key_problems:
+                print(f"  {problem}", file=out)
+            print(file=out)
+            print("A key a reader is handed some other way can go unpublished with every check", file=out)
+            print("green. Build it with a *ParamPath builder, or decode it with a Config.assign arm", file=out)
+            print("and pass that arm's const.", file=out)
         return 1
+    if not emit:
+        print(
+            f"{len(sites)} SSM reads, each in one of the {len(KNOWN_READERS)} known readers; "
+            f"{reader_calls} calls pass their reader a key this gate resolves, "
+            f"and {listed_keys} listed keys are Config.assign arms"
+        )
 
     # A Terraform read of a key no component here writes, with no claim naming
     # who does. It is the same broken contract the builders below are held to,
