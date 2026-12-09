@@ -96,11 +96,13 @@ Confirm Envoy AI Gateway's `AIGatewayRoute` has the backend reference's
 `bodyMutation` field, which carries a Converse chat route's guardrail:
 `kubectl --context <cluster> explain aigatewayroute.spec.rules.backendRefs.bodyMutation`
 prints the field's description. `error: field "bodyMutation" does not exist`
-means this AI Gateway has no such field. The API server then drops it from every
-route the operator writes, so a Converse chat route serves without its
-guardrail, and `GuardrailUnenforced` does not name the route. Move the AI Gateway
-to v1.3.0, the version the operator is built against, before a tenant's
-ModelGateway serves a Converse chat route.
+means this AI Gateway has no such field. The operator writes with strict field
+validation, so the API server then refuses the `AIGatewayRoute` of every
+ModelGateway with a guarded route, and each goes `Failed` with `RoutesReconciled`
+naming the field. A route stored while the CRD had the field stays in place and
+is served without it, so a Converse chat route there reaches Bedrock without its
+guardrail. Move the AI Gateway to v1.3.0, the version the operator is built
+against, before a tenant's ModelGateway serves a Converse chat route.
 
 ### B1b. Agent-platform AWS substrate (`eks-agent-platform/terraform`)
 
@@ -280,7 +282,13 @@ no Ready, non-terminating Envoy pod of the Gateway was found, and
 `ExtProcNotInjected` or `ExtProcNotReady` name the pods that cannot sign a
 request yet. `Unknown`/`EnvoyPodsUnreadable` means the operator could not read
 those pods at all — check its pods `get`/`list` grant and its log — and holds
-`Provisioning`, with nothing published, until a read succeeds. Tenant `/readyz`
+`Provisioning`, with nothing published, until a read succeeds. A ModelGateway at
+`Failed` had a resource refused by the API server, and `RoutesReconciled` names
+it with the field or value refused. A field the CRD does not define means the
+Envoy Gateway, Envoy AI Gateway or Gateway API installed is not the release the
+operator renders for. A value it does not admit is the ModelGateway asking for
+more than that release holds, such as more than 15 routes on one gateway, the
+most an `AIGatewayRoute` takes in Envoy AI Gateway v1.3.0. Tenant `/readyz`
 green.
 
 `ExtProcNotInjected` for a minute or so on a new gateway is usually expected,
@@ -350,8 +358,9 @@ does — upgrade it.
   guardrail, or `/eks-agent-platform/<cluster>/bedrock/baseline_guardrail_id`
   and `baseline_guardrail_version`, has them from the `bedrock` unit this tree
   carried through cb87d5e, which `COMPONENT=all` no longer reaches. The operator
-  reads its keys once, at startup, and an operator that finds no baseline serves
-  those routes without one, so retire the unit in this order:
+  reads the `agent-iam` keys at startup and again at most every five minutes,
+  and an operator that finds no baseline serves those routes without one, so
+  retire the unit in this order:
   1. Apply landing-zone's `bedrock-guardrail`, then `agent-iam` (B1 step 5).
   2. Roll out an operator release that reads the `agent-iam` keys.
   3. Check that no ModelGateway names a route as unguarded for want of a

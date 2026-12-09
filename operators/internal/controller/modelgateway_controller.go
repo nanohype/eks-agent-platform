@@ -9,9 +9,11 @@ package controller
 import (
 	"context"
 	"fmt"
+	"sync"
 	"time"
 
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/utils/clock"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	ctrlruntime "sigs.k8s.io/controller-runtime/pkg/controller"
@@ -43,9 +45,28 @@ type ModelGatewayReconciler struct {
 
 	// The cluster's baseline guardrail, from operatorconfig: the id and
 	// numbered version of the environment's guardrail, which landing-zone's
-	// agent-iam publishes. Empty when it publishes none.
+	// agent-iam publishes. Empty when it publishes none. These are the values
+	// read at startup. A pass takes the baseline from baseline(), which, when
+	// ResolveBaseline is set, replaces them with what SSM holds.
 	GuardrailID      string
 	GuardrailVersion string
+
+	// ResolveBaseline reads the baseline guardrail from SSM again. main.go
+	// sets it when the operator has AWS clients. It is nil in envtest and on
+	// any path with no SSM to read, and GuardrailID and GuardrailVersion then
+	// stay as given. baseline() calls it at most once per
+	// baselineRereadInterval.
+	ResolveBaseline func(ctx context.Context) (id, version string, err error)
+
+	// Clock is what baseline() reads the time from when it decides whether a
+	// read is due. Nil reads the wall clock (clock.RealClock).
+	Clock clock.PassiveClock
+
+	// baselineMu guards GuardrailID, GuardrailVersion and baselineDue. Passes
+	// run concurrently (Concurrency): the one that finds a read due writes
+	// them, and the rest read them.
+	baselineMu  sync.Mutex
+	baselineDue time.Time
 
 	// Region is the AWS region the gateway signs for and whose Bedrock
 	// endpoint it dials. It is required: the Backend address is built from it,
@@ -103,10 +124,12 @@ func (r *ModelGatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	res, err := r.reconcileSelf(ctx, &gw)
 	if err != nil {
 		logger.Error(err, "reconcile failed")
-		// A failure that still determined a phase — the Envoy pod read, which
-		// leaves the gateway Provisioning with its contract withdrawn — writes
-		// it before the retry, so a stale Ready does not outlive the failure.
-		// Every other failure returns no phase and leaves the status alone.
+		// A failure that still determined a phase writes it before the retry,
+		// so a stale Ready does not outlive the failure: the Envoy pod read,
+		// which leaves the gateway Provisioning with its contract withdrawn,
+		// and a resource the API server refused as rendered, which leaves it
+		// Failed with the refusal named. Every other failure returns no phase
+		// and leaves the status alone.
 		if res.phase != "" {
 			if serr := r.modelGatewayApplyStatus(ctx, &gw, res); serr != nil {
 				logger.Error(serr, "status update after a failed reconcile")

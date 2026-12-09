@@ -47,6 +47,10 @@ func (w *withheldSSM) GetParameter(context.Context, *ssm.GetParameterInput, ...f
 	panic("GetParameter is not on the startup path")
 }
 
+func (w *withheldSSM) GetParameters(context.Context, *ssm.GetParametersInput, ...func(*ssm.Options)) (*ssm.GetParametersOutput, error) {
+	panic("GetParameters is not on the startup path")
+}
+
 func (w *withheldSSM) GetParametersByPath(_ context.Context, in *ssm.GetParametersByPathInput, _ ...func(*ssm.Options)) (*ssm.GetParametersByPathOutput, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()

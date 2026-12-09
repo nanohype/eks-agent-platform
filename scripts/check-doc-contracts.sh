@@ -340,6 +340,34 @@ elif ! printf '%s' "$arch_line" | grep -q "$grpc_port"; then
   fail=1
 fi
 
+# ── the prose names the Envoy AI Gateway the operator is built against ───────
+# SECURITY.md, the onboarding guide and the deploy runbook say which Envoy AI
+# Gateway release the guardrail placement is built against, and the runbook
+# sends a cluster to it. operators/Makefile pins that release for the
+# gatewaycontract suite, and Renovate moves the pin. Prose still naming the
+# release the pin has left sends a cluster to a data plane no test installs.
+pinned=$(sed -n 's/^AI_GATEWAY_VERSION ?= //p' operators/Makefile)
+named=$(grep -rnoE 'AI Gateway (to )?v[0-9]+\.[0-9]+\.[0-9]+' --include='*.md' \
+  --exclude-dir='.git' --exclude-dir='node_modules' . 2>/dev/null || true)
+if [ -z "$pinned" ]; then
+  echo "operators/Makefile no longer pins AI_GATEWAY_VERSION; this gate cannot compare the prose against it"
+  fail=1
+elif [ -z "$named" ]; then
+  echo "no document names an Envoy AI Gateway release; this gate has nothing to compare against $pinned"
+  fail=1
+else
+  stale=""
+  while IFS= read -r hit; do
+    [ "${hit##* }" = "$pinned" ] || stale="$stale$hit"$'\n'
+  done <<< "$named"
+  if [ -n "$stale" ]; then
+    echo "these name an Envoy AI Gateway release other than $pinned, the one operators/Makefile pins:"
+    printf '%s' "$stale"
+    echo "Name $pinned, or move AI_GATEWAY_VERSION and re-run make gateway-crds."
+    fail=1
+  fi
+fi
+
 # THE OPPOSITE DIRECTION from the floors in no-placeholders.sh, and the reason
 # the default cannot be copied between them: here NON-zero is the failing value,
 # so an undetermined counter must default to non-zero. Defaulting it to 0 would
@@ -349,4 +377,4 @@ fail=${fail:-1}
 if [ "$fail" -ne 0 ]; then
   exit 1
 fi
-echo "✓ doc contracts hold (agent-iam path + cluster-keyed SSM + KMS key names + CUR filterability + cost-tag activation + OTLP destination)"
+echo "✓ doc contracts hold (agent-iam path + cluster-keyed SSM + KMS key names + CUR filterability + cost-tag activation + OTLP destination + AI Gateway release)"

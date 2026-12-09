@@ -15,14 +15,17 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/utils/clock"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	agentsv1alpha1 "github.com/nanohype/eks-agent-platform/operators/api/agents/v1alpha1"
 	platformv1alpha1 "github.com/nanohype/eks-agent-platform/operators/api/platform/v1alpha1"
@@ -319,6 +322,117 @@ type guardrail struct {
 // to a number, so a ref always names a numbered version and never the draft.
 func refGuardrail(ref *agentsv1alpha1.GuardrailRef) guardrail {
 	return guardrail{id: ref.Name, version: strconv.FormatInt(int64(ref.Version), 10)}
+}
+
+// baselineRereadInterval is how long passes serve the baseline guardrail last
+// read before one reads it from SSM again. The first pass after the interval
+// makes the read, and each gateway takes what it read on its first pass after
+// the read completes. A Ready gateway passes every readyRecheckInterval, so a
+// new version that landing-zone publishes, or a baseline published after the
+// operator started, reaches it within about this plus two of those, with no
+// restart. It costs one read of each key per interval, however many gateways
+// the cluster runs.
+const baselineRereadInterval = 5 * time.Minute
+
+// baselineReadTimeout bounds one read of the baseline guardrail. A read that
+// hangs then holds up only the pass that made it, and ends before the next
+// read is due, so two reads never race to store their answers.
+const baselineReadTimeout = 30 * time.Second
+
+// baseline is the cluster's baseline guardrail for this pass: the one
+// resolveGuardrail falls back to for a route that names none and whose gateway
+// sets no default.
+//
+// The first pass reads it from SSM, because the value read at startup can be
+// old by then: a replica that waited for the leader lease read it when it
+// started. After that, the first pass to find baselineRereadInterval gone since
+// the last read reads it again, and the passes that run meanwhile serve the
+// value they find.
+//
+// The baseline fails closed. Once it is one a route can carry (applicable), a
+// read that finds none keeps it: the keys gone or empty, an id with no version,
+// or a version that is not a number. So no read takes an applied guardrail off
+// the routes, and withdrawing it on purpose takes an operator restart, which
+// starts from what SSM holds, as startup does. Before an applicable baseline
+// is held, a read takes what SSM holds, and GuardrailUnenforced names each
+// route that carries none.
+//
+// A read that keeps the value read last is logged and counted on
+// agents_baseline_guardrail_unreadable_total: reason not_applicable when SSM
+// holds no applicable baseline, read_failed when the read itself fails. A
+// failed read does not fail the gateway's pass, and the next read is an
+// interval later. A read cut short because the pass's own context ended, as it
+// does when the operator stops, is neither logged nor counted.
+func (r *ModelGatewayReconciler) baseline(ctx context.Context) guardrail {
+	r.baselineMu.Lock()
+	last := guardrail{id: r.GuardrailID, version: r.GuardrailVersion}
+	now := r.now()
+	due := r.ResolveBaseline != nil && !now.Before(r.baselineDue)
+	if due {
+		r.baselineDue = now.Add(baselineRereadInterval)
+	}
+	r.baselineMu.Unlock()
+	if !due {
+		return last
+	}
+
+	readCtx, cancel := context.WithTimeout(ctx, baselineReadTimeout)
+	defer cancel()
+	id, version, err := r.ResolveBaseline(readCtx)
+	logger := log.FromContext(ctx)
+	if err != nil {
+		if ctx.Err() != nil {
+			return last
+		}
+		baselineGuardrailUnreadableTotal.WithLabelValues(baselineReadFailed).Inc()
+		logger.Error(err, "could not read the cluster's baseline guardrail; routes keep the one read last",
+			"guardrailID", last.id, "guardrailVersion", last.version, "retryAfter", baselineRereadInterval)
+		return last
+	}
+	read := guardrail{id: id, version: version}
+	if last.applicable() && !read.applicable() {
+		baselineGuardrailUnreadableTotal.WithLabelValues(baselineNotApplicable).Inc()
+		logger.Error(errBaselineNotApplicable, "the cluster's baseline guardrail in SSM is not one a route can carry; routes keep the one read last",
+			"foundGuardrailID", read.id, "foundGuardrailVersion", read.version,
+			"guardrailID", last.id, "guardrailVersion", last.version)
+		return last
+	}
+	r.baselineMu.Lock()
+	r.GuardrailID, r.GuardrailVersion = read.id, read.version
+	r.baselineMu.Unlock()
+	if read != last {
+		logger.Info("the cluster's baseline guardrail changed; each gateway takes it on its next pass",
+			"guardrailID", read.id, "guardrailVersion", read.version,
+			"previousGuardrailID", last.id, "previousGuardrailVersion", last.version)
+	}
+	return read
+}
+
+// The reasons agents_baseline_guardrail_unreadable_total counts a read under.
+const (
+	// baselineReadFailed: the read itself failed.
+	baselineReadFailed = "read_failed"
+	// baselineNotApplicable: SSM answered with no baseline a route can carry,
+	// while the reconciler held one that can.
+	baselineNotApplicable = "not_applicable"
+)
+
+// errBaselineNotApplicable is what a read that kept the baseline because SSM
+// holds none a route can carry logs as its error.
+var errBaselineNotApplicable = errors.New("SSM holds no guardrail id with a numbered version")
+
+// applicable reports whether a route that falls back to g carries it: g has an
+// id and a numbered version. resolveGuardrail applies no other.
+func (g guardrail) applicable() bool {
+	return g.id != "" && numberedVersion.MatchString(g.version)
+}
+
+// now is the current time as Clock reads it.
+func (r *ModelGatewayReconciler) now() time.Time {
+	if r.Clock == nil {
+		return clock.RealClock{}.Now()
+	}
+	return r.Clock.Now()
 }
 
 // numberedVersion matches a guardrail version Bedrock numbers, the same range
@@ -783,16 +897,28 @@ func (r *ModelGatewayReconciler) ensureRateLimitPolicy(ctx context.Context, n ga
 	})
 }
 
-// ensureUnstructured creates or updates one generated resource. A NoKindMatch
-// means the data-plane CRDs are not installed on this cluster, which is a
-// Pending state rather than a failure — so it is mapped to a sentinel the
-// caller can recognise.
+// ensureUnstructured creates or updates one generated resource.
+//
+// The write is strict. These resources are Envoy Gateway, Envoy AI Gateway and
+// Gateway API kinds, built as unstructured, so nothing in Go holds a field to
+// the CRD that stores it. By default the API server drops a field its CRD does
+// not define, stores the rest and answers with only a warning: on an AI Gateway
+// whose AIGatewayRoute had no bodyMutation, a Converse chat route would serve
+// without its guardrail while GuardrailUnenforced read False. Strict, the API
+// server refuses the write and names the field, and reconcileSelf reports the
+// refusal as Failed. The gatewaycontract suite applies every rendered resource
+// to the CRDs of the data-plane versions the operator is built against.
+//
+// A NoKindMatch means the data-plane CRDs are not installed on this cluster,
+// which is a Pending state rather than a failure — so it is mapped to a
+// sentinel the caller can recognise.
 func (r *ModelGatewayReconciler) ensureUnstructured(ctx context.Context, gv schema.GroupVersion, kind, namespace, name string, labels map[string]string, spec map[string]any) error {
 	o := &unstructured.Unstructured{}
 	o.SetGroupVersionKind(gv.WithKind(kind))
 	o.SetName(name)
 	o.SetNamespace(namespace)
-	_, err := controllerutil.CreateOrUpdate(ctx, r.Client, o, func() error {
+	strict := client.WithFieldValidation(r.Client, metav1.FieldValidationStrict)
+	_, err := controllerutil.CreateOrUpdate(ctx, strict, o, func() error {
 		o.SetLabels(labels)
 		return unstructured.SetNestedField(o.Object, spec, "spec")
 	})
@@ -908,9 +1034,22 @@ type gatewayReconcileResult struct {
 	// waitingOn says what a Pending pass is waiting for, for the
 	// RoutesReconciled message. Empty on every other phase.
 	waitingOn string
+	// refused is the API server's refusal of a rendered resource, for a Failed
+	// pass's RoutesReconciled message. Empty on every other phase.
+	refused string
 	// dataPlane is what Envoy Gateway reported about the rendered Gateway. Its
 	// zero value — no status — is a pass that never rendered one.
 	dataPlane dataPlaneState
+}
+
+// refusedByAPIServer reports whether a write failed because the API server
+// refused the object itself. Strict field validation answers a field the CRD
+// does not define with BadRequest. Schema validation answers a value, a list
+// longer than its maxItems or a broken CEL rule with Invalid. An admission
+// webhook's denial is BadRequest unless the webhook names another status.
+// Sending the same object again changes none of those answers.
+func refusedByAPIServer(err error) bool {
+	return apierrors.IsBadRequest(err) || apierrors.IsInvalid(err)
 }
 
 // routesRendered reports whether this pass walked the routes and applied the
@@ -943,6 +1082,10 @@ const (
 	reasonAwaitingGatewayStatus = "AwaitingGatewayStatus"
 	reasonDataPlaneNotRendered  = "NotRendered"
 
+	// reasonResourceRefused is the reason each of the three conditions carries
+	// on a Failed pass, one the API server refused a rendered resource on.
+	reasonResourceRefused = "ResourceRefused"
+
 	// gatewayProgrammedCondition is the Gateway API condition type read off the
 	// rendered Gateway.
 	gatewayProgrammedCondition = "Programmed"
@@ -954,6 +1097,7 @@ const (
 	gatewayIdentityWaitMessage   = "waiting on the Platform to bind the gateway's ServiceAccount to the tenant role (status.gatewayPodIdentity)"
 	tenantSAReleaseMessage       = "released tenant-runtime from Envoy Gateway, which an earlier operator release let adopt it; the gateway renders once a pass finds it still released"
 	dataPlaneNotRenderedMessage  = "no Gateway was rendered this pass, so whether its data plane is serving is unknown"
+	dataPlaneRefusedMessage      = "the API server refused one of the gateway's resources this pass, as RoutesReconciled says, so whether its data plane is serving is unknown"
 	dataPlaneTroubleshootingHint = "Envoy Gateway's controller log names the cause — for example a proxy ServiceAccount, Deployment or Service it refuses to adopt because it does not own it"
 )
 
@@ -1072,10 +1216,20 @@ func (r *ModelGatewayReconciler) reconcileSelf(ctx context.Context, mg *agentsv1
 		return gatewayReconcileResult{phase: phasePending, waitingOn: tenantSAReleaseMessage}, nil
 	}
 
-	endpoint, unguarded, err := r.ensureGatewayResources(ctx, mg, platform, guardrail{id: r.GuardrailID, version: r.GuardrailVersion})
+	endpoint, unguarded, err := r.ensureGatewayResources(ctx, mg, platform, r.baseline(ctx))
 	if err != nil {
 		if errors.Is(err, errGatewayCRDsNotInstalled) {
 			return gatewayReconcileResult{phase: phasePending, waitingOn: gatewayPrerequisitesMessage}, nil
+		}
+		// The API server refused a resource as rendered: a field its CRD does
+		// not define, or a value its schema does not admit. The data plane
+		// installed is not the one the operator renders for, and a retry sends
+		// the same object, so the pass reports Failed and names the refusal
+		// rather than leave the last pass's status standing, Ready and every
+		// route guarded among it. The error still goes back for the retry and
+		// the reconcile-error count.
+		if refusedByAPIServer(err) {
+			return gatewayReconcileResult{phase: phaseFailed, refused: err.Error()}, err
 		}
 		return gatewayReconcileResult{}, err
 	}
@@ -1125,24 +1279,30 @@ const guardrailConditionType = "GuardrailUnenforced"
 //
 // The three statuses are three different sentences. True names the routes and
 // why each is unguarded. False says the routes were walked and none of them
-// is. Unknown says the walk did not happen, which is every path that returns
-// before ensureGatewayResources: a reader who cannot tell that from False is
-// reading a safety claim the operator never made.
-func guardrailCondition(mg *agentsv1alpha1.ModelGateway, routesRendered bool, unguarded []unguardedRoute) metav1.Condition {
+// is. Unknown says either that the walk did not happen, which is every path
+// that returns before ensureGatewayResources, or that the API server refused a
+// resource it rendered, so what the data plane serves is not what was walked.
+// A reader who cannot tell either from False is reading a safety claim the
+// operator never made.
+func guardrailCondition(mg *agentsv1alpha1.ModelGateway, res gatewayReconcileResult) metav1.Condition {
 	cond := metav1.Condition{
 		Type:               guardrailConditionType,
 		LastTransitionTime: metav1.Now(),
 		ObservedGeneration: mg.Generation,
 	}
 	switch {
-	case !routesRendered:
+	case res.phase == phaseFailed:
+		cond.Status = metav1.ConditionUnknown
+		cond.Reason = reasonResourceRefused
+		cond.Message = "the API server refused one of the gateway's resources this tick, as RoutesReconciled says, so whether any route is served without a guardrail is unknown"
+	case !res.routesRendered():
 		cond.Status = metav1.ConditionUnknown
 		cond.Reason = "RoutesNotEvaluated"
 		cond.Message = "the gateway's routes were not reached this tick, so whether any route is served without a guardrail is unknown"
-	case len(unguarded) > 0:
+	case len(res.unguarded) > 0:
 		cond.Status = metav1.ConditionTrue
 		cond.Reason = "RoutesUnguarded"
-		cond.Message = unguardedMessage(unguarded)
+		cond.Message = unguardedMessage(res.unguarded)
 	default:
 		cond.Status = metav1.ConditionFalse
 		cond.Reason = "AllRoutesGuarded"
@@ -1188,7 +1348,12 @@ func (r *ModelGatewayReconciler) modelGatewayApplyStatus(ctx context.Context, mg
 		LastTransitionTime: metav1.Now(),
 		ObservedGeneration: mg.Generation,
 	}
-	if !res.routesRendered() {
+	switch {
+	case res.phase == phaseFailed:
+		cond.Status = metav1.ConditionFalse
+		cond.Reason = reasonResourceRefused
+		cond.Message = res.refused
+	case !res.routesRendered():
 		cond.Status = metav1.ConditionFalse
 		cond.Reason = phasePending
 		cond.Message = res.waitingOn
@@ -1216,19 +1381,24 @@ func (r *ModelGatewayReconciler) modelGatewayApplyStatus(ctx context.Context, mg
 	// the routes are walked leaves behind: no Platform, a Platform not yet
 	// Ready, the Gateway-API CRDs absent. Reporting False there would answer a
 	// question about guardrails from a reconcile that never reached one, which
-	// is the same wrong answer whether the routes are safe or not.
+	// is the same wrong answer whether the routes are safe or not. A pass the
+	// API server refused a resource on walked the routes, but what the data
+	// plane serves is not what it walked, so False there is the same wrong
+	// answer.
 	//
 	// Unknown is what separates them, in the shape burnRateCondition uses for an
 	// absent signal: it is not a claim about the routes, it is the absence of
 	// one.
-	upsertCondition(&mg.Status.Conditions, guardrailCondition(mg, res.routesRendered(), res.unguarded))
+	upsertCondition(&mg.Status.Conditions, guardrailCondition(mg, res))
 
 	return r.Status().Update(ctx, mg)
 }
 
 // dataPlaneCondition is the DataPlaneProgrammed condition for one pass. A pass
 // that rendered no Gateway has nothing to report on, and says so as Unknown
-// rather than as a False that would read as Envoy Gateway refusing it.
+// rather than as a False that would read as Envoy Gateway refusing it. Nor has
+// a pass that stopped at a resource the API server refused: it may have applied
+// the Gateway, but it never read it back.
 func dataPlaneCondition(mg *agentsv1alpha1.ModelGateway, res gatewayReconcileResult) metav1.Condition {
 	cond := metav1.Condition{
 		Type:               dataPlaneConditionType,
@@ -1238,7 +1408,12 @@ func dataPlaneCondition(mg *agentsv1alpha1.ModelGateway, res gatewayReconcileRes
 		LastTransitionTime: metav1.Now(),
 		ObservedGeneration: mg.Generation,
 	}
-	if !res.routesRendered() || cond.Status == "" {
+	switch {
+	case res.phase == phaseFailed:
+		cond.Status = metav1.ConditionUnknown
+		cond.Reason = reasonResourceRefused
+		cond.Message = dataPlaneRefusedMessage
+	case !res.routesRendered() || cond.Status == "":
 		cond.Status = metav1.ConditionUnknown
 		cond.Reason = reasonDataPlaneNotRendered
 		cond.Message = dataPlaneNotRenderedMessage

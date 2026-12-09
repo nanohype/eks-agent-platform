@@ -100,6 +100,12 @@ func mustCreate(ctx context.Context, t *testing.T, obj client.Object) {
 // letting envtest fail five retries deep with a fork/exec error.
 func TestMain(m *testing.M) {
 	if os.Getenv("KUBEBUILDER_ASSETS") == "" {
+		// CI also sets REQUIRE_ENVTEST, under which a missing API server fails
+		// the suite outright instead of leaving it to the floor.
+		if os.Getenv("REQUIRE_ENVTEST") != "" {
+			fmt.Fprintln(os.Stderr, "conformance: REQUIRE_ENVTEST is set and KUBEBUILDER_ASSETS is not, so the suite cannot run.")
+			os.Exit(1)
+		}
 		fmt.Fprintln(os.Stderr,
 			"conformance: KUBEBUILDER_ASSETS is unset, so there is no API server to run against — skipping.\n"+
 				"Run `make test` (or `make coverage-check`) instead, which resolves the assets via setup-envtest.\n"+
