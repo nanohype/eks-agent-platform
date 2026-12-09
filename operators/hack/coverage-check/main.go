@@ -35,13 +35,18 @@ import (
 // session IAM role reconcilers, the artifacts bucket-policy reconciler, the
 // policy generators — model scoping, datastore access, capability grants,
 // tenant secrets, the tenant key policy, and the eval identity's per-Platform
-// eval-reports policy — and the impersonation RBAC renderer. These mint the IAM
-// roles, the per-tenant S3 bucket-policy statements, the per-model,
-// per-datastore, per-capability and per-secret IAM policies, the
-// tenant-key-access policy naming the tenant's one key ARN, the per-Platform
-// eval-reports policy, and the ClusterRole that lets tenant-runtime impersonate
-// a Platform's named operators. Together they are the tenant isolation
-// boundary; a single uncovered branch there is an unproven security control.
+// eval-reports policy — the impersonation RBAC renderer, and the network
+// policy renderers. These mint the IAM roles, the per-tenant S3 bucket-policy
+// statements, the per-model, per-datastore, per-capability and per-secret IAM
+// policies, the tenant-key-access policy naming the tenant's one key ARN, the
+// per-Platform eval-reports policy, the ClusterRole that lets tenant-runtime
+// impersonate a Platform's named operators, and every network policy the
+// operator writes under either engine: each Platform namespace's tenant egress,
+// tenant ingress, with the metrics scrapers it admits, and gateway egress; each
+// fleet's, sandbox pool worker's, metrics bridge's and session pod's; and the
+// vcluster control plane's and API access. Together they are the tenant
+// isolation boundary; a single uncovered branch there is an unproven security
+// control.
 //
 // The membership test is what the file GENERATES, not where it sits. Model
 // scoping renders the explicit-Deny document that bounds which Bedrock models a
@@ -49,9 +54,12 @@ import (
 // agent platform and the entry whose absence costs the most — the deny document
 // is what stands between a declared model list and the baseline's wildcard
 // Allow. A file that renders an authorization document — an IAM, KMS or S3
-// policy, or Kubernetes RBAC — belongs here; one that only reads them does not.
-// TestAuthorizationRenderersCarryTheFileFloor parses internal/ and fails when a
-// file it detects rendering one has no entry at 100.
+// policy, Kubernetes RBAC, or a network policy, which authorizes traffic, as a
+// NetworkPolicy or a CiliumNetworkPolicy — belongs here; one that only reads
+// them, or deletes one by name, does not. Each network policy renderer sits in
+// a file of its own beside the reconciler that calls it, so the entry holds the
+// renderer and nothing else. TestAuthorizationRenderersCarryTheFileFloor parses
+// internal/ and fails when a file it detects rendering one has no entry at 100.
 //
 // One file is here for what it enforces rather than what it authorizes: the
 // model gateway reconciler. It sets the Bedrock guardrail where each guarded
@@ -88,6 +96,12 @@ var floors = config{
 		"internal/controller/platform_tenant_key_policy.go":     100,
 		"internal/controller/platform_eval_identity.go":         100,
 		"internal/controller/platform_rbac.go":                  100,
+		"internal/controller/platform_network_policy.go":        100,
+		"internal/controller/metrics_scrapers.go":               100,
+		"internal/controller/cilium_egress.go":                  100,
+		"internal/controller/agentfleet_network_policy.go":      100,
+		"internal/controller/sandbox_network_policy.go":         100,
+		"internal/controller/vcluster_network_policy.go":        100,
 		"internal/controller/modelgateway_reconcile.go":         100,
 	},
 }

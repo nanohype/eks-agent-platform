@@ -589,7 +589,8 @@ than inheriting a number from this ADR.
 - Upstream: [loft-sh/vcluster](https://github.com/loft-sh/vcluster),
   [EKS Pod Identity integration](https://www.vcluster.com/docs/vcluster/third-party-integrations/pod-identity/eks-pod-identity),
   chart repo `https://charts.loft.sh`.
-- Implementation: `operators/internal/controller/vcluster.go` + `vcluster_naming.go`,
-  the `vcluster` values block in `charts/operator/values.yaml`, and the conformance
-  suites `operators/test/conformance/platform_vcluster_test.go` +
+- Implementation: `operators/internal/controller/vcluster.go`, `vcluster_naming.go`
+  and `vcluster_network_policy.go`, the `vcluster` values block in
+  `charts/operator/values.yaml`, and the conformance suites
+  `operators/test/conformance/platform_vcluster_test.go` +
   `agentfleet_vcluster_test.go`.

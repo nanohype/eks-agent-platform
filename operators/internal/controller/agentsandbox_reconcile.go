@@ -18,7 +18,6 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
-	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 
 	agentsv1alpha1 "github.com/nanohype/eks-agent-platform/operators/api/agents/v1alpha1"
 	platformv1alpha1 "github.com/nanohype/eks-agent-platform/operators/api/platform/v1alpha1"
@@ -116,41 +115,6 @@ func (r *AgentSandboxReconciler) ensureSessionPod(ctx context.Context, tc client
 	}
 	if err := tc.Create(ctx, pod); err != nil && !apierrors.IsAlreadyExists(err) {
 		return fmt.Errorf("create session pod: %w", err)
-	}
-	return nil
-}
-
-// ensureAgentSandboxNetworkPolicy installs the default-deny NetworkPolicy
-// for the session pod: ingress denied entirely; egress only to kube-dns and
-// outbound HTTPS, with the cloud instance-metadata endpoint excluded.
-//
-// It deliberately does not open the EKS Pod Identity credential endpoint
-// (169.254.170.23:80), which is where the session pod's AWS credentials come
-// from. The Platform's own tenant-egress policy selects every pod in the
-// namespace and allows it there — on cilium, as a CiliumNetworkPolicy against
-// the reserved host entity, which is the only form that can match it. Network
-// policies are additive, so the session pod gets that rule without this one
-// restating it, and the credential path stays owned by one policy rather than
-// two that can disagree.
-func (r *AgentSandboxReconciler) ensureAgentSandboxNetworkPolicy(ctx context.Context, box *agentsv1alpha1.AgentSandbox, p *platformv1alpha1.Platform) error {
-	np := &networkingv1.NetworkPolicy{
-		ObjectMeta: metav1.ObjectMeta{Name: agentSandboxResourceName(box), Namespace: PlatformNamespace(p)},
-	}
-	_, err := controllerutil.CreateOrUpdate(ctx, r.Client, np, func() error {
-		np.Labels = agentSandboxLabels(box, p)
-		np.Spec = networkingv1.NetworkPolicySpec{
-			PodSelector: metav1.LabelSelector{
-				MatchLabels: map[string]string{LabelAgentSandbox: box.Name},
-			},
-			PolicyTypes: []networkingv1.PolicyType{networkingv1.PolicyTypeEgress, networkingv1.PolicyTypeIngress},
-			Egress:      sandboxEgressRules(),
-			// Ingress nil with PolicyTypes including Ingress = deny-all.
-			Ingress: nil,
-		}
-		return nil
-	})
-	if err != nil {
-		return fmt.Errorf("network policy: %w", err)
 	}
 	return nil
 }

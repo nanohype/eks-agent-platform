@@ -10,9 +10,6 @@ import (
 	"strings"
 
 	corev1 "k8s.io/api/core/v1"
-	networkingv1 "k8s.io/api/networking/v1"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/util/intstr"
 )
 
 // Shared hardened-pod construction. Every sandbox workload — the
@@ -168,31 +165,4 @@ func sandboxTolerations() []corev1.Toleration {
 		Value:    "true",
 		Effect:   corev1.TaintEffectNoSchedule,
 	}}
-}
-
-// sandboxEgressRules are the NetworkPolicy egress rules shared by sandbox
-// workloads: kube-dns for resolution, and outbound HTTPS to any address
-// except the cloud instance-metadata endpoint. A plain NetworkPolicy
-// cannot match an FQDN, so HTTPS is allowed broadly with that one
-// exclusion. Ingress stays deny-all — the caller leaves it nil.
-func sandboxEgressRules() []networkingv1.NetworkPolicyEgressRule {
-	tcp := corev1.ProtocolTCP
-	udp := corev1.ProtocolUDP
-	dnsPort := intstr.FromInt(53)
-	httpsPort := intstr.FromInt(443)
-	return []networkingv1.NetworkPolicyEgressRule{
-		{
-			To: []networkingv1.NetworkPolicyPeer{{
-				NamespaceSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"kubernetes.io/metadata.name": "kube-system"}},
-				PodSelector:       &metav1.LabelSelector{MatchLabels: map[string]string{"k8s-app": "kube-dns"}},
-			}},
-			Ports: []networkingv1.NetworkPolicyPort{{Protocol: &udp, Port: &dnsPort}, {Protocol: &tcp, Port: &dnsPort}},
-		},
-		{
-			To: []networkingv1.NetworkPolicyPeer{{
-				IPBlock: &networkingv1.IPBlock{CIDR: "0.0.0.0/0", Except: []string{metadataServiceCIDR}},
-			}},
-			Ports: []networkingv1.NetworkPolicyPort{{Protocol: &tcp, Port: &httpsPort}},
-		},
-	}
 }

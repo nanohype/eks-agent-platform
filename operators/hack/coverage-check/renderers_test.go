@@ -37,6 +37,29 @@ var rbacGrantTypes = map[string]bool{
 	"ClusterRoleBinding": true,
 }
 
+// networkingAPIPath is the import path whose NetworkPolicy types admit traffic
+// when a file constructs them.
+const networkingAPIPath = "k8s.io/api/networking/v1"
+
+// networkAdmissionTypes are the networking/v1 types a NetworkPolicy's admission
+// is built from: its spec, its rules, their peers and ports, and an address
+// block. NetworkPolicy itself is not among them, since a reconciler deletes a
+// policy by building one that names it and admits nothing.
+var networkAdmissionTypes = map[string]bool{
+	"NetworkPolicySpec":        true,
+	"NetworkPolicyIngressRule": true,
+	"NetworkPolicyEgressRule":  true,
+	"NetworkPolicyPeer":        true,
+	"NetworkPolicyPort":        true,
+	"IPBlock":                  true,
+}
+
+// ciliumEndpointSelector is the key a CiliumNetworkPolicy's spec selects the
+// endpoints it admits traffic for by. The operator builds those policies as
+// unstructured maps, so a file that renders one names this key where a typed
+// render would name a type.
+const ciliumEndpointSelector = "endpointSelector"
+
 // iamPolicyVersion is the policy-language version every IAM, KMS and S3 policy
 // document carries.
 const iamPolicyVersion = `"2012-10-17"`
@@ -52,24 +75,20 @@ var policyDocumentTypes = map[string]bool{
 // internal/, so a walk that stops finding them fails instead of passing over
 // files it never judged. It does not prove each shape is still recognised:
 // TestRendersAuthorization_RecognisesEachShape does.
-const minRenderers = 8
+const minRenderers = 14
 
 // rendersAuthorization reports whether a parsed file contains a shape that
 // builds an authorization document: a composite literal of an rbac/v1 grant
-// type or of a policy document type, or the IAM policy-language version
-// literal.
-func rendersAuthorization(file *ast.File) bool {
-	rbacAliases := map[string]bool{}
-	for _, imp := range file.Imports {
-		path, err := strconv.Unquote(imp.Path.Value)
-		if err != nil || path != rbacAPIPath {
-			continue
-		}
-		if imp.Name != nil {
-			rbacAliases[imp.Name.Name] = true
-		} else {
-			rbacAliases["v1"] = true
-		}
+// type, of a policy document type or of a networking/v1 admission type; the
+// IAM policy-language version literal; or a CiliumNetworkPolicy's endpoint
+// selector written as a map key, in a literal or by assignment, whether the key
+// is named by a literal or by any constant expression scope.stringValue reads.
+func rendersAuthorization(file *ast.File, pkgPath string, consts stringConstants) bool {
+	aliases := importedAs(file, rbacAPIPath, networkingAPIPath)
+	sc := newScope(file, pkgPath, consts)
+	isSelector := func(expr ast.Expr) bool {
+		value, ok := sc.stringValue(expr)
+		return ok && value == ciliumEndpointSelector
 	}
 
 	found := false
@@ -83,28 +102,60 @@ func rendersAuthorization(file *ast.File) bool {
 				found = true
 			}
 		case *ast.CompositeLit:
-			found = isAuthorizationType(x.Type, rbacAliases)
+			found = isAuthorizationType(x.Type, aliases)
+		case *ast.KeyValueExpr:
+			found = isSelector(x.Key)
+		case *ast.AssignStmt:
+			for _, lhs := range x.Lhs {
+				if ix, ok := lhs.(*ast.IndexExpr); ok && isSelector(ix.Index) {
+					found = true
+				}
+			}
 		}
 		return !found
 	})
 	return found
 }
 
+// importedAs maps each of paths to the names a file imports it under: its
+// alias, or the last element of the path. A path the file does not import maps
+// to no names.
+func importedAs(file *ast.File, paths ...string) map[string]map[string]bool {
+	names := map[string]map[string]bool{}
+	for _, path := range paths {
+		names[path] = map[string]bool{}
+	}
+	for _, imp := range file.Imports {
+		path, err := strconv.Unquote(imp.Path.Value)
+		if err != nil || names[path] == nil {
+			continue
+		}
+		if imp.Name != nil {
+			names[path][imp.Name.Name] = true
+		} else {
+			names[path][path[strings.LastIndex(path, "/")+1:]] = true
+		}
+	}
+	return names
+}
+
 // isAuthorizationType reports whether a composite literal's type is, or is a
-// slice or map of, an RBAC grant type or a policy document type.
-func isAuthorizationType(expr ast.Expr, rbacAliases map[string]bool) bool {
+// slice or map of, an RBAC grant type, a policy document type or a
+// networking/v1 admission type.
+func isAuthorizationType(expr ast.Expr, aliases map[string]map[string]bool) bool {
 	switch t := expr.(type) {
 	case *ast.ArrayType:
-		return isAuthorizationType(t.Elt, rbacAliases)
+		return isAuthorizationType(t.Elt, aliases)
 	case *ast.MapType:
-		return isAuthorizationType(t.Value, rbacAliases)
+		return isAuthorizationType(t.Value, aliases)
 	case *ast.StarExpr:
-		return isAuthorizationType(t.X, rbacAliases)
+		return isAuthorizationType(t.X, aliases)
 	case *ast.Ident:
 		return policyDocumentTypes[t.Name]
 	case *ast.SelectorExpr:
 		pkg, ok := t.X.(*ast.Ident)
-		return ok && rbacAliases[pkg.Name] && rbacGrantTypes[t.Sel.Name]
+		return ok && (aliases[rbacAPIPath][pkg.Name] && rbacGrantTypes[t.Sel.Name] ||
+			aliases[networkingAPIPath][pkg.Name] && networkAdmissionTypes[t.Sel.Name])
 	}
 	return false
 }
@@ -114,7 +165,10 @@ func isAuthorizationType(expr ast.Expr, rbacAliases map[string]bool) bool {
 // number of files it parsed.
 func authorizationRenderers(t *testing.T) ([]string, int) {
 	t.Helper()
-	return internalFilesWhere(t, func(_ string, file *ast.File) bool { return rendersAuthorization(file) })
+	consts := moduleStringConstants(t)
+	return internalFilesWhere(t, func(pkgPath string, file *ast.File) bool {
+		return rendersAuthorization(file, pkgPath, consts)
+	})
 }
 
 // internalFilesWhere walks internal/ and returns the module-relative path of
@@ -156,7 +210,9 @@ func internalFilesWhere(t *testing.T, match func(pkgPath string, file *ast.File)
 }
 
 // TestAuthorizationRenderersCarryTheFileFloor holds every file under internal/
-// that rendersAuthorization detects at a 100% file floor.
+// that rendersAuthorization detects at a 100% file floor: each renderer of an
+// IAM, KMS or S3 policy, of Kubernetes RBAC, or of a network policy of either
+// engine.
 func TestAuthorizationRenderersCarryTheFileFloor(t *testing.T) {
 	renderers, examined := authorizationRenderers(t)
 	if examined == 0 {
@@ -193,8 +249,13 @@ func TestFileFloorsNameFilesThatExist(t *testing.T) {
 }
 
 // TestRendersAuthorization_RecognisesEachShape proves the detector can see
-// every shape it claims to, and passes a file that only reads RBAC.
+// every shape it claims to, and passes a file that only reads RBAC or a
+// network policy, or builds a NetworkPolicy to delete it.
 func TestRendersAuthorization_RecognisesEachShape(t *testing.T) {
+	consts := stringConstants{
+		"example.com/x":      {"selector": "endpointSelector"},
+		"example.com/cilium": {"Selector": "endpointSelector"},
+	}
 	cases := []struct {
 		name string
 		src  string
@@ -217,6 +278,38 @@ func f(r *rbacv1.ClusterRole) int { return len(r.Rules) }`, false},
 		{"same type name from another package", `package x
 import other "example.com/other"
 var _ = other.ClusterRole{}`, false},
+		{"network policy rule under an alias", `package x
+import netv1 "k8s.io/api/networking/v1"
+var _ = []netv1.NetworkPolicyIngressRule{{}}`, true},
+		{"network policy peer under the default name", `package x
+import "k8s.io/api/networking/v1"
+var _ = v1.NetworkPolicyPeer{}`, true},
+		{"network policy spec", `package x
+import networkingv1 "k8s.io/api/networking/v1"
+var _ = networkingv1.NetworkPolicySpec{}`, true},
+		{"an address block", `package x
+import networkingv1 "k8s.io/api/networking/v1"
+var _ = &networkingv1.IPBlock{CIDR: "169.254.170.23/32"}`, true},
+		{"a network policy built to delete it", `package x
+import networkingv1 "k8s.io/api/networking/v1"
+var _ = &networkingv1.NetworkPolicy{}`, false},
+		{"network policy read only", `package x
+import networkingv1 "k8s.io/api/networking/v1"
+func f(np *networkingv1.NetworkPolicy) int { return len(np.Spec.Egress) }`, false},
+		{"same networking type name from another package", `package x
+import other "example.com/other"
+var _ = other.NetworkPolicyPeer{}`, false},
+		{"cilium endpoint selector in a literal", `package x
+var _ = map[string]any{"endpointSelector": map[string]any{}}`, true},
+		{"cilium endpoint selector set on a map", `package x
+func f(spec map[string]any) { spec["endpointSelector"] = map[string]any{} }`, true},
+		{"cilium endpoint selector through the package's constant", `package x
+var _ = map[string]any{selector: map[string]any{}}`, true},
+		{"cilium endpoint selector through an imported constant", `package x
+import "example.com/cilium"
+func f(spec map[string]any) { spec[cilium.Selector] = 1 }`, true},
+		{"cilium endpoint selector only read", `package x
+func f(spec map[string]any) any { return spec["endpointSelector"] }`, false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -224,7 +317,7 @@ var _ = other.ClusterRole{}`, false},
 			if err != nil {
 				t.Fatalf("parse: %v", err)
 			}
-			if got := rendersAuthorization(file); got != tc.want {
+			if got := rendersAuthorization(file, "example.com/x", consts); got != tc.want {
 				t.Errorf("rendersAuthorization = %v, want %v", got, tc.want)
 			}
 		})
