@@ -680,6 +680,13 @@ jobs:
         with:
           node-version-file: package.json
           registry-url: https://registry.npmjs.org
+      # changeset publish takes every public workspace member, with no filter
+      # on its name, so the members are held to the publish's rules here as
+      # on every pull request: each named @nanohype/eks-agent-*, naming this
+      # repository, and publishing to npm's registry. A tag pushed on a commit
+      # that never passed the merge gate is held to them too.
+      - name: hold every public package to the publish's rules
+        run: ./scripts/check-npm-packages.py --list
       # An sdk-v tag that publishes nothing is a tag pushed before a changeset
       # versioned any public package. changeset publish skips each package npm
       # already has at its version and exits 0, so the run would report a

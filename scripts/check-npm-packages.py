@@ -1,9 +1,15 @@
 #!/usr/bin/env python3
-"""Every public workspace package names this repository and the npm registry.
+"""Every public workspace package is this repository's to publish, and names it and the npm registry.
 
 The SDK packages publish from .github/workflows/release.yaml on an sdk-v tag,
-after the merge, and two parts of each package.json decide whether that
-publish can succeed:
+after the merge. The publish takes every public workspace member, whatever it
+is named, and three parts of each package.json decide what it does:
+
+  name            What the package goes out as. A member named outside
+                  @nanohype/eks-agent-* would publish under a name this
+                  repository does not release, on NPM_TOKEN when no trusted
+                  publisher names it: a credential that can publish under the
+                  org scope.
 
   repository      The registry checks a package's provenance statement against
                   its repository field, and refuses the publish when the field
@@ -25,6 +31,8 @@ tag.
 
 So for every package.json pnpm reads as a workspace member and that is not
 private (by the truthiness changesets applies), this requires:
+  * name to be @nanohype/eks-agent-<name>, its name lowercase letters and
+    digits in words joined by single hyphens;
   * repository to be an object whose url is the root package.json's, which
     names a repository on github.com, and whose directory is the package's own
     directory, so the registry links the package to its own source. In a
@@ -66,6 +74,8 @@ NPM_REGISTRY = "https://registry.npmjs.org/"
 GITHUB_REPOSITORY = re.compile(r"^https://github\.com/[\w.-]+/[\w.-]+$")
 # A publishConfig key that names the registry for one scope.
 SCOPED_REGISTRY = re.compile(r"^@[^/:]+:registry$")
+# The names this repository releases, and so the only ones a public member may carry.
+PACKAGE_NAME = re.compile(r"^@nanohype/eks-agent-[a-z0-9]+(?:-[a-z0-9]+)*$")
 
 
 def manifest(directory: pathlib.Path) -> dict:
@@ -138,6 +148,12 @@ def members() -> list[pathlib.Path]:
 def problems(directory: pathlib.Path, pkg: dict, repository: str) -> list[str]:
     """How this package departs from what release.yaml's publish relies on, or nothing."""
     found: list[str] = []
+    name = pkg.get("name")
+    if not isinstance(name, str) or not PACKAGE_NAME.match(name):
+        found.append(
+            f"name is {name!r}, not @nanohype/eks-agent-<name>; the publish takes every public "
+            "member, so it would go out under that name"
+        )
     named = pkg.get("repository")
     if not isinstance(named, dict):
         found.append(
@@ -200,8 +216,8 @@ def judge(entries: list[tuple[pathlib.Path, dict]], repository: str, show: bool)
         return 1
 
     print(
-        f"✓ {len(public)} public workspace package(s) name {repository} and publish to "
-        f"{NPM_REGISTRY} ({len(private)} private, not published)"
+        f"✓ {len(public)} public workspace package(s), each named @nanohype/eks-agent-*, name "
+        f"{repository} and publish to {NPM_REGISTRY} ({len(private)} private, not published)"
     )
     return 0
 
@@ -211,7 +227,7 @@ def self_test() -> int:
     field fails here rather than on a tree that happens to carry the shape."""
     repo = "https://github.com/o/r.git"
     good = {
-        "name": "@s/good",
+        "name": "@nanohype/eks-agent-good",
         "repository": {"type": "git", "url": repo, "directory": "packages/good"},
         "publishConfig": {"access": "public", "registry": NPM_REGISTRY},
     }
@@ -230,6 +246,15 @@ def self_test() -> int:
     failures: list[str] = []
     cases: list[tuple[str, dict, bool]] = [
         ("a conforming package", good, True),
+        ("a hyphenated name", variant(name="@nanohype/eks-agent-eval-runner"), True),
+        ("no name", variant(name=None), False),
+        ("another scope's name", variant(name="@eks-agent/core"), False),
+        ("an unscoped name", variant(name="eks-agent-core"), False),
+        ("another name in the scope", variant(name="@nanohype/core"), False),
+        ("the prefix alone", variant(name="@nanohype/eks-agent-"), False),
+        ("a doubled hyphen", variant(name="@nanohype/eks-agent--core"), False),
+        ("an upper-case name", variant(name="@nanohype/eks-agent-Core"), False),
+        ("a trailing hyphen", variant(name="@nanohype/eks-agent-core-"), False),
         ("another repository", variant(repository__url="https://github.com/o/other.git"), False),
         ("a git+https spelling", variant(repository__url="git+" + repo), False),
         ("no directory", variant(repository={"type": "git", "url": repo}), False),
@@ -290,7 +315,7 @@ def self_test() -> int:
         for f in failures:
             print(f"  - {f}", file=sys.stderr)
         return 1
-    print(f"✓ check-npm-packages self-test: {len(cases)} manifests judged field by field, the root "
+    print(f"✓ check-npm-packages self-test: {len(cases)} manifests judged field by field, names among them, the root "
           "repository's form and its match with the workflow's, the whole check from the root in and "
           "out of its workflow, and the workspace verdict for a public, a failing, a private-only "
           "and a string-private workspace")

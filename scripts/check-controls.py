@@ -378,13 +378,24 @@ CONTROLS = [
     ),
     Control(
         gate="check-npm-packages.py",
+        path="packages/client/package.json",
+        before='"name": "@nanohype/eks-agent-client"',
+        after='"name": "@nanohype/client"',
+        catches="a public package named outside @nanohype/eks-agent-*. The sdk-v publish takes "
+        "every public workspace member whatever it is named, so it would go out under that name, "
+        "a package this repository does not release",
+        expect_output="name is '@nanohype/client', not @nanohype/eks-agent-<name>",
+    ),
+    Control(
+        gate="check-npm-packages.py",
         path="examples/blank-tenant/package.json",
         before='"private": true',
         after='"private": false',
         catches="a workspace member outside packages/ made public. pnpm and changeset publish read "
         "every glob in pnpm-workspace.yaml, so an example published by mistake is held to the same "
-        "fields as the SDK packages",
-        expect_output="@eks-agent-example/blank-tenant (examples/blank-tenant)\n    repository is None",
+        "rules as the SDK packages, its name first: it would go out as @eks-agent-example/blank-tenant",
+        expect_output="@eks-agent-example/blank-tenant (examples/blank-tenant)\n"
+        "    name is '@eks-agent-example/blank-tenant', not @nanohype/eks-agent-<name>",
     ),
     # The scope gate's verdict is its exit status, as with `git diff --quiet`:
     # 1 means a changed path is an image input and the image has to be built. It
