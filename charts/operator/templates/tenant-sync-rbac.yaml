@@ -44,12 +44,31 @@ rules: []
 #     a bare Pod it ships is created and deleted, not changed in place;
 #   - DaemonSets, which would place a tenant pod on every node;
 #   - ResourceQuota and LimitRange, which the operator owns;
-#   - the gateway and Cilium groups, which the AppProject denies outright.
-# Deployments stay writable for the tenant's own workloads, so the Envoy
-# Deployment Envoy Gateway runs in the namespace is held to its own writer by
-# the admission policy on its proxy labels (ADR 0003), not by these grants.
-# A NetworkPolicy is granted because the tenant chart ships its own ingress
-# policy; one that declares egress is admission control's to refuse.
+#   - the gateway and Cilium groups, which the AppProject denies outright;
+#   - the External Secrets group. The External Secrets controller reads
+#     Secrets Manager with its own role, and the catalog's ClusterSecretStore
+#     admits every namespace, so a tenant's ExternalSecret could read any
+#     secret that role can, another tenant's included.
+# What these grants cannot hold, because RBAC grants a kind and a verb and not
+# what an object says, eks-gitops' admission policy refuses in a tenant
+# namespace (ADR 0003, Planned hardening):
+#   - a Pod, or a workload's pod template, naming a ServiceAccount the operator
+#     or Envoy Gateway owns: argocd-sync, or the gateway's <platform>-gateway
+#     outside Envoy Gateway's own chain. Pods are granted, so without the
+#     policy a tenant pod runs as either;
+#   - a Secret of type kubernetes.io/service-account-token, which would hand a
+#     tenant pod a long-lived token for any ServiceAccount in the namespace;
+#   - a RoleBinding whose subjects reach outside the namespace: a User, a Group
+#     such as system:authenticated, or another namespace's ServiceAccount.
+#     RoleBindings are granted so a tenant can bind its own Roles, and the
+#     operator puts its own argocd-sync binding back on its next pass;
+#   - a NetworkPolicy that declares egress, and an update or delete of a policy
+#     the operator wrote. A NetworkPolicy is granted because the tenant chart
+#     ships its own ingress policy;
+#   - an Envoy Gateway proxy label outside Envoy Gateway's own chain.
+#     Deployments stay writable for the tenant's own workloads, so the Envoy
+#     Deployment Envoy Gateway runs in the namespace is held to its writer by
+#     that policy, not by these grants.
 # scripts/check-chart-rbac.py holds this role to everything left out above.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
@@ -94,9 +113,6 @@ rules:
     verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
   - apiGroups: ["monitoring.coreos.com"]
     resources: ["servicemonitors", "podmonitors", "prometheusrules"]
-    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
-  - apiGroups: ["external-secrets.io"]
-    resources: ["externalsecrets"]
     verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
 ---
 # What the vcluster chart's host Role grants its syncer, for the vcluster tier:

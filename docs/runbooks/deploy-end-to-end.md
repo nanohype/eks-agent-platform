@@ -221,12 +221,25 @@ The order:
    It checks projects, not destinations. Each Platform's project names one for every
    destination it allows, which the operator's tests hold. Give any other project an
    entry for each destination its Applications use, or a catch-all as its last entry.
-4. In landing-zone's `cluster-bootstrap`, set Argo CD's
+4. Confirm eks-gitops' admission policy refuses, in a tenant namespace, what the
+   tenant-sync grants cannot hold. RBAC grants a kind and a verb, not what an object
+   says, so without it a tenant Application still can (ADR 0003, Planned hardening):
+   - run a pod under `argocd-sync`, or under the gateway's `<platform>-gateway` outside
+     Envoy Gateway's own chain, or mint a `kubernetes.io/service-account-token` Secret
+     for either, and act as that account;
+   - bind its grants to a subject outside the namespace, such as `system:authenticated`;
+   - ship a `NetworkPolicy` that declares egress, or update or delete one the operator
+     wrote.
+
+   Turn the switch on only once it does: the switch alone leaves these open.
+5. In landing-zone's `cluster-bootstrap`, set Argo CD's
    `configs.cm."application.sync.impersonation.enabled"` to `"true"` and apply it.
-5. Sync a tenant's Application and a platform add-on's, and confirm both succeed. A
+6. Sync a tenant's Application and a platform add-on's, and confirm both succeed. A
    tenant Application that writes a kind outside its tier's tenant-sync ClusterRole now
    fails with a forbidden error naming the kind. Widen the role with a ClusterRole
-   carrying its aggregation label, as the chart's README describes.
+   carrying its aggregation label, as the chart's README describes, though never with
+   an External Secrets kind: the External Secrets controller reads with its own role,
+   so a tenant's ExternalSecret reaches secrets that are not the tenant's.
 
 To back out, set it to `"false"`, and Argo CD syncs with its controller's rights again.
 
