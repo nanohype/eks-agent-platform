@@ -234,9 +234,11 @@ func main() {
 	if networkEngine == "" {
 		networkEngine = controller.NetworkEngineCilium
 	}
-	// Refused here, once, rather than at every Platform's NetworkPolicy write,
-	// and before anything starts: a list that cannot be rendered is this
-	// process's own configuration and does not become correct later.
+	// Refused here, once, before anything starts: the list is this process's
+	// own configuration, and a list that admits other than it says does not
+	// become correct later. A pod label the API server refuses would otherwise
+	// fail every Platform's NetworkPolicy write, and a namespace no namespace
+	// can have would admit nothing without a word.
 	tenantMetricsScrapers, err := tenantMetricsScrapersFrom(tenantMetricsScrapersJSON)
 	if err != nil {
 		setupLog.Error(err, "invalid --tenant-metrics-scrapers (or AGENTS_TENANT_METRICS_SCRAPERS); refusing to start")
@@ -339,13 +341,13 @@ func main() {
 	// working one for as long as anybody looks.
 	wire := func(ctx context.Context, opConfig *operatorconfig.Config) error {
 		platformReconciler := &controller.PlatformReconciler{
-			Client:          mgr.GetClient(),
-			Scheme:          mgr.GetScheme(),
-			Concurrency:     platformWorkers,
-			NetworkEngine:   networkEngine,
-			MetricsScrapers: tenantMetricsScrapers,
-			VCluster:        vclusterFactory,
-			VClusterCfg:     vclusterCfg,
+			Client:                mgr.GetClient(),
+			Scheme:                mgr.GetScheme(),
+			Concurrency:           platformWorkers,
+			NetworkEngine:         networkEngine,
+			TenantMetricsScrapers: tenantMetricsScrapers,
+			VCluster:              vclusterFactory,
+			VClusterCfg:           vclusterCfg,
 			// Recorder carries the warnings a status condition alone would not
 			// reach: `kubectl describe platform` and anything watching events see a
 			// declared capability that resolved to no grant, without polling the CR.
@@ -637,19 +639,19 @@ func evalIdentityConfigFrom(cfg *operatorconfig.Config) controller.EvalIdentityC
 	}
 }
 
-// defaultTenantMetricsScrapers admits every pod in the monitoring namespace,
-// the one source tenant-ingress admitted before the list existed, and the
-// chart's default for networkPolicy.tenantMetricsScrapers.
+// defaultTenantMetricsScrapers admits every pod in the monitoring namespace.
+// It is the chart's default for networkPolicy.tenantMetricsScrapers too, and
+// a test holds the two to one list.
 const defaultTenantMetricsScrapers = `[{"namespace":"monitoring"}]`
 
 // tenantMetricsScrapersFrom reads --tenant-metrics-scrapers. Empty is unset, as
 // it is for every flag here that falls back to an AGENTS_ variable, and means
-// the default; an empty array is a list, and ParseMetricsScrapers refuses it.
+// the default; an empty array is a list, and ParseTenantMetricsScrapers refuses it.
 func tenantMetricsScrapersFrom(raw string) ([]controller.MetricsScraper, error) {
 	if raw == "" {
 		raw = defaultTenantMetricsScrapers
 	}
-	return controller.ParseMetricsScrapers(raw)
+	return controller.ParseTenantMetricsScrapers(raw)
 }
 
 func platformAWSConfigFrom(cfg *operatorconfig.Config, environment string) controller.PlatformAWSConfig {

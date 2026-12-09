@@ -34,7 +34,7 @@ type MetricsScraper struct {
 	PodLabels map[string]string `json:"podLabels,omitempty"`
 }
 
-// ParseMetricsScrapers reads --tenant-metrics-scrapers, a JSON array of
+// ParseTenantMetricsScrapers reads --tenant-metrics-scrapers, a JSON array of
 // MetricsScraper, and refuses a list that admits other than what it says:
 //
 //   - an empty array, or null, which admits no scraper, so every series from
@@ -42,10 +42,12 @@ type MetricsScraper struct {
 //     ensureTenantIngressPolicy's comment warns of;
 //   - a field the shape does not have, since a misspelt podLabels decodes as
 //     no labels and admits every pod in the namespace;
-//   - a namespace that is not a DNS-1123 label, or a pod label the API server
-//     refuses, either of which would otherwise fail every Platform's reconcile
-//     at the NetworkPolicy write, rather than once, here, at startup.
-func ParseMetricsScrapers(raw string) ([]MetricsScraper, error) {
+//   - a namespace that is not a DNS-1123 label, which no namespace can have,
+//     so its peer would admit nothing and the scrapes it was meant for would
+//     be refused without a word;
+//   - a pod label the API server refuses, which would fail every Platform's
+//     reconcile at the NetworkPolicy write rather than once, here, at startup.
+func ParseTenantMetricsScrapers(raw string) ([]MetricsScraper, error) {
 	dec := json.NewDecoder(strings.NewReader(raw))
 	dec.DisallowUnknownFields()
 	var scrapers []MetricsScraper

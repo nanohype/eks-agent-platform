@@ -110,6 +110,9 @@ spec:
 | `ReconcileFailed`        | the query or an AppProject read errored; the message carries the cause            |
 
 `NoData` on a service that is definitely running usually means the metric name is wrong.
+A series a scraper collects, rather than one the service pushes over OTLP, also reads
+`NoData` when the Platform namespace's `tenant-ingress` policy refuses the scraper:
+`networkPolicy.tenantMetricsScrapers` in the operator chart names the namespaces it admits.
 The reconciler builds series names from `spec.sli.metric`: `<metric>_errors_total` and
 `<metric>_requests_total` for an availability SLI, `<metric>_request_duration_seconds_bucket`
 and `_count` for latency. The name is the OTLP service name with dashes as underscores.

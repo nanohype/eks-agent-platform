@@ -55,14 +55,14 @@ spec:
             - --environment={{ .Values.config.environment }}
             - --region={{ .Values.config.region }}
             - --network-engine={{ .Values.networkPolicy.engine }}
-            # Quoted whole, so the operator reads the list as written: a value
-            # holding " #" would otherwise end the YAML scalar early, and the
-            # operator would refuse a truncated list rather than the value.
+            # Each JSON argument is quoted whole, so the operator reads the
+            # value as written: a value holding " #" would otherwise end the
+            # YAML scalar early, and one holding ": " would make it a mapping.
             - {{ printf "--tenant-metrics-scrapers=%s" (toJson .Values.networkPolicy.tenantMetricsScrapers) | quote }}
             - --vcluster-chart-repo={{ .Values.vcluster.chart.repoURL }}
             - --vcluster-chart-version={{ .Values.vcluster.chart.version }}
             {{- if .Values.vcluster.initCharts }}
-            - --vcluster-init-charts={{ .Values.vcluster.initCharts | toJson }}
+            - {{ printf "--vcluster-init-charts=%s" (toJson .Values.vcluster.initCharts) | quote }}
             {{- end }}
             {{- with .Values.extraArgs }}
             {{- toYaml . | nindent 12 }}

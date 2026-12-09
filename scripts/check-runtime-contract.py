@@ -114,10 +114,10 @@ WHAT IT DOES NOT COVER, DELIBERATELY
     claimed to do it would be claiming more than it delivers.
 
 Usage:
-    scripts/check-runtime-contract.py             # merge gate: A and B fail, C holds
+    scripts/check-runtime-contract.py             # merge gate: A and B fail, C and D hold
     scripts/check-runtime-contract.py --list      # print both sides, then check
-    scripts/check-runtime-contract.py --release   # publication gate: A, B and C fail
-    scripts/check-runtime-contract.py --self-test # prove C's comparison can fail
+    scripts/check-runtime-contract.py --release   # publication gate: A, B, C and D fail
+    scripts/check-runtime-contract.py --self-test # prove C's and D's comparisons can fail
 """
 
 from __future__ import annotations
@@ -454,7 +454,16 @@ def main(listing: bool, release: bool) -> int:
     # the same status
     skew = crd_contract_skew(chart_crd_texts(), binary_crd_texts(tag), tag)
     # D. the binary defines every flag the chart passes it
-    skew += flag_contract_skew(DEPLOYMENT.read_text(encoding="utf-8"), run("git", "show", f"{tag}:{OPERATOR_MAIN}"), tag)
+    deployment = DEPLOYMENT.read_text(encoding="utf-8")
+    binary_main = run("git", "show", f"{tag}:{OPERATOR_MAIN}")
+    skew += flag_contract_skew(deployment, binary_main, tag)
+    passed = passed_flags(deployment) or []
+    if listing:
+        defined = defined_flags(binary_main)
+        print(f"flags the chart passes, against {tag} ({len(passed)}):")
+        for name in passed:
+            print(f"  --{name:<30} {'defined' if name in defined else 'NOT DEFINED'}")
+        print()
     if release:
         failures.extend(skew)
 
@@ -486,7 +495,7 @@ def main(listing: bool, release: bool) -> int:
         f"declares all {len(supplied)} it sends"
         + ("; publication is held above." if skew
            else ", its CRDs decode every field the chart's declare and describe the same status, "
-                "and it defines every flag the chart passes.")
+                f"and it defines all {len(passed)} flag(s) the chart passes.")
     )
     return 0
 
@@ -576,11 +585,13 @@ def self_test() -> int:
             + (f"            - name: HINT\n              value: {env}\n" if env else "            []\n")
         )
 
-    def main_go(*flags: str, commented: str = "") -> str:
-        """A main.go registering `flags`, and `commented` inside a comment."""
+    def main_go(*flags: str, commented: str = "", raw: str = "") -> str:
+        """A main.go registering `flags`, `commented` inside a comment, and `raw` as written."""
         body = "".join(f'\tflag.StringVar(&v, "{f}", "", "")\n' for f in flags)
         if commented:
             body += f'\t// flag.StringVar(&v, "{commented}", "", "")\n'
+        if raw:
+            body += f"\t{raw}\n"
         return f"package main\n\nfunc main() {{\n{body}}}\n"
 
     flag_cases: list[tuple[str, str, str, str | None]] = [
@@ -596,6 +607,13 @@ def self_test() -> int:
          deployment("--a=1", '{{ printf "--b=%s" (toJson .Values.b) | quote }}'), main_go("a"), "passes --b"),
         ("a definition inside a comment defines nothing", deployment("--a=1", "--b=2"), main_go("a", commented="b"),
          "passes --b"),
+        ("a flag registered with flag.Var, flag.String or flag.Func is defined",
+         deployment("--a=1", "--b=2", "--c=3"),
+         main_go(raw='flag.Var(&v, "a", "")\n\tflag.String("b", "", "")\n\tflag.Func("c", "", fn)'), None),
+        ("a flag passed with one dash is still passed", deployment("--a=1", "-b=2"), main_go("a"), "passes --b"),
+        ("a flag a library registers is not read, and fails closed",
+         deployment("--a=1", "--zap-log-level=info"), main_go("a", raw="opts.BindFlags(flag.CommandLine)"),
+         "passes --zap-log-level"),
     ]
 
     failures: list[str] = []
@@ -603,6 +621,26 @@ def self_test() -> int:
                for label, chart, binary, want in cases]
     results += [(label, flag_contract_skew(chart, binary, "operator-vX"), want)
                 for label, chart, binary, want in flag_cases]
+    stops = 0
+    # Either side parsing to nothing stops the gate as unable to evaluate, never
+    # a pass: an empty set on either side makes the comparison true whatever the
+    # chart passes.
+    for label, chart, binary in [
+        ("an args block naming no flag", deployment(), main_go("a")),
+        ("a main.go defining no flag", deployment("--a=1"), main_go()),
+    ]:
+        try:
+            flag_contract_skew(chart, binary, "operator-vX")
+        except SystemExit as stopped:
+            ok = stopped.code == EXIT_CANNOT_EVALUATE
+            outcome = f"stopped with exit {stopped.code}"
+        else:
+            ok, outcome = False, "compared, and passed"
+        stops += 1
+        print(f"  {'ok  ' if ok else 'BAD '}{label} -> {outcome}")
+        if not ok:
+            failures.append(f"{label}: expected the gate to stop with exit {EXIT_CANNOT_EVALUATE}, got: {outcome}")
+
     for label, found, want in results:
         if want is None:
             ok = not found
@@ -617,7 +655,8 @@ def self_test() -> int:
             print(f"  - {f}")
         return 1
     greens = sum(1 for _, _, want in results if want is None)
-    print(f"\nOK    self-test: all {len(results)} cases behaved as specified ({greens} of them must stay clean, and did).")
+    print(f"\nOK    self-test: all {len(results) + stops} cases behaved as specified ({greens} of them must stay clean, "
+          f"and did, and {stops} must stop the gate, and did).")
     return 0
 
 

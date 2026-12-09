@@ -16,10 +16,8 @@ main.go while the chart goes on passing them; that is exactly how the batch tier
 left, taking its types, controller, CRD and RBAC with it and leaving two arg
 lines behind.
 
-The chart side is scoped to the container `args:` block rather than the whole
-file. A bare `- --x` and a quoted `- "--x=1"` render identically to Helm, so a
-whole-file scan can be defeated by quoting, and a `--flag` mentioned in a comment
-elsewhere in the template would otherwise be read as passed.
+Both sides are read by scripts/_chart_flags.py: the chart's flags from the
+container's `args:` block alone, and the binary's from main.go read as code.
 
 This holds the chart to the binary built from the same tree. The binary a
 published chart runs is the one its appVersion names, an earlier release, and a

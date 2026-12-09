@@ -14,27 +14,27 @@ import (
 
 // The list reads back as written: order kept, pod labels kept, and an entry
 // with none left with none.
-func TestParseMetricsScrapersReadsTheListAsWritten(t *testing.T) {
-	got, err := ParseMetricsScrapers(` [
+func TestParseTenantMetricsScrapersReadsTheListAsWritten(t *testing.T) {
+	got, err := ParseTenantMetricsScrapers(` [
 		{"namespace": "monitoring", "podLabels": {}},
 		{"namespace": "otel-agent", "podLabels": {"app.kubernetes.io/name": "otel-agent", "tier": ""}}
 	] `)
 	if err != nil {
-		t.Fatalf("ParseMetricsScrapers: %v", err)
+		t.Fatalf("ParseTenantMetricsScrapers: %v", err)
 	}
 	want := []MetricsScraper{
 		{Namespace: "monitoring", PodLabels: map[string]string{}},
 		{Namespace: "otel-agent", PodLabels: map[string]string{"app.kubernetes.io/name": "otel-agent", "tier": ""}},
 	}
 	if !reflect.DeepEqual(got, want) {
-		t.Errorf("ParseMetricsScrapers = %+v, want %+v", got, want)
+		t.Errorf("ParseTenantMetricsScrapers = %+v, want %+v", got, want)
 	}
 }
 
 // Every list that would admit other than what it says is refused, each for
 // its own reason. The reason is checked, not just the refusal: a list refused
 // for the wrong reason passes the moment that other reason is fixed.
-func TestParseMetricsScrapersRefusesWhatItCannotRenderAsWritten(t *testing.T) {
+func TestParseTenantMetricsScrapersRefusesWhatItCannotRenderAsWritten(t *testing.T) {
 	for _, tc := range []struct {
 		name, raw, reason string
 	}{
@@ -52,12 +52,12 @@ func TestParseMetricsScrapersRefusesWhatItCannotRenderAsWritten(t *testing.T) {
 		{"a label key the API server refuses", `[{"namespace": "otel-agent", "podLabels": {"app name": "otel-agent"}}]`, `Invalid value: "app name"`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got, err := ParseMetricsScrapers(tc.raw)
+			got, err := ParseTenantMetricsScrapers(tc.raw)
 			if err == nil {
-				t.Fatalf("ParseMetricsScrapers(%q) = %+v, want it refused", tc.raw, got)
+				t.Fatalf("ParseTenantMetricsScrapers(%q) = %+v, want it refused", tc.raw, got)
 			}
 			if !strings.Contains(err.Error(), tc.reason) {
-				t.Errorf("ParseMetricsScrapers(%q) refused it with %q, want a refusal naming %q", tc.raw, err, tc.reason)
+				t.Errorf("ParseTenantMetricsScrapers(%q) refused it with %q, want a refusal naming %q", tc.raw, err, tc.reason)
 			}
 		})
 	}

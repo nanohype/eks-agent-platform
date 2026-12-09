@@ -27,7 +27,7 @@ import (
 // nothing else does are the tenant's own application pods.
 func TestTenantIngressPolicyDeniesByDefault(t *testing.T) {
 	scraper := MetricsScraper{Namespace: "otel-agent"}
-	np := renderTenantIngress(t, &PlatformReconciler{MetricsScrapers: []MetricsScraper{scraper}})
+	np := renderTenantIngress(t, &PlatformReconciler{TenantMetricsScrapers: []MetricsScraper{scraper}})
 
 	// Naming the Ingress policy type is what makes this a deny rather than a
 	// silence. Without it every rule below is decoration.
@@ -86,7 +86,7 @@ func TestTenantIngressPolicyAdmitsEachScraperAsItIsListed(t *testing.T) {
 			"app.kubernetes.io/instance": "node",
 		}},
 	}
-	np := renderTenantIngress(t, &PlatformReconciler{MetricsScrapers: scrapers})
+	np := renderTenantIngress(t, &PlatformReconciler{TenantMetricsScrapers: scrapers})
 
 	if len(np.Spec.Ingress) != 2 {
 		t.Fatalf("tenant-ingress carries %d rules, want the gateway's and one for every scraper: %+v", len(np.Spec.Ingress), np.Spec.Ingress)
@@ -127,12 +127,12 @@ func TestTenantIngressPolicyFollowsAChangedList(t *testing.T) {
 	p := readyPlatformIn()
 	cl := fake.NewClientBuilder().WithScheme(s).WithObjects(p).Build()
 
-	before := &PlatformReconciler{Client: cl, Scheme: s, MetricsScrapers: []MetricsScraper{{Namespace: "monitoring"}}}
+	before := &PlatformReconciler{Client: cl, Scheme: s, TenantMetricsScrapers: []MetricsScraper{{Namespace: "monitoring"}}}
 	if err := before.ensureTenantIngressPolicy(context.Background(), p); err != nil {
 		t.Fatalf("ensureTenantIngressPolicy: %v", err)
 	}
 	after := []MetricsScraper{{Namespace: "otel-agent"}}
-	np := renderTenantIngress(t, &PlatformReconciler{Client: cl, Scheme: s, MetricsScrapers: after}, p)
+	np := renderTenantIngress(t, &PlatformReconciler{Client: cl, Scheme: s, TenantMetricsScrapers: after}, p)
 
 	if len(np.Spec.Ingress) != 2 {
 		t.Fatalf("after the list changed, tenant-ingress carries %d rules, want the gateway's and the new list's: %+v", len(np.Spec.Ingress), np.Spec.Ingress)

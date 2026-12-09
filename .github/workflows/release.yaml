@@ -636,7 +636,7 @@ jobs:
 
           if [ "$held" -gt 0 ]; then
             echo "::error::${held} chart(s) held unpublished. Tag operator-v<next> from a commit that"
-            echo "carries the chart's CRDs and WorkflowTemplate, point appVersion at it, and tag again."
+            echo "carries the chart's CRDs, WorkflowTemplate and flags, point appVersion at it, and tag again."
             exit 1
           fi
 

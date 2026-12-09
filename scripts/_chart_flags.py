@@ -17,22 +17,27 @@ from _source_text import strip_comments
 # it, so the scan stops at the sibling `env:` key rather than running to EOF.
 ARGS_BLOCK = re.compile(r"^(\s*)args:\s*$\n((?:\1[ \t].*\n|[ \t]*\n)*)", re.M)
 
-# A long flag as passed on the command line. Lowercase-and-dashes matches the
-# convention every flag in this binary already follows.
-PASSED_FLAG = re.compile(r"--([a-z][a-z0-9-]*)")
+# A flag as passed on the command line, with one dash or two, since Go's flag
+# package takes either. Not after a word character or a dash, so the hyphens
+# inside a flag's own name do not read as flags of their own.
+PASSED_FLAG = re.compile(r"(?<![\w-])--?([a-z][a-z0-9-]*)")
 
-# The name argument of a flag registration: flag.StringVar(&x, "name", ...) and
-# every other flag.<Type>Var in the package.
-DEFINED_FLAG = re.compile(r'flag\.\w+Var\([^,]+,\s*"([a-z][a-z0-9-]*)"')
+# The name argument of a registration through the flag package's own
+# functions: flag.StringVar(&x, "name", ...), every other flag.<Type>Var,
+# flag.Var and flag.TextVar, which take the name second; and flag.String("name",
+# ...), the other value-returning forms, flag.Func and flag.BoolFunc, which take
+# it first.
+DEFINED_FLAG = re.compile(
+    r'flag\.\w*Var\([^,]+,\s*"([a-z][a-z0-9-]*)"'
+    r'|flag\.(?:Bool|Int|Int64|Uint|Uint64|String|Float64|Duration|Func|BoolFunc)\(\s*"([a-z][a-z0-9-]*)"'
+)
 
 
 def passed_flags(deployment: str) -> list[str] | None:
     """Every flag the Deployment's container args pass, sorted; None when it has no args block.
 
-    Scoped to the args block rather than the whole file. A bare `- --x` and a
-    quoted `- "--x=1"` render identically to Helm, so a whole-file scan can be
-    defeated by quoting, and a `--flag` mentioned in a comment elsewhere in the
-    template would otherwise be read as passed.
+    Read from the args block alone: a `--flag` named anywhere else in the
+    template, in a comment or an env value, is not passed.
     """
     block = ARGS_BLOCK.search(strip_comments(deployment, "yaml"))
     if not block:
@@ -41,12 +46,15 @@ def passed_flags(deployment: str) -> list[str] | None:
 
 
 def defined_flags(main_go: str) -> set[str]:
-    """Every flag main.go registers, read as code rather than as text.
+    """Every flag main.go registers through the flag package's own functions.
 
-    A commented-out flag.StringVar still looks like a definition, so a chart
-    passing a flag the binary no longer defines passed check-chart-args.py
-    while the binary's flag package exited on the unknown argument and every
-    operator pod crashlooped at startup, the exact failure both gates exist to
-    prevent. Verified by commenting one out and watching the gate pass.
+    Read as code, so a registration inside a comment defines nothing: a chart
+    passing a flag whose definition was commented out would otherwise pass,
+    while the binary exits on the unknown argument at startup.
+
+    A flag a library registers on main.go's behalf is not read, since its name
+    is not in main.go: zap's, through opts.BindFlags, and controller-runtime's
+    --kubeconfig. A chart passing one is reported as undefined, which fails
+    closed.
     """
-    return set(DEFINED_FLAG.findall(strip_comments(main_go, "go")))
+    return {a or b for a, b in DEFINED_FLAG.findall(strip_comments(main_go, "go"))}

@@ -351,7 +351,7 @@ func (r *PlatformReconciler) ensureNetworkPolicy(ctx context.Context, p *platfor
 //     pod SEND to its own Envoy, but a deny-all ingress on the Envoy refuses the
 //     delivery, and the failure surfaces as model calls timing out against a
 //     Gateway that reports healthy.
-//   - The metrics scrapers MetricsScrapers names, on any port, since a tenant's
+//   - The metrics scrapers TenantMetricsScrapers names, on any port, since a tenant's
 //     metrics port is its own chart's business. A metrics scrape is ingress;
 //     without it the tenant's own series stop arriving, which reads as a quiet
 //     workload rather than as a blocked one. The list is a chart value, not the
@@ -383,9 +383,9 @@ func (r *PlatformReconciler) ensureTenantIngressPolicy(ctx context.Context, p *p
 			{Protocol: &tcp, Port: &gatewayPort},
 		},
 	}}
-	// Metrics scrapes, from the pods MetricsScrapers names. No scrapers, no
+	// Metrics scrapes, from the pods TenantMetricsScrapers names. No scrapers, no
 	// rule: a rule with no source admits every source.
-	if peers := scraperPeers(r.MetricsScrapers); len(peers) > 0 {
+	if peers := scraperPeers(r.TenantMetricsScrapers); len(peers) > 0 {
 		ingress = append(ingress, networkingv1.NetworkPolicyIngressRule{From: peers})
 	}
 	_, err := controllerutil.CreateOrUpdate(ctx, r.Client, np, func() error {

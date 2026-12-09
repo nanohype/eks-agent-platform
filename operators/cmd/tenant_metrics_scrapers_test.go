@@ -8,6 +8,9 @@ package main
 
 import (
 	"encoding/json"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"maps"
 	"os"
 	"path/filepath"
@@ -20,8 +23,8 @@ import (
 	"github.com/nanohype/eks-agent-platform/operators/internal/controller"
 )
 
-// An unset flag admits what tenant-ingress admitted before the list existed:
-// every pod in the monitoring namespace.
+// An unset flag admits every pod in the monitoring namespace, as the chart's
+// default does.
 func TestUnsetTenantMetricsScrapersAdmitTheMonitoringNamespace(t *testing.T) {
 	got, err := tenantMetricsScrapersFrom("")
 	if err != nil {
@@ -84,5 +87,53 @@ func TestTheChartAndTheBinaryDefaultToTheSameScrapers(t *testing.T) {
 	})
 	if !same {
 		t.Errorf("the chart defaults to %+v and the binary to %s", chart, defaultTenantMetricsScrapers)
+	}
+}
+
+// The list main parses is the one the Platform reconciler is built with.
+// Dropping the field from the reconciler's literal leaves the parsed list
+// unused, which vet refuses, but handing the reconciler anything else does
+// not, and every Platform namespace would then admit whatever that is. Read
+// from main.go's syntax, since main cannot be run here.
+func TestTheParsedScrapersReachThePlatformReconciler(t *testing.T) {
+	f, err := parser.ParseFile(token.NewFileSet(), "main.go", nil, 0)
+	if err != nil {
+		t.Fatalf("parse main.go: %v", err)
+	}
+	var parsed string
+	var given []ast.Expr
+	ast.Inspect(f, func(n ast.Node) bool {
+		switch n := n.(type) {
+		case *ast.AssignStmt:
+			if len(n.Rhs) == 1 && len(n.Lhs) > 0 {
+				if call, ok := n.Rhs[0].(*ast.CallExpr); ok {
+					if fn, ok := call.Fun.(*ast.Ident); ok && fn.Name == "tenantMetricsScrapersFrom" {
+						if id, ok := n.Lhs[0].(*ast.Ident); ok {
+							parsed = id.Name
+						}
+					}
+				}
+			}
+		case *ast.CompositeLit:
+			if sel, ok := n.Type.(*ast.SelectorExpr); ok && sel.Sel.Name == "PlatformReconciler" {
+				for _, elt := range n.Elts {
+					if kv, ok := elt.(*ast.KeyValueExpr); ok {
+						if key, ok := kv.Key.(*ast.Ident); ok && key.Name == "TenantMetricsScrapers" {
+							given = append(given, kv.Value)
+						}
+					}
+				}
+			}
+		}
+		return true
+	})
+	if parsed == "" {
+		t.Fatal("main.go assigns tenantMetricsScrapersFrom's result to nothing this test can find")
+	}
+	if len(given) != 1 {
+		t.Fatalf("main.go builds the PlatformReconciler with %d TenantMetricsScrapers field(s), want exactly 1", len(given))
+	}
+	if id, ok := given[0].(*ast.Ident); !ok || id.Name != parsed {
+		t.Errorf("the PlatformReconciler is built with TenantMetricsScrapers from %T, want the list main parsed into %q", given[0], parsed)
 	}
 }
