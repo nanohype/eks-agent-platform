@@ -295,12 +295,12 @@ type IdentitySpec struct {
 	// tenant's own <platform>/<env>/ prefix in Secrets Manager (e.g.
 	// "grafana/oncall-webhook-hmac"). The controller grants
 	// secretsmanager:GetSecretValue/DescribeSecret on exactly those secrets in
-	// the tenant-secrets inline policy — no prefix wildcard. Secret material an
-	// ExternalSecret projects into the pod is resolved by the External Secrets
-	// controller's own identity and needs no entry here, though once Argo CD's
-	// sync impersonation is on a tenant's own Applications cannot write one.
-	// Leaving this empty means the tenant role holds no grant on any *application*
-	// secret. It is not the whole Secrets Manager story: a relational datastore
+	// the tenant-secrets inline policy — no prefix wildcard. This is how a
+	// tenant's pods read its own application secrets: its Applications may
+	// write no External Secrets kind, since each reads with the External Secrets
+	// controller's own identity, past the tenant's secrets. Leaving this empty
+	// means the tenant role holds no grant on any *application* secret. It is
+	// not the whole Secrets Manager story: a relational datastore
 	// separately grants read on the one RDS-managed master secret its own Aurora
 	// cluster owns, resolved from the ARN the tenant-substrate component publishes
 	// — never a prefix, since every Aurora master secret in the account shares one.

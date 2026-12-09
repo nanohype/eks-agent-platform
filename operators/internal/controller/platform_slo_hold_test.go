@@ -316,7 +316,7 @@ func TestEnsureAppProjectDeniesTheSameKindsOnTheVClusterTier(t *testing.T) {
 }
 
 // assertTenantDenyList holds a Platform AppProject's namespaceResourceBlacklist
-// to the four groups a tenant's Application may not write, whole, and to
+// to the groups a tenant's Application may not write, whole, and to
 // nothing else. Then it reads the list as Argo CD does, so what it promises is
 // held directly: the gateway's kinds and Cilium's are refused, and a
 // NetworkPolicy, the ingress a tenant chart ships, stays creatable.
@@ -328,7 +328,8 @@ func assertTenantDenyList(t *testing.T, ap *unstructured.Unstructured) {
 		e, _ := raw.(map[string]interface{})
 		got = append(got, fmt.Sprintf("%v/%v", e["group"], e["kind"]))
 	}
-	want := []string{"aigateway.envoyproxy.io/*", "cilium.io/*", "gateway.envoyproxy.io/*", "gateway.networking.k8s.io/*"}
+	want := []string{"*.external-secrets.io/*", "aigateway.envoyproxy.io/*", "cilium.io/*", "external-secrets.io/*",
+		"gateway.envoyproxy.io/*", "gateway.networking.k8s.io/*"}
 	slices.Sort(got)
 	if !slices.Equal(got, want) {
 		t.Errorf("namespaceResourceBlacklist = %v, want %v: each operator- or cluster-owned group whole, and nothing "+
@@ -336,6 +337,7 @@ func assertTenantDenyList(t *testing.T, ap *unstructured.Unstructured) {
 	}
 
 	routes := "a tenant Application could create a route naming another tenant's Gateway as parentRef"
+	secrets := "it reads with the External Secrets controller's role, another tenant's secrets included"
 	for _, c := range []struct {
 		group, kind string
 		refused     bool
@@ -347,6 +349,12 @@ func assertTenantDenyList(t *testing.T, ap *unstructured.Unstructured) {
 		{"gateway.envoyproxy.io", "BackendTrafficPolicy", true, "a tenant Application could rewrite a rate limit"},
 		{"cilium.io", "CiliumNetworkPolicy", true, "a tenant Application could widen the operator's network policies, or narrow them with deny rules"},
 		{"cilium.io", "CiliumEnvoyConfig", true, "a tenant Application could reconfigure the proxy Cilium runs for its pods"},
+		{"external-secrets.io", "ExternalSecret", true, secrets},
+		{"external-secrets.io", "SecretStore", true, "with no auth of its own " + secrets},
+		{"external-secrets.io", "PushSecret", true, secrets},
+		{"generators.external-secrets.io", "ECRAuthorizationToken", true, "a generator " + secrets},
+		{"generators.external-secrets.io", "STSSessionToken", true, "a generator " + secrets},
+		{"", "Secret", false, "a tenant's application ships its own Secret"},
 		{"networking.k8s.io", "NetworkPolicy", false, "the tenant chart ships its own, declaring the ingress its application serves"},
 		{"networking.k8s.io", "Ingress", false, "a tenant's application ships its own Ingress"},
 		{"apps", "Deployment", false, "a tenant deploys its application"},

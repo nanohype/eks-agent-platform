@@ -606,7 +606,8 @@ func (r *PlatformReconciler) ensureAppProject(ctx context.Context, p *platformv1
 // so an allow-list of kinds would fail at admission naming a kind rather than a
 // policy, for workloads that were never the concern.
 //
-// The concerns are the gateway data plane and Cilium's policy.
+// The concerns are the gateway data plane, Cilium's policy and External
+// Secrets.
 //
 // A tenant declares a ModelGateway CR and the operator renders the Gateway, its
 // AIGatewayRoute, the AIServiceBackends and the policies; nothing a tenant ships
@@ -627,15 +628,28 @@ func (r *PlatformReconciler) ensureAppProject(ctx context.Context, p *platformv1
 // ahead of any allow, narrows them, and could cut a workload's telemetry off. No
 // tenant contract ships a Cilium kind.
 //
+// Every External Secrets kind reads with the External Secrets controller's
+// own Pod Identity role, which reads Secrets Manager past the tenant's own
+// secrets: an ExternalSecret naming a store that admits the namespace, a
+// SecretStore of the tenant's own with an AWS provider and no auth, which falls
+// back to that role, a PushSecret, and a generator, which asks that role for a
+// credential. Any of them reads what the controller can, another tenant's
+// secrets included. The generators sit in groups of their own under the same
+// domain, so the domain's groups are denied as two entries: the group itself,
+// and every group under it. No store reads as a tenant's own role, so a tenant
+// has none to point an ExternalSecret at: its pods read their own secrets
+// through spec.identity.directSecretReads.
+//
 // NetworkPolicy stays creatable: the tenant chart ships its own, declaring the
 // ingress its application serves (see ensureTenantIngressPolicy). One that
 // declares egress widens the boundary as a Cilium allow rule would, but this
 // list matches kinds, not content, so refusing it is admission control's job.
 //
 // Each group is denied whole: every kind in them is the operator's or the
-// cluster's — the data plane, its backends and traffic policies, and Cilium's
-// policies and the network configuration it reads — so the group is the honest
-// boundary, and it does not have to be revisited when one of them adds a kind.
+// cluster's — the data plane, its backends and traffic policies, Cilium's
+// policies and the network configuration it reads, and the External Secrets
+// controller's stores and requests — so the group is the honest boundary, and
+// it does not have to be revisited when one of them adds a kind.
 //
 // This constrains ArgoCD Applications in the tenant's project, whichever
 // destination they sync to. The operator writes these objects through its own
@@ -657,6 +671,12 @@ func tenantDeniedNamespacedKinds() []interface{} {
 		// Cilium: CiliumNetworkPolicy, and the Envoy, local-redirect and node
 		// configuration beside it.
 		map[string]interface{}{"group": "cilium.io", "kind": "*"},
+		// External Secrets: ExternalSecret, SecretStore, PushSecret, and the
+		// generators under generators.external-secrets.io. Argo CD matches a
+		// group as a glob, and "*.external-secrets.io" does not match the bare
+		// domain, hence both.
+		map[string]interface{}{"group": "external-secrets.io", "kind": "*"},
+		map[string]interface{}{"group": "*.external-secrets.io", "kind": "*"},
 	}
 }
 

@@ -82,10 +82,13 @@ identity:
   # as <platform.name>/<environment>/<entry>, so write `oncall/webhook-hmac`, not
   # `my-platform/production/oncall/webhook-hmac` (that would grant on the prefix
   # twice). The grant is GetSecretValue/DescribeSecret on exactly these names —
-  # no wildcard. Secret material projected into the pod by an ExternalSecret is
-  # resolved by the External Secrets controller's own identity and needs no entry
-  # here; leaving this empty means the tenant role holds no Secrets Manager
-  # grant at all. At most 16.
+  # no wildcard. This is how the tenant's pods read its own application
+  # secrets: its Applications may write no External Secrets kind, which the
+  # Platform's AppProject denies, since each reads with the External Secrets
+  # controller's own identity, past the tenant's secrets. Leaving this empty
+  # leaves the tenant role no grant on an application secret; each relational
+  # datastore below still grants read on its own RDS-managed master secret.
+  # At most 16.
   directSecretReads: []
 
 # Per-session human attribution. A non-empty operators list opts the Platform in:
@@ -287,8 +290,9 @@ sandboxPool:
   # `env_...` id from the Managed Agents console.
   environmentId: ""
   # ANTHROPIC_ENVIRONMENT_KEY — the worker's own auth token, mounted into every
-  # worker pod. Create the Secret out of band (external-secrets, sealed-secrets)
-  # and name it here; the chart never carries the value.
+  # worker pod. Create the Secret out of band and name it here; the chart never
+  # carries the value. The tenant's Applications cannot write it through
+  # External Secrets, whose kinds the Platform's AppProject denies.
   environmentKeySecret:
     name: ""
     key: ANTHROPIC_ENVIRONMENT_KEY

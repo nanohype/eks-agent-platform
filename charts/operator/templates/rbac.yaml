@@ -56,12 +56,12 @@ rules:
   - apiGroups: [""]
     resources: ["namespaces", "resourcequotas", "limitranges", "events", "configmaps", "serviceaccounts", "services", "pods"]
     verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
-  # Secrets: read tool-credential Secrets (ExternalSecretsOperator owns tenant
-  # credential writes) and the vcluster kubeconfig Secret; WRITE the ArgoCD
-  # cluster-registration Secret the vcluster tier creates in the argocd namespace
-  # (argocd.argoproj.io/secret-type: cluster). The operator still never mutates
-  # tenant credential Secret DATA — that flows through ESO — but the vcluster
-  # cluster-registration Secret is operator-owned, so the verb set includes writes.
+  # Secrets: read tool-credential Secrets, which are created out of band, and
+  # the vcluster kubeconfig Secret; WRITE the ArgoCD cluster-registration Secret
+  # the vcluster tier creates in the argocd namespace
+  # (argocd.argoproj.io/secret-type: cluster). The operator never mutates a
+  # tenant credential Secret's DATA, but the vcluster cluster-registration
+  # Secret is operator-owned, so the verb set includes writes.
   - apiGroups: [""]
     resources: ["secrets"]
     verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
