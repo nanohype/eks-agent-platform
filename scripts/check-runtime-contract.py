@@ -73,6 +73,14 @@ WHAT THIS CHECKS
        tell a rewording from a behaviour change, paid at publication rather
        than at merge.
 
+    D. Every flag the chart's Deployment passes is one the binary at that tag
+       defines. Its flag package exits on an argument it does not know, before
+       the manager starts, so a chart passing a flag added after its
+       appVersion's release crashloops every operator pod on install, while
+       check-chart-args.py, which reads the binary built from the same tree,
+       passes. A flag merges ahead of the release that defines it, as a CRD
+       field does.
+
 The appVersion is resolved to source through the release tag (`operator-v<X>`),
 which is the only thing that builds an image — see `.github/workflows/release.yaml`.
 A missing tag is a failure, not a skip: it means the chart names a version this
@@ -80,18 +88,20 @@ repo cannot account for.
 
 TWO MODES
 
-    default    the merge gate. A and B fail it. A C mismatch is reported as a
-               HOLD and does not: the chart's CRDs are generated from HEAD's Go
-               types (the crd-docs job diffs them), and an operator tag can only
-               be cut from a commit after its merge, so every change to a CRD
-               field merges ahead of the release that can honour it. Failing the
-               merge on C would forbid changing a CRD field at all.
+    default    the merge gate. A and B fail it. A C or D mismatch is reported
+               as a HOLD and does not: the chart's CRDs are generated from HEAD's
+               Go types (the crd-docs job diffs them), the chart passes the flags
+               HEAD's binary defines, and an operator tag can only be cut from a
+               commit after its merge, so every change to a CRD field or a flag
+               merges ahead of the release that can honour it. Failing the merge
+               on C or D would forbid changing either at all.
 
     --release  the publication gate, run by the charts-oci job before it
-               packages charts/operator. A, B and C all fail it, and the job
+               packages charts/operator. A, B, C and D all fail it, and the job
                holds the operator chart rather than publish it — so the chart
                is published only once appVersion names an operator release
-               whose CRDs match the ones it installs.
+               whose CRDs match the ones it installs and that defines every flag
+               it passes.
 
 WHAT IT DOES NOT COVER, DELIBERATELY
 
@@ -120,6 +130,7 @@ import pathlib
 import sys
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+from _chart_flags import defined_flags, passed_flags
 from _tooling import EXIT_CANNOT_EVALUATE, require_binary
 from pathlib import Path
 
@@ -134,6 +145,8 @@ WORKFLOW_TEMPLATE = ROOT / "charts" / "operator" / "files" / "eval-runtime" / "w
 RECONCILER = "operators/internal/controller/eval_reconcile.go"
 CHART_CRDS = ROOT / "charts" / "operator" / "crds"
 OPERATOR_CRDS = "operators/config/crd/bases"
+DEPLOYMENT = ROOT / "charts" / "operator" / "templates" / "deployment.yaml"
+OPERATOR_MAIN = "operators/cmd/main.go"
 
 # The sentinel a parameter's default carries when the reconciler is responsible
 # for it. Distinct from REPLACE_BY_APPLICATIONSET, which names a different filler
@@ -316,6 +329,28 @@ def crd_contract_skew(chart: dict[str, tuple[str, str]], binary: dict[str, tuple
     )
 
 
+def flag_contract_skew(deployment: str, main_go: str, ref: str) -> list[str]:
+    """Check D: every flag the chart's Deployment passes is one the binary at `ref` defines.
+
+    Either side parsing to nothing stops the gate rather than passing it: an
+    empty set on either side makes the comparison true whatever the chart passes.
+    """
+    passed = passed_flags(deployment)
+    if not passed:
+        print(f"FAIL: parsed no flags out of {DEPLOYMENT.relative_to(ROOT)}'s container args; check D would compare nothing.")
+        sys.exit(EXIT_CANNOT_EVALUATE)
+    defined = defined_flags(main_go)
+    if not defined:
+        print(f"FAIL: parsed no flag definitions out of {OPERATOR_MAIN} at {ref}; check D would compare nothing.")
+        sys.exit(EXIT_CANNOT_EVALUATE)
+    return [
+        f"the chart passes --{name}, which the operator at {ref} does not define: its flag package exits "
+        "on an argument it does not know, so every operator pod would crashloop at startup"
+        for name in passed
+        if name not in defined
+    ]
+
+
 def declared_parameters() -> dict[str, str | None]:
     """Parameter name -> default value, from the template's arguments.parameters."""
     try:
@@ -418,6 +453,8 @@ def main(listing: bool, release: bool) -> int:
     # C. the chart's CRDs and the binary's decode the same fields and describe
     # the same status
     skew = crd_contract_skew(chart_crd_texts(), binary_crd_texts(tag), tag)
+    # D. the binary defines every flag the chart passes it
+    skew += flag_contract_skew(DEPLOYMENT.read_text(encoding="utf-8"), run("git", "show", f"{tag}:{OPERATOR_MAIN}"), tag)
     if release:
         failures.extend(skew)
 
@@ -439,8 +476,8 @@ def main(listing: bool, release: bool) -> int:
         print(
             "\n  This does not fail the merge. The charts-oci release job runs this gate with"
             "\n  --release and holds the operator chart until appVersion names an operator release"
-            "\n  whose CRDs match the chart's: tag operator-v<next> from a commit carrying them,"
-            "\n  then point appVersion at it.\n"
+            "\n  whose CRDs match the chart's and that defines every flag the chart passes: tag"
+            "\n  operator-v<next> from a commit carrying them, then point appVersion at it.\n"
         )
 
     print(
@@ -448,13 +485,14 @@ def main(listing: bool, release: bool) -> int:
         f"it supplies all {len(reconciler_owned)} reconciler-owned parameter(s) and "
         f"declares all {len(supplied)} it sends"
         + ("; publication is held above." if skew
-           else ", and its CRDs decode every field the chart's declare and describe the same status.")
+           else ", its CRDs decode every field the chart's declare and describe the same status, "
+                "and it defines every flag the chart passes.")
     )
     return 0
 
 
 def self_test() -> int:
-    """Check C against synthetic CRDs: each skew it must report, and each change it must not."""
+    """Checks C and D against synthetic inputs: each skew they must report, and each change they must not."""
 
     def crd(*fields: str, version: str = "v1alpha1", description: str = "", pattern: str = "",
             described: str = "") -> str:
@@ -529,9 +567,43 @@ def self_test() -> int:
     def texts(docs: dict[str, str]) -> dict[str, tuple[str, str]]:
         return {n: (t, f"self-test {n}") for n, t in docs.items()}
 
+    def deployment(*args: str, comment: str = "", env: str = "") -> str:
+        """A Deployment whose manager container passes `args`, with `comment` above it and `env` after."""
+        return (
+            f"{comment}\nspec:\n  template:\n    spec:\n      containers:\n        - name: manager\n          args:\n"
+            + "".join(f"            - {a}\n" for a in args)
+            + "          env:\n"
+            + (f"            - name: HINT\n              value: {env}\n" if env else "            []\n")
+        )
+
+    def main_go(*flags: str, commented: str = "") -> str:
+        """A main.go registering `flags`, and `commented` inside a comment."""
+        body = "".join(f'\tflag.StringVar(&v, "{f}", "", "")\n' for f in flags)
+        if commented:
+            body += f'\t// flag.StringVar(&v, "{commented}", "", "")\n'
+        return f"package main\n\nfunc main() {{\n{body}}}\n"
+
+    flag_cases: list[tuple[str, str, str, str | None]] = [
+        ("the binary defines every flag the chart passes", deployment("--a=1", "--b=2"), main_go("a", "b"), None),
+        ("the binary defines a flag the chart does not pass", deployment("--a=1"), main_go("a", "b"), None),
+        ("a flag named in a comment outside args is not passed",
+         deployment("--a=1", comment="# --b is documented here, not passed"), main_go("a"), None),
+        ("a flag named outside the args block is not passed",
+         deployment("--a=1", env='"--b"'), main_go("a"), None),
+        ("the chart passes a flag the binary lacks", deployment("--a=1", "--b=2"), main_go("a"),
+         "passes --b, which the operator at operator-vX does not define"),
+        ("a flag quoted whole is still passed",
+         deployment("--a=1", '{{ printf "--b=%s" (toJson .Values.b) | quote }}'), main_go("a"), "passes --b"),
+        ("a definition inside a comment defines nothing", deployment("--a=1", "--b=2"), main_go("a", commented="b"),
+         "passes --b"),
+    ]
+
     failures: list[str] = []
-    for label, chart, binary, want in cases:
-        found = crd_contract_skew(texts(chart), texts(binary), "operator-vX")
+    results = [(label, crd_contract_skew(texts(chart), texts(binary), "operator-vX"), want)
+               for label, chart, binary, want in cases]
+    results += [(label, flag_contract_skew(chart, binary, "operator-vX"), want)
+                for label, chart, binary, want in flag_cases]
+    for label, found, want in results:
         if want is None:
             ok = not found
         else:
@@ -544,8 +616,8 @@ def self_test() -> int:
         for f in failures:
             print(f"  - {f}")
         return 1
-    greens = sum(1 for c in cases if c[3] is None)
-    print(f"\nOK    self-test: all {len(cases)} cases behaved as specified ({greens} of them must stay clean, and did).")
+    greens = sum(1 for _, _, want in results if want is None)
+    print(f"\nOK    self-test: all {len(results)} cases behaved as specified ({greens} of them must stay clean, and did).")
     return 0
 
 
@@ -557,8 +629,8 @@ def self_test() -> int:
 def _parse_args() -> argparse.Namespace:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--list', action='store_true', help='print every contract term checked, not only the failures')
-    ap.add_argument('--release', action='store_true', help='fail on CRD skew too, as the charts-oci publication gate does')
-    ap.add_argument('--self-test', action='store_true', help="prove the CRD comparison reports skew and ignores what it should")
+    ap.add_argument('--release', action='store_true', help='fail on CRD and flag skew too, as the charts-oci publication gate does')
+    ap.add_argument('--self-test', action='store_true', help="prove the CRD and flag comparisons report skew and ignore what they should")
     return ap.parse_args()
 
 

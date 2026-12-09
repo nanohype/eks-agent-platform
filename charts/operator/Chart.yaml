@@ -8,10 +8,12 @@ type: application
 # every parameter that reconciler sends is one the template declares. The CRDs
 # generated at that tag are the ones crds/ installs, with the same fields and
 # the same status descriptions, because a status description is the binary's
-# account of what it writes. scripts/check-runtime-contract.py checks the
-# parameters on every pull request, and all of it with --release before the
-# charts-oci release job publishes the chart; a chart that fails it stays
-# unpublished until appVersion names a release that passes.
+# account of what it writes. Every flag the Deployment passes is one that
+# release defines, since its flag package exits on any other.
+# scripts/check-runtime-contract.py checks the parameters on every pull
+# request, and all of it with --release before the charts-oci release job
+# publishes the chart; a chart that fails it stays unpublished until appVersion
+# names a release that passes.
 #
 # version moves with any change to packaged content, because a published
 # version is never overwritten: scripts/check-chart-version-bump.py fails a
