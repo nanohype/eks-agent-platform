@@ -67,10 +67,11 @@ per-Platform virtual cluster on top of the unchanged host-side provisioning:
   targets the virtual cluster like any other destination — the platform-tenant
   contract is unchanged.
 - **Teardown.** Finalizer-first, reverse order: delete tenant Applications → the
-  ArgoCD cluster Secret → the vcluster Application → the synced-SA Pod Identity
-  association (AWS-side state a namespace delete won't reap) → then host cleanup. The
-  finalizer will not drop until the vcluster and every host object its syncer created
-  are confirmed gone.
+  ArgoCD cluster Secret → the vcluster Application, whose Argo CD finalizer uninstalls
+  the release → the synced-SA Pod Identity association (AWS-side state a namespace
+  delete won't reap) → the vcluster Application's project, once the Application is
+  gone → then host cleanup. The finalizer will not drop until the vcluster Application
+  and every host object its syncer created are confirmed gone.
 
 **What it buys, and what it doesn't.** vcluster adds **API-server-level** isolation:
 tenant code with a Kubernetes token can no longer see the host API at all — a control

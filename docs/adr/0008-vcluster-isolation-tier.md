@@ -84,10 +84,12 @@ cluster on top of the unchanged host-side Platform provisioning:
 5. **Deliver tenant apps** — the operator registers the vcluster as an ArgoCD cluster
    Secret scoped to the Platform's `AppProject`, so the tenant's ApplicationSet entry
    targets the virtual cluster as an ArgoCD destination.
-6. **Tear down finalizer-first** — the Platform finalizer removes the vcluster
-   Application, the cluster Secret, and the synced-SA Pod Identity association, and
-   verifies the vcluster and its synced host objects are gone, before it drops — so a
-   deleted Platform can orphan neither the virtual cluster nor anything it synced.
+6. **Tear down finalizer-first** — the Platform finalizer removes the cluster Secret,
+   the vcluster Application (whose Argo CD finalizer uninstalls the release), and the
+   synced-SA Pod Identity association, verifies the vcluster Application and its synced
+   host objects are gone, and only then removes the vcluster Application's project and
+   drops — so a deleted Platform can orphan neither the virtual cluster nor anything it
+   synced.
 
 The rest of this ADR is the detail behind each point.
 
@@ -503,28 +505,41 @@ The existing discipline — add the finalizer **before** any provisioning
 1. Stop reconciling workload CRDs into the vcluster and delete the tenant app
    Applications targeting it.
 2. Delete the ArgoCD **cluster Secret** that registered the vcluster destination.
-3. Delete the vcluster **Application** — ArgoCD uninstalls the Helm release: the
-   control-plane StatefulSet, the syncer, and the **synced host objects** it created
-   (pods, services, the synced `tenant-runtime` SA).
+3. Delete the vcluster **Application**. It carries Argo CD's resources finalizer
+   (`resources-finalizer.argocd.argoproj.io`), so Argo CD uninstalls the Helm release
+   before the Application goes: the control-plane StatefulSet, the syncer, and the
+   release's Services and RBAC. It does so through the vcluster Application's project,
+   as that project's identity. Without the finalizer, Argo CD deletes the Application
+   and leaves the release running. The **synced host objects** (pods, services, the
+   synced `tenant-runtime` SA) are not the release's: the chart makes the vcluster's
+   Service their owner (`experimental.syncSettings.setOwner`, on by default, and the
+   operator leaves it on), so the garbage collector removes them along with it.
 4. Delete the **Pod Identity association** for the synced host SA. This is AWS-side
    state, not namespace-scoped, so it will **not** be reaped by namespace deletion and
    must be removed explicitly — exactly as the namespace-tier `tenant-runtime`
    association is (`deleteIamRole` → `deletePodIdentityAssociation`,
    `platform_iam.go:398`). The primitive is idempotent and tolerates a missing SA, so
    it is safe whether it runs before or after vcluster teardown has removed the SA.
-5. Run the existing host cleanup: delete the tenant namespace (cascades quota, limit
-   range, network policy, and any remaining synced pods), the `AppProject`, the IAM
-   role and its inline policies, and the bucket-policy statements
+5. Wait until the host namespace holds no vcluster-managed object (label
+   `vcluster.loft.sh/managed-by=<vcluster-name>`).
+6. Wait until the vcluster Application is gone. Argo CD finalizes it through its
+   project, so the project must outlive it.
+7. Delete the vcluster Application's project, if the operator wrote it for this
+   Platform.
+8. Run the existing host cleanup: delete the tenant namespace (cascades quota, limit
+   range, network policy, and any remaining synced pods), the Platform's `AppProject`,
+   the IAM role and its inline policies, and the bucket-policy statements
    (`cleanupTenantResources` + the AWS-side cleanups already in the finalizer flow).
 
 The load-bearing invariant: **the finalizer must not drop until both the vcluster
-instance and every host object it synced are gone.** The finalizer verifies the
-vcluster Application is deleted and the host namespace holds no lingering
-vcluster-managed objects (label `vcluster.loft.sh/managed-by=<vcluster-name>`) before
-removing itself — otherwise a deleted Platform orphans a running virtual cluster (cost
-and a live credential path) or leaves synced pods, a synced SA, and its Pod Identity
-association behind. Each step tolerates NotFound/NoKindMatch so finalizer re-runs are
-safe, matching the existing cleanup helpers.
+instance and every host object it synced are gone.** Steps 5 and 6 are the gates: until
+both pass, the finalizer holds and the operator retries every 10 seconds, logging which
+gate held it — otherwise a deleted Platform orphans a running virtual cluster (cost and
+a live credential path) or leaves synced pods, a synced SA, and its Pod Identity
+association behind. If Argo CD cannot finish the uninstall, the Application stays, its
+status conditions say why, and the teardown holds with it. Each other step tolerates
+NotFound/NoKindMatch so finalizer re-runs are safe, matching the existing cleanup
+helpers; the gates read a missing Argo CD as nothing left to wait for.
 
 ## Version
 

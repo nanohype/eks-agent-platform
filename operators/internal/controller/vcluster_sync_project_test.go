@@ -22,6 +22,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 
 	platformv1alpha1 "github.com/nanohype/eks-agent-platform/operators/api/platform/v1alpha1"
 )
@@ -193,6 +194,88 @@ func TestVClusterSyncProjectReportsARefusedWrite(t *testing.T) {
 			VClusterCfg: testVClusterCfg, VCluster: &fakeVClusterFactoryUnit{}}
 		if _, err := r.reconcileVClusterTier(ctx, syncIdentityPlatform(isolationVCluster)); !errors.Is(err, errArgoCDRequired) {
 			t.Errorf("reconcileVClusterTier without Argo CD's kinds: %v, want errArgoCDRequired", err)
+		}
+	})
+}
+
+// TestVClusterTeardownKeepsTheProjectUntilArgoCDHasUninstalled: the vcluster
+// Application carries Argo CD's resources finalizer, so deleting it uninstalls
+// the release. Argo CD uninstalls it through the Application's project, so the
+// teardown holds while the Application is finalizing, keeps the project, and
+// deletes the project only once the Application is gone.
+func TestVClusterTeardownKeepsTheProjectUntilArgoCDHasUninstalled(t *testing.T) {
+	ctx := context.Background()
+	s := vclusterProjectScheme(t)
+	cl := fake.NewClientBuilder().WithScheme(s).Build()
+	r := &PlatformReconciler{Client: cl, Scheme: s}
+	p := syncIdentityPlatform(isolationVCluster)
+	if err := r.ensureVClusterSyncProject(ctx, p, testVClusterCfg); err != nil {
+		t.Fatalf("ensureVClusterSyncProject: %v", err)
+	}
+	if err := r.ensureVClusterApplication(ctx, p, testVClusterCfg); err != nil {
+		t.Fatalf("ensureVClusterApplication: %v", err)
+	}
+	app := &unstructured.Unstructured{}
+	app.SetGroupVersionKind(argoApplicationGVK)
+	appKey := client.ObjectKey{Namespace: argoCDNamespace, Name: vclusterAppName(p)}
+	if err := cl.Get(ctx, appKey, app); err != nil {
+		t.Fatalf("get the vcluster Application: %v", err)
+	}
+	if !controllerutil.ContainsFinalizer(app, argoCDResourcesFinalizer) {
+		t.Fatalf("the vcluster Application's finalizers are %v, want %s: without it, deleting the Application leaves the release running",
+			app.GetFinalizers(), argoCDResourcesFinalizer)
+	}
+
+	for range 2 {
+		if err := r.cleanupVClusterResources(ctx, p, IAMConfig{}); err == nil || !strings.Contains(err.Error(), "Argo CD is still uninstalling") {
+			t.Fatalf("cleanupVClusterResources while Argo CD uninstalls the release: %v, want the teardown held", err)
+		}
+	}
+	if err := cl.Get(ctx, appKey, app); err != nil || app.GetDeletionTimestamp() == nil {
+		t.Fatalf("the vcluster Application should be deleting, held by Argo CD's finalizer: %v, deletionTimestamp %v", err, app.GetDeletionTimestamp())
+	}
+	getVClusterProject(ctx, t, cl, p)
+
+	// Argo CD has uninstalled the release and drops its finalizer.
+	controllerutil.RemoveFinalizer(app, argoCDResourcesFinalizer)
+	if err := cl.Update(ctx, app); err != nil {
+		t.Fatalf("drop the finalizer as Argo CD does: %v", err)
+	}
+	if err := r.cleanupVClusterResources(ctx, p, IAMConfig{}); err != nil {
+		t.Fatalf("cleanupVClusterResources once the Application is gone: %v", err)
+	}
+	gone := &unstructured.Unstructured{}
+	gone.SetGroupVersionKind(appProjectGVK)
+	if err := cl.Get(ctx, client.ObjectKey{Namespace: argoCDNamespace, Name: vclusterProjectName(p)}, gone); !apierrors.IsNotFound(err) {
+		t.Errorf("the vcluster project is still there once the Application is gone: %v", err)
+	}
+
+	t.Run("a refused read of the Application holds the teardown", func(t *testing.T) {
+		refused := errors.New("refused")
+		project := &unstructured.Unstructured{}
+		project.SetGroupVersionKind(appProjectGVK)
+		project.SetName(vclusterProjectName(p))
+		project.SetNamespace(argoCDNamespace)
+		project.SetLabels(map[string]string{LabelPlatform: p.Name})
+		cl := fake.NewClientBuilder().WithScheme(s).WithObjects(project).WithInterceptorFuncs(interceptor.Funcs{
+			Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				if u, ok := obj.(*unstructured.Unstructured); ok && u.GroupVersionKind() == argoApplicationGVK {
+					return refused
+				}
+				return c.Get(ctx, key, obj, opts...)
+			},
+		}).Build()
+		r := &PlatformReconciler{Client: cl, Scheme: s}
+		if err := r.cleanupVClusterResources(ctx, p, IAMConfig{}); !errors.Is(err, refused) || !strings.Contains(err.Error(), "teardown gate") {
+			t.Errorf("cleanupVClusterResources: %v, want the refused read, named as the teardown gate's", err)
+		}
+		getVClusterProject(ctx, t, cl, p)
+	})
+
+	t.Run("no Argo CD reads as gone", func(t *testing.T) {
+		r := &PlatformReconciler{Client: fake.NewClientBuilder().WithScheme(s).WithInterceptorFuncs(noArgoCD).Build(), Scheme: s}
+		if err := r.cleanupVClusterResources(ctx, p, IAMConfig{}); err != nil {
+			t.Errorf("cleanupVClusterResources with no Argo CD: %v, want nil", err)
 		}
 	})
 }

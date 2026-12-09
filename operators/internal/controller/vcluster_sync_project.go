@@ -83,9 +83,10 @@ func (r *PlatformReconciler) ensureVClusterSyncProject(ctx context.Context, p *p
 }
 
 // deleteVClusterProject removes the vcluster Application's project, if the
-// operator wrote it for this Platform. Teardown runs it last, once the drain gate
-// finds no host object the vcluster synced. The project's identity goes with the
-// tenant namespace.
+// operator wrote it for this Platform. Teardown runs it last, once the vcluster
+// Application is gone: Argo CD uninstalls the release through this project, as
+// its identity, so the project must outlive the Application. The identity goes
+// with the tenant namespace.
 func (r *PlatformReconciler) deleteVClusterProject(ctx context.Context, p *platformv1alpha1.Platform) error {
 	if err := r.deleteOwnedProject(ctx, p, vclusterProjectName(p)); err != nil {
 		return fmt.Errorf("delete vcluster AppProject: %w", err)

@@ -389,7 +389,8 @@ func TestPlatformReconciler_VClusterTier_RequeuesUntilSyncedNoDowngrade(t *testi
 // TestPlatformReconciler_VClusterTier_FinalizerTearsDownInOrder proves the
 // finalizer-gated teardown: on delete the operator removes the ArgoCD cluster
 // Secret and the vcluster Application, and only completes (drops the finalizer,
-// deletes the tenant namespace) once no vcluster-managed host objects linger.
+// deletes the tenant namespace) once no vcluster-managed host objects linger and
+// Argo CD has finished uninstalling the release through the vcluster project.
 func TestPlatformReconciler_VClusterTier_FinalizerTearsDownInOrder(t *testing.T) {
 	ctx := context.Background()
 	ensureNs(ctx, t)
@@ -416,6 +417,30 @@ func TestPlatformReconciler_VClusterTier_FinalizerTearsDownInOrder(t *testing.T)
 	r := newVClusterPlatformReconciler(vc)
 	reconcileVCluster(ctx, t, r, p)
 
+	// The vcluster Application carries Argo CD's resources finalizer, so deleting
+	// it uninstalls the release, and names the project Argo CD does that through.
+	apps := &unstructured.UnstructuredList{}
+	apps.SetGroupVersionKind(schema.GroupVersionKind{Group: "argoproj.io", Version: "v1alpha1", Kind: "ApplicationList"})
+	if err := k8sClient.List(ctx, apps, client.InNamespace("argocd"), client.MatchingLabels{"agents.nanohype.dev/platform": p.Name}); err != nil || len(apps.Items) != 1 {
+		t.Fatalf("list the vcluster Application: %v, %d found, want 1", err, len(apps.Items))
+	}
+	appKey := client.ObjectKeyFromObject(&apps.Items[0])
+	if !slices.Contains(apps.Items[0].GetFinalizers(), argoCDResourcesFinalizer) {
+		t.Errorf("the vcluster Application's finalizers are %v, want %s: without it, deleting the Application leaves the release running",
+			apps.Items[0].GetFinalizers(), argoCDResourcesFinalizer)
+	}
+	projectName, _, _ := unstructured.NestedString(apps.Items[0].Object, "spec", "project")
+	vclusterProjectRemains := func() bool {
+		t.Helper()
+		project := &unstructured.Unstructured{}
+		project.SetGroupVersionKind(schema.GroupVersionKind{Group: "argoproj.io", Version: "v1alpha1", Kind: "AppProject"})
+		err := k8sClient.Get(ctx, types.NamespacedName{Name: projectName, Namespace: "argocd"}, project)
+		if err != nil && !apierrors.IsNotFound(err) {
+			t.Fatalf("get the vcluster project: %v", err)
+		}
+		return err == nil
+	}
+
 	// Delete the Platform — the finalizer must gate teardown.
 	if err := k8sClient.Delete(ctx, p); err != nil {
 		t.Fatalf("delete platform: %v", err)
@@ -434,16 +459,47 @@ func TestPlatformReconciler_VClusterTier_FinalizerTearsDownInOrder(t *testing.T)
 	if err := k8sClient.Get(ctx, types.NamespacedName{Name: p.Name, Namespace: p.Namespace}, &stillThere); err != nil {
 		t.Fatalf("platform should still exist while drain is pending: %v", err)
 	}
+	// The Application is deleting, held by Argo CD's finalizer until the release
+	// is uninstalled.
+	deleting := &unstructured.Unstructured{}
+	deleting.SetGroupVersionKind(schema.GroupVersionKind{Group: "argoproj.io", Version: "v1alpha1", Kind: "Application"})
+	if err := k8sClient.Get(ctx, appKey, deleting); err != nil || deleting.GetDeletionTimestamp() == nil {
+		t.Fatalf("the vcluster Application should be deleting, held by Argo CD's finalizer: %v", err)
+	}
 
-	// Simulate ArgoCD uninstalling the vcluster: the synced host SA is drained.
+	// Simulate the garbage collector removing what the syncer created, which
+	// the vcluster's Service owns: the synced host SA is drained.
 	syncedSA := &corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: controller.SyncedHostSAName(tenantNS), Namespace: tenantNS}}
 	if err := k8sClient.Delete(ctx, syncedSA); err != nil && !apierrors.IsNotFound(err) {
 		t.Fatalf("drain synced SA: %v", err)
 	}
 
-	// Second finalizer pass: drain gate passes, teardown completes.
+	// Second finalizer pass: the drain gate passes, but Argo CD still holds the
+	// Application, so the teardown holds and keeps the project Argo CD needs.
+	res, err = r.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: p.Name, Namespace: p.Namespace}})
+	if err != nil {
+		t.Fatalf("finalizer reconcile (Argo CD uninstalling): %v", err)
+	}
+	if res.RequeueAfter == 0 {
+		t.Error("teardown must not complete while Argo CD is still uninstalling the vcluster Application")
+	}
+	if !vclusterProjectRemains() {
+		t.Error("the vcluster project was deleted while Argo CD still needs it to uninstall the release")
+	}
+
+	// Simulate Argo CD finishing: the release is uninstalled, and it drops its
+	// finalizer.
+	if err := k8sClient.Get(ctx, appKey, deleting); err != nil {
+		t.Fatalf("get the vcluster Application: %v", err)
+	}
+	deleting.SetFinalizers(slices.DeleteFunc(deleting.GetFinalizers(), func(f string) bool { return f == argoCDResourcesFinalizer }))
+	if err := k8sClient.Update(ctx, deleting); err != nil {
+		t.Fatalf("drop the finalizer as Argo CD does: %v", err)
+	}
+
+	// Third finalizer pass: both gates pass, and teardown completes.
 	if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: p.Name, Namespace: p.Namespace}}); err != nil {
-		t.Fatalf("finalizer reconcile (drain clear): %v", err)
+		t.Fatalf("finalizer reconcile (drain clear, Application gone): %v", err)
 	}
 
 	// The vcluster Application and the ArgoCD cluster Secret are gone.
@@ -463,7 +519,7 @@ func TestPlatformReconciler_VClusterTier_FinalizerTearsDownInOrder(t *testing.T)
 		t.Errorf("vcluster ArgoCD cluster Secret not deleted on teardown: %d remain", len(secrets.Items))
 	}
 	// Both of the Platform's projects are gone: its own, and the vcluster
-	// Application's, removed once the drain gate passed.
+	// Application's, removed once both gates passed.
 	projects := &unstructured.UnstructuredList{}
 	projects.SetGroupVersionKind(schema.GroupVersionKind{Group: "argoproj.io", Version: "v1alpha1", Kind: "AppProjectList"})
 	if err := k8sClient.List(ctx, projects, client.InNamespace("argocd"), client.MatchingLabels{"agents.nanohype.dev/platform": p.Name}); err != nil {
@@ -479,6 +535,10 @@ func TestPlatformReconciler_VClusterTier_FinalizerTearsDownInOrder(t *testing.T)
 		t.Fatalf("unexpected error getting deleted platform: %v", err)
 	}
 }
+
+// argoCDResourcesFinalizer is the finalizer Argo CD cascades an Application's
+// deletion on. Without it, deleting the Application leaves its resources.
+const argoCDResourcesFinalizer = "resources-finalizer.argocd.argoproj.io"
 
 func hasConditionTrue(conds []metav1.Condition, condType string) bool {
 	for _, c := range conds {
