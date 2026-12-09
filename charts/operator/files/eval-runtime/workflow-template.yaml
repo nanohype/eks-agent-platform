@@ -326,13 +326,14 @@ spec:
             value: "{{inputs.parameters.route-api}}"
         source: |
           set -eu
-          # eval-runner is the @eks-agent/eval-runner Node CLI (packages/
-          # eval-runner). The 'evaluate' command reads /tmp/cases.json and POSTs
-          # each case to the route's published base URL — {base-url}/v1/messages
-          # for an Anthropic route, {base-url}/chat/completions for an OpenAI
-          # one — with the ROUTE NAME in the body's `model` field, which is where
-          # the gateway reads it to derive x-ai-eg-model. It prices the call and
-          # writes /tmp/results.json — one record per case:
+          # eval-runner is the @nanohype/eks-agent-eval-runner Node CLI
+          # (packages/eval-runner). The 'evaluate' command reads /tmp/cases.json
+          # and POSTs each case to the route's published base URL —
+          # {base-url}/v1/messages for an Anthropic route,
+          # {base-url}/chat/completions for an OpenAI one — with the ROUTE NAME
+          # in the body's `model` field, which is where the gateway reads it to
+          # derive x-ai-eg-model. It prices the call and writes
+          # /tmp/results.json — one record per case:
           #   {name, input, output, latency_ms, cost_usd, error?}
           # plus the case's echoed assertion criteria (expectContains,
           # expectNotContains, expectRefusal, maxLatencyMs, maxCostUsd) so the
