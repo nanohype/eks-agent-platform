@@ -80,17 +80,18 @@ cluster-admin included, read as the same grant.
 
 THE TENANT SYNC ROLES
 
-templates/tenant-sync-rbac.yaml ships what each Platform's Argo CD sync identity
-holds, and says what it leaves out. Each tier's grants are read the way the
-cluster will read them: every rendered ClusterRole the aggregated role the
-operator binds selects (the two names platform_sync_identity.go declares). A role
-labelled into the namespace tier is then caught the same way as a widened base
-role. Neither tier may hold escalate, bind, impersonate, a wildcard, a group the
+templates/tenant-sync-rbac.yaml ships what each Platform's Argo CD sync
+identities hold, and says what the tenant's leaves out. Each role the operator
+binds (the two names platform_sync_identity.go declares) is read the way the
+cluster will read it: an aggregated one as every rendered ClusterRole it selects,
+so a role labelled into the tenant's is caught the same way as a widened base
+role. Neither may hold escalate, bind, impersonate, a wildcard, a group the
 AppProject denies (read from tenantDeniedNamespacedKinds), ResourceQuota,
-LimitRange, DaemonSets or any External Secrets kind. The namespace tier also may
-not reach into another pod: no exec, attach, port-forward or ephemeral
-containers, and no Pod update or patch, which could replace a pod's image. The
-vcluster tier's exact grants are scripts/check-vcluster-chart.py's to hold.
+LimitRange, DaemonSets or any External Secrets kind. The tenant role, bound on
+both tiers, also may not reach into another pod: no exec, attach, port-forward
+or ephemeral containers, and no Pod update or patch, which could replace a pod's
+image. The vcluster Application's role holds exec as the vcluster chart's host
+Role does, and its exact grants are scripts/check-vcluster-chart.py's to hold.
 
 Exits non-zero and names every uncovered permission.
 """
@@ -128,7 +129,7 @@ OPERATOR_OWNED = {("", "resourcequotas"), ("", "limitranges")}
 # controller's own role, so any of them in a tenant's hands reaches secrets
 # outside the tenant's own. Its generators sit in groups under the same domain.
 EXTERNAL_SECRETS = "external-secrets.io"
-# What the namespace tier never holds: a way into another pod.
+# What the tenant role never holds, on either tier: a way into another pod.
 INTO_ANOTHER_POD = {("", "pods/exec"), ("", "pods/attach"), ("", "pods/portforward"),
                     ("", "pods/ephemeralcontainers")}
 
@@ -315,12 +316,15 @@ def denied_groups():
     return groups
 
 
-def tier_grants(roles, name):
-    """What the aggregated ClusterRole `name` holds: the rules of every rendered
-    ClusterRole its aggregationRule selects. None when the render lacks it."""
+def role_grants(roles, name):
+    """What the ClusterRole `name` holds: its own rules, or for an aggregated one
+    the rules of every rendered ClusterRole its aggregationRule selects. None
+    when the render lacks it."""
     role = roles.get(name)
     if role is None:
         return None
+    if role.get("aggregationRule") is None:
+        return grants(role.get("rules"))
     selectors = [s.get("matchLabels") or {} for s in
                  (role.get("aggregationRule") or {}).get("clusterRoleSelectors", [])]
     held = set()
@@ -331,8 +335,8 @@ def tier_grants(roles, name):
     return held
 
 
-def left_out(group, resource, verb, denied, namespace_tier):
-    """Why a tier's grant is one tenant-sync-rbac.yaml leaves out, or None."""
+def left_out(group, resource, verb, denied, tenant):
+    """Why a sync role's grant is one tenant-sync-rbac.yaml leaves out, or None."""
     if verb in NEVER_VERBS:
         return f"{verb} lets a sync grant or act past the role"
     if "*" in (group, resource):
@@ -345,29 +349,29 @@ def left_out(group, resource, verb, denied, namespace_tier):
         return "the External Secrets controller reaches Secrets Manager with its own role, past the tenant's secrets"
     if (group, resource) == ("apps", "daemonsets"):
         return "it places a tenant pod on every node"
-    if namespace_tier and (group, resource) in INTO_ANOTHER_POD:
+    if tenant and (group, resource) in INTO_ANOTHER_POD:
         return "it reaches into another pod"
-    if namespace_tier and (group, resource) == ("", "pods") and verb in ("update", "patch"):
+    if tenant and (group, resource) == ("", "pods") and verb in ("update", "patch"):
         return "it can replace another pod's image"
     return None
 
 
 def tenant_sync_violations(docs):
-    """Each grant a tenant sync tier holds that tenant-sync-rbac.yaml leaves out."""
+    """Each grant a sync role the operator binds holds that tenant-sync-rbac.yaml leaves out."""
     roles = {doc["metadata"]["name"]: doc for doc in docs if doc.get("kind") == "ClusterRole"}
     denied = denied_groups()
     found = []
-    for tier, constant, namespace_tier in (("namespace", "tenantSyncClusterRole", True),
-                                           ("vcluster", "tenantSyncVClusterClusterRole", False)):
+    for role, constant, tenant in (("the tenant sync role", "tenantSyncClusterRole", True),
+                                   ("the vcluster sync role", "vclusterSyncClusterRole", False)):
         name = go_constant(constant)
-        held = tier_grants(roles, name)
+        held = role_grants(roles, name)
         if not held:
-            found.append(f"the {tier} tier's {name} is not rendered, or selects no rules")
+            found.append(f"{role}, {name}, is not rendered, or holds no rules")
             continue
         for group, resource, verb, rname in sorted(held):
-            why = left_out(group, resource, verb, denied, namespace_tier)
+            why = left_out(group, resource, verb, denied, tenant)
             if why:
-                found.append(f"the {tier} tier's {name}: {group or '(core)'} {resource} {verb}{named(rname)}: {why}")
+                found.append(f"{role}, {name}: {group or '(core)'} {resource} {verb}{named(rname)}: {why}")
     return found
 
 

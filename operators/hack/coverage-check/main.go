@@ -36,12 +36,14 @@ import (
 // policy generators — model scoping, datastore access, capability grants,
 // tenant secrets, the tenant key policy, and the eval identity's per-Platform
 // eval-reports policy — the impersonation RBAC renderer, and the Argo CD sync
-// identity's renderer. These mint the IAM roles, the per-tenant S3
+// identities' renderers. These mint the IAM roles, the per-tenant S3
 // bucket-policy statements, the per-model, per-datastore, per-capability and
 // per-secret IAM policies, the tenant-key-access policy naming the tenant's one
 // key ARN, the per-Platform eval-reports policy, the ClusterRole that lets
-// tenant-runtime impersonate a Platform's named operators, and the bindings that
-// hold a tenant's Argo CD syncs to what its Applications may write. Together
+// tenant-runtime impersonate a Platform's named operators, the bindings that
+// hold a tenant's Argo CD syncs to what its Applications may write, the
+// project that keeps the vcluster's install grants from them, and the check that
+// no Argo CD project the operator writes or deletes is another's. Together
 // they are the tenant isolation boundary; a single uncovered branch there is an
 // unproven security control.
 //
@@ -91,6 +93,8 @@ var floors = config{
 		"internal/controller/platform_eval_identity.go":         100,
 		"internal/controller/platform_rbac.go":                  100,
 		"internal/controller/platform_sync_identity.go":         100,
+		"internal/controller/vcluster_sync_project.go":          100,
+		"internal/controller/argocd_project.go":                 100,
 		"internal/controller/modelgateway_reconcile.go":         100,
 	},
 }

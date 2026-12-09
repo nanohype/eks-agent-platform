@@ -144,12 +144,13 @@ type PlatformReconciler struct {
 // status and this one never writes it.
 // +kubebuilder:rbac:groups=governance.nanohype.dev,resources=slopolicies,verbs=get;list;watch
 // +kubebuilder:rbac:groups=rbac.authorization.k8s.io,resources=clusterroles;clusterrolebindings,verbs=get;list;watch;create;update;patch;delete
-// The Platform's sync RoleBinding is the only RoleBinding the operator writes, so
-// reading, replacing and deleting are held to its name. Creating cannot be:
+// The Platform's sync RoleBindings, argocd-sync and on the vcluster tier
+// argocd-vcluster-sync, are the only RoleBindings the operator writes, so
+// reading, replacing and deleting are held to their names. Creating cannot be:
 // Kubernetes authorizes a create before the object has a name to match.
 // +kubebuilder:rbac:groups=rbac.authorization.k8s.io,resources=rolebindings,verbs=create
-// +kubebuilder:rbac:groups=rbac.authorization.k8s.io,resources=rolebindings,verbs=get;update;delete,resourceNames=argocd-sync
-// +kubebuilder:rbac:groups=rbac.authorization.k8s.io,resources=clusterroles,verbs=bind,resourceNames=eks-agent-platform-tenant-sync;eks-agent-platform-tenant-sync-vcluster
+// +kubebuilder:rbac:groups=rbac.authorization.k8s.io,resources=rolebindings,verbs=get;update;delete,resourceNames=argocd-sync;argocd-vcluster-sync
+// +kubebuilder:rbac:groups=rbac.authorization.k8s.io,resources=clusterroles,verbs=bind,resourceNames=eks-agent-platform-tenant-sync;eks-agent-platform-vcluster-sync
 // +kubebuilder:rbac:groups="",resources=users,verbs=impersonate
 // vcluster tier: read the vcluster kubeconfig Secret + write the ArgoCD cluster-
 // registration Secret; discover the syncer-created host ServiceAccount + drain-
