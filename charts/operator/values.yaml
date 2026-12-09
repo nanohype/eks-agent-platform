@@ -76,14 +76,15 @@ config:
     dataClassification: ""
     compliance: ""
 
-# There are deliberately no kill-switch, bedrock or cost keys here.
+# There are deliberately no kill-switch, guardrail or cost keys here.
 #
 # The operator resolves those at startup from SSM, in one recursive
 # GetParametersByPath sweep of /eks-agent-platform/<clusterName>/ — the event bus, the
 # baseline guardrail, the Athena workgroup, database and CUR table all arrive that way,
-# published by the terraform component that owns each one. A Helm value for any of them
-# would be a second place the same thing is decided, and the chart's copy would lose:
-# nothing reads it.
+# each published by the terraform component that owns it: the guardrail by
+# landing-zone's agent-iam, the rest by this repository's components. A Helm value for
+# any of them would be a second place the same thing is decided, and the chart's copy
+# would lose: nothing reads it.
 #
 # What belongs here is what Helm genuinely decides — the identity of the cluster this
 # operator serves, and the org-dimension tags it stamps on the roles it mints.
@@ -243,12 +244,13 @@ evalRuntime:
   # tag. .github/workflows/release.yaml builds, cosign-signs and SBOM-attests the
   # image from an eval-runner-v<version> tag and from nothing else, so the tag
   # here names a release, never a floating :latest. Move it after that release
-  # publishes: pull-request CI reads image references offline, and
-  # scripts/check-image-refs.py resolves them against GHCR from
-  # .github/workflows/image-refs-registry.yaml on each push to main and weekly.
+  # publishes: scripts/check-image-refs.py resolves every image reference against
+  # GHCR, on a pull request's tree through the controls job and on main from
+  # .github/workflows/image-refs-registry.yaml, so a tag naming an image GHCR does
+  # not serve fails the merge gate.
   image:
     repository: ghcr.io/nanohype/eks-agent-platform/eval-runner
-    tag: "0.1.2"
+    tag: "0.1.3"
   rollouts:
     # The Argo Rollouts AnalysisTemplate (eval-suite-gate). Off by default: it
     # needs the Argo Rollouts CRD, which is not guaranteed on every cluster.
