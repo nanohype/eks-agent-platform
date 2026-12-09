@@ -14,13 +14,18 @@ helm lint is happy, the values are well-formed, the templates render, the tag
 is a valid string. The one question none of them asks is whether the thing on
 the other end of the reference exists.
 
-The references: the operator's own (repository + tag, falling back to
-appVersion the way the template does), the image blocks in values.yaml, the
-literal `image:` lines in the files/ trees the chart ships verbatim, and the
-image constants compiled into the operator. A files/ literal that a template
-rewrites at render is a placeholder, not a reference: the eval-runner literal
-in the Argo WorkflowTemplate renders as values.yaml's evalRuntime.image, which
-is collected as an image block.
+The references:
+  * the operator's own (repository + tag, falling back to appVersion the way
+    the template does);
+  * every image in values.yaml, as a block of repository and tag or as one
+    `image:` value;
+  * every `image:` line in templates/ that a template action does not render;
+  * the literal `image:` lines in the files/ trees the chart ships verbatim;
+  * the image references compiled into the operator: any string naming
+    ghcr.io, or another registry's host with a tag or digest.
+A files/ literal that a template rewrites at render is a placeholder, not a
+reference: the eval-runner literal in the Argo WorkflowTemplate renders as
+values.yaml's evalRuntime.image, which is collected as an image block.
 
 What this checks, in two halves:
 
@@ -42,8 +47,8 @@ What this checks, in two halves:
   registry serves. Through that job, a pull request that names an unpublished
   image fails its merge gate.
 
-Third-party references (amazon/aws-cli, upstream sidecars) are checked too:
-a pin nobody publishes any more fails the same way an unreleased one does.
+A third-party reference is collected from the same places and resolved the
+same way, so a pin nobody publishes any more fails like an unreleased one.
 
 Usage:
     scripts/check-image-refs.py --offline    # the references against each other
@@ -76,10 +81,17 @@ OPERATORS = ROOT / "operators"
 # nothing ever asked the registry about it.
 #
 # Anchored on the registry rather than on a variable name, so a second one added
-# later is caught without editing a list. It requires no tag: a constant that
-# names none is still a reference, one that names no release, and requiring the
-# colon here would hide exactly that one from the check.
-GO_IMAGE_REF = re.compile(r'"(ghcr\.io/[^"\s]+)"')
+# later is caught without editing a list. A ghcr.io reference needs no tag: a
+# constant that names none is still a reference, one that names no release, and
+# requiring the colon here would hide exactly that one from the check. Another
+# registry's reference is a host with a dot, a path and a tag or digest: without
+# the tag or digest, "eks.amazonaws.com/role-arn" and every other annotation key
+# would read as an image.
+GO_IMAGE_REF = re.compile(
+    r'"(ghcr\.io/[^"\s]+'
+    r"|(?:[a-z0-9-]+\.)+[a-z0-9-]+(?::[0-9]+)?/[a-z0-9._/-]+"
+    r'(?::[A-Za-z0-9._-]+(?:@sha256:[a-f0-9]{64})?|@sha256:[a-f0-9]{64}))"'
+)
 
 # A template's .Files.Get pipeline, up to the action's closing braces. The
 # replaces in it rewrite that file and no other.
@@ -191,6 +203,18 @@ def rewritten_literals() -> dict[str, set[str]]:
     return out
 
 
+def literal_images(text: str) -> list[tuple[int, str]]:
+    """(line, value) for each `image:` line in text that holds its value on the
+    line, unquoted. A value a template action renders is not a reference until
+    it renders, so a line holding `{{` is left to whatever it renders from."""
+    out: list[tuple[int, str]] = []
+    for i, line in enumerate(text.splitlines(), 1):
+        m = IMAGE_LINE.match(line)
+        if m and "{{" not in (literal := unquote(m.group(1))):
+            out.append((i, literal))
+    return out
+
+
 def files_literals() -> list[tuple[str, str, set[str]]]:
     """(where, literal, the strings the chart replaces in that file) for each
     `image:` line in the files/ trees the chart ships verbatim."""
@@ -198,10 +222,8 @@ def files_literals() -> list[tuple[str, str, set[str]]]:
     out: list[tuple[str, str, set[str]]] = []
     for path in sorted((CHART / "files").rglob("*.yaml")):
         replaced = rewritten.get(path.relative_to(CHART).as_posix(), set())
-        for i, line in enumerate(path.read_text().splitlines(), 1):
-            m = IMAGE_LINE.match(line)
-            if m and "{{" not in (literal := unquote(m.group(1))):
-                out.append((f"{path.relative_to(ROOT)}:{i}", literal, replaced))
+        for i, literal in literal_images(path.read_text()):
+            out.append((f"{path.relative_to(ROOT)}:{i}", literal, replaced))
     return out
 
 
@@ -230,6 +252,19 @@ def chart_images() -> list[tuple[str, str]]:
         if nrepo:
             where = f"charts/operator/values.yaml:{line_of(values_yaml, m.end(1))}"
             refs.append((where, f"{nrepo}:{ntag}" if ntag else nrepo))
+
+    # An image written as one value rather than a block: `image: <ref>`, at any
+    # depth. A block's own `image:` line holds no value, so it is not read twice.
+    for i, literal in literal_images(values_yaml):
+        refs.append((f"charts/operator/values.yaml:{i}", literal))
+
+    # An image written straight into a template. The operator's own
+    # `image: {{ include "operator.image" . }}` renders from values.yaml and is
+    # collected above; a literal renders as written, into every install.
+    for tpl in sorted((CHART / "templates").rglob("*")):
+        if tpl.is_file():
+            for i, literal in literal_images(tpl.read_text()):
+                refs.append((f"{tpl.relative_to(ROOT)}:{i}", literal))
 
     # Literal image: lines in the files/ trees (the Argo WorkflowTemplate).
     # Helm's replace matches anywhere in the text, so a literal holding a
@@ -379,6 +414,34 @@ def self_test() -> int:
         expect(f"image line {line.strip()!r}", unquote(m.group(1)) if m else None, want)
 
     expect(
+        "image values read from values.yaml and templates, rendered ones left alone",
+        literal_images(
+            "image:\n"
+            "  repository: ghcr.io/o/op\n"
+            "sidecar:\n"
+            "  image: public.ecr.aws/o/side:2.0\n"
+            "# image: ghcr.io/o/commented:1.0\n"
+            "          image: {{ include \"operator.image\" . }}\n"
+            '          image: "{{ .Values.x.image }}"\n'
+            "          image: busybox:1.36\n"
+        ),
+        [(4, "public.ecr.aws/o/side:2.0"), (8, "busybox:1.36")],
+    )
+
+    for literal, want in [
+        ('"ghcr.io/o/r"', "ghcr.io/o/r"),
+        ('"ghcr.io/o/r:1.0"', "ghcr.io/o/r:1.0"),
+        ('"docker.io/library/busybox:1.36"', "docker.io/library/busybox:1.36"),
+        ('"public.ecr.aws/o/r@sha256:' + "a" * 64 + '"', "public.ecr.aws/o/r@sha256:" + "a" * 64),
+        ('"registry.example.com:5000/o/r:1.0"', "registry.example.com:5000/o/r:1.0"),
+        ('"eks.amazonaws.com/role-arn"', None),
+        ('"app.kubernetes.io/name"', None),
+        ('"https://example.com/o/r:1.0"', None),
+    ]:
+        m = GO_IMAGE_REF.search(f"x := {literal}")
+        expect(f"Go reference {literal}", m.group(1) if m else None, want)
+
+    expect(
         "a replace belongs to its own Files.Get pipeline",
         pipeline_replaces('{{ .Files.Get "files/a.yaml" | replace "X" "Y" }}\n{{ .Files.Get "files/b.yaml" }}'),
         {"files/a.yaml": {"X"}, "files/b.yaml": set()},
@@ -406,7 +469,8 @@ def self_test() -> int:
             print(f"  - {f}", file=sys.stderr)
         return 1
     print("✓ check-image-refs self-test: references split, YAML scalars and image lines read in "
-          "every quoting, replaces scoped to their pipeline, and each release rule decided on fixed input")
+          "every quoting, rendered image values left alone, Go references told from annotation keys, "
+          "replaces scoped to their pipeline, and each release rule decided on fixed input")
     return 0
 
 

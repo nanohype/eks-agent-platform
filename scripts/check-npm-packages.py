@@ -26,7 +26,11 @@ So for every package.json pnpm reads as a workspace member and that is not
 private (by the truthiness changesets applies), this requires:
   * repository to be an object whose url is the root package.json's, which
     names a repository on github.com, and whose directory is the package's own
-    directory, so the registry links the package to its own source;
+    directory, so the registry links the package to its own source. In a
+    GitHub workflow the root's repository must be the one the workflow runs in,
+    $GITHUB_REPOSITORY, because that is the repository a provenance statement
+    from release.yaml names; a root naming any other would hold every package to
+    a repository the registry refuses;
   * publishConfig.registry, and any `@<scope>:registry` key beside it, to be
     https://registry.npmjs.org/.
 
@@ -44,9 +48,11 @@ import argparse
 import contextlib
 import io
 import json
+import os
 import pathlib
 import re
 import sys
+from collections.abc import Mapping
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 from _tooling import EXIT_CANNOT_EVALUATE, require_binary, run_tool
@@ -79,6 +85,25 @@ def repository_url(root: dict) -> str | None:
     repository = root.get("repository")
     url = repository.get("url") if isinstance(repository, dict) else None
     return url if isinstance(url, str) and GITHUB_REPOSITORY.match(url) else None
+
+
+def workflow_mismatch(repository: str, environ: Mapping[str, str]) -> str | None:
+    """Why the root's repository is not the one this workflow runs in, or None.
+
+    Outside a workflow GITHUB_REPOSITORY is unset, and the root package.json is
+    all there is to hold the packages to. GitHub matches owner and name without
+    regard to case, and the root's url may carry `.git`.
+    """
+    running = environ.get("GITHUB_REPOSITORY", "").strip()
+    if not running:
+        return None
+    named = repository.removeprefix("https://github.com/").removesuffix(".git")
+    if named.lower() == running.lower():
+        return None
+    return (
+        f"the root package.json names {repository}, but this workflow runs in {running}, the "
+        "repository a provenance statement from release.yaml names"
+    )
 
 
 def members() -> list[pathlib.Path]:
@@ -222,6 +247,15 @@ def self_test() -> int:
         if (repository_url({"repository": {"url": url}}) is not None) != ok:
             failures.append(f"the root repository {url!r} was {'refused' if ok else 'accepted'}")
 
+    for what, env, want in [
+        ("outside a workflow", {}, False),
+        ("in this repository's workflow", {"GITHUB_REPOSITORY": "o/r"}, False),
+        ("in its workflow, named in another case", {"GITHUB_REPOSITORY": "O/R"}, False),
+        ("in another repository's workflow", {"GITHUB_REPOSITORY": "o/other"}, True),
+    ]:
+        if (workflow_mismatch(repo, env) is not None) != want:
+            failures.append(f"the root's repository {what}: {'refused' if not want else 'accepted'}")
+
     sink = io.StringIO()
     for what, entries, want in [
         ("a public package that conforms", [(pathlib.Path("packages/good"), good)], 0),
@@ -242,8 +276,8 @@ def self_test() -> int:
             print(f"  - {f}", file=sys.stderr)
         return 1
     print(f"✓ check-npm-packages self-test: {len(cases)} manifests judged field by field, the root "
-          "repository's form, and the workspace verdict for a public, a failing, a private-only and "
-          "a string-private workspace")
+          "repository's form and its match with the workflow's, and the workspace verdict for a "
+          "public, a failing, a private-only and a string-private workspace")
     return 0
 
 
@@ -264,6 +298,11 @@ def main() -> int:
             file=sys.stderr,
         )
         return EXIT_CANNOT_EVALUATE
+    mismatch = workflow_mismatch(repository, os.environ)
+    if mismatch is not None:
+        print(f"check-npm-packages: {mismatch}. Every package is held to the root's, so none would "
+              "publish.", file=sys.stderr)
+        return 1
     return judge([(d, manifest(d)) for d in members()], repository, show=args.list)
 
 
