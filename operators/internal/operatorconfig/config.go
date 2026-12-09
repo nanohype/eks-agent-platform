@@ -5,10 +5,12 @@ Licensed under the Apache License, Version 2.0 (the "License");
 */
 
 // Package operatorconfig loads runtime configuration from SSM Parameter
-// Store at operator startup. The components that build the platform, in
-// terraform/components here and in landing-zone, publish their outputs to
-// /eks-agent-platform/<cluster-name>/<component>/<key>; this package fetches
-// them once and caches them in the Config struct.
+// Store. The components that build the platform, in terraform/components here
+// and in landing-zone, publish their outputs to
+// /eks-agent-platform/<cluster-name>/<component>/<key>. Load reads them all
+// once, at startup, into the Config struct. AMPEndpoint and BaselineGuardrail
+// read a key or two again while the operator runs, for the values that can
+// arrive or change after it started.
 package operatorconfig
 
 import (
@@ -243,7 +245,55 @@ func AMPEndpoint(ctx context.Context, ssmClient awsclients.SSM, clusterName, env
 	if clusterName == "" {
 		return "", fmt.Errorf("operatorconfig: cluster name is required")
 	}
-	name := clusterPrefix(clusterName) + ampEndpointKey
+	return readOptional(ctx, ssmClient, clusterPrefix(clusterName)+ampEndpointKey)
+}
+
+// baselineGuardrailKeys are the two keys BaselineGuardrail reads, decoded by
+// the same Config.assign arms Load's sweep goes through.
+var baselineGuardrailKeys = []string{"agent-iam/guardrail_id", "agent-iam/guardrail_version"}
+
+// BaselineGuardrail reads just the cluster's baseline guardrail: the id and
+// numbered version landing-zone's agent-iam publishes. The ModelGateway
+// reconciler reads them again through this on an interval, so a new guardrail
+// version, or a baseline published after the operator started, reaches the
+// gateways without a restart.
+//
+// Both keys come back from one GetParameters call, so the pair is read in one
+// request rather than two. landing-zone writes them as two parameters, so a
+// read that lands between its two writes can still pair one's new value with
+// the other's old one, until the next read.
+//
+// A key not published reads as empty, as it does in Load; what an empty or
+// partial answer means is the reconciler's to decide. Any other failure is an
+// error, and says nothing about the guardrail.
+func BaselineGuardrail(ctx context.Context, ssmClient awsclients.SSM, clusterName string) (id, version string, err error) {
+	if clusterName == "" {
+		return "", "", fmt.Errorf("operatorconfig: cluster name is required")
+	}
+	prefix := clusterPrefix(clusterName)
+	names := make([]string, len(baselineGuardrailKeys))
+	for i, key := range baselineGuardrailKeys {
+		names[i] = prefix + key
+	}
+	out, err := ssmClient.GetParameters(ctx, &ssm.GetParametersInput{
+		Names:          names,
+		WithDecryption: ptrBool(true),
+	})
+	if err != nil {
+		return "", "", fmt.Errorf("ssm GetParameters %s: %w", strings.Join(names, ", "), err)
+	}
+	cfg := &Config{}
+	for _, p := range out.Parameters {
+		if p.Name == nil || p.Value == nil {
+			continue
+		}
+		cfg.assign(strings.TrimPrefix(*p.Name, prefix), *p.Value)
+	}
+	return cfg.BaselineGuardrailID, cfg.BaselineGuardrailVersion, nil
+}
+
+// readOptional reads one parameter, answering "" for one that does not exist.
+func readOptional(ctx context.Context, ssmClient awsclients.SSM, name string) (string, error) {
 	out, err := ssmClient.GetParameter(ctx, &ssm.GetParameterInput{
 		Name:           &name,
 		WithDecryption: ptrBool(true),

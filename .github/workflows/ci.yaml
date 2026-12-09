@@ -1129,7 +1129,8 @@ jobs:
         run: pnpm changeset version
 
   operator:
-    # Keep this job name stable — it is a required status check on main.
+    # The merge gate needs this job by its id, and the merge gate is the check
+    # main requires: check-merge-gate.py fails a pull-request job its needs omit.
     name: go test (envtest)
     runs-on: ubuntu-latest
     env:
