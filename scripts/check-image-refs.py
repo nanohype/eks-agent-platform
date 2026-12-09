@@ -23,7 +23,9 @@ The references:
     on one line; or one `image:` value, a sequence item's first key included.
     A null, a templated value, an empty flow mapping and a block with no
     repository name no image. Any other image key stops the run, since this
-    reads lines, not YAML;
+    reads lines, not YAML, and so does a block's repository or tag that is not
+    a value on the key's own line: a block scalar, an anchor, an alias, a tag
+    or a flow collection;
   * every `image:` line in templates/ that a template action does not render;
   * the literal `image:` lines in the files/ trees the chart ships verbatim;
   * the image references compiled into the operator: any string naming
@@ -114,6 +116,15 @@ IMAGE_LINE = re.compile(r"""^\s*(?:-\s+)?image:[ \t]*("[^"\s]+"|'[^'\s]+'|[^\s"'
 # an anchor, an alias, a tag or a block scalar's indicator.
 NOT_A_REFERENCE = tuple("{[&*!|>")
 
+# What a value opening with each of those indicators is. A key's value read off
+# its line is the indicator and what follows it there, which for a block scalar
+# is `>-` with the text on the lines below, so a reader that finds one says what
+# it is rather than reading the indicator as the value.
+INDICATOR_KINDS = {
+    "|": "a block scalar", ">": "a block scalar", "&": "an anchor", "*": "an alias",
+    "!": "a tag", "{": "a flow collection", "[": "a flow collection",
+}
+
 # YAML's null, as a value naming no image.
 NULLS = ("null", "Null", "NULL", "~")
 
@@ -156,6 +167,31 @@ def unquote(value: str) -> str:
     return value
 
 
+class UnreadValue(ValueError):
+    """A key whose value is not one written on the key's own line. `offset` is
+    where the value starts, in the text the reader searched."""
+
+    def __init__(self, message: str, offset: int):
+        super().__init__(message)
+        self.offset = offset
+
+
+def read_value(raw: str, key: str, offset: int) -> str:
+    """A value as read off its key's line, unquoted. One that opens a block
+    scalar, an anchor, an alias, a tag or a flow collection raises UnreadValue
+    naming it: quoted, the same characters are a value; unquoted, they are YAML
+    this reads no value from."""
+    raw = raw.strip()
+    kind = INDICATOR_KINDS.get(raw[:1])
+    if kind:
+        raise UnreadValue(
+            f"{key} is {kind} ({raw}), not a value written on the key's own line, which is all this "
+            f"reads; write the {key} there, plain or quoted",
+            offset,
+        )
+    return unquote(raw)
+
+
 def scalar(text: str, key: str) -> str | None:
     """Top-level-ish scalar lookup. Deliberately not a YAML parse.
 
@@ -169,7 +205,7 @@ def scalar(text: str, key: str) -> str | None:
         text,
         re.M,
     )
-    return unquote(m.group(1)) if m else None
+    return read_value(m.group(1), key, m.start(1)) if m else None
 
 
 def line_of(text: str, offset: int) -> int:
@@ -197,7 +233,11 @@ def operator_image() -> OperatorImage:
     chart_yaml = (CHART / "Chart.yaml").read_text()
     values_yaml = (CHART / "values.yaml").read_text()
 
-    app_version = scalar(chart_yaml, "appVersion")
+    try:
+        app_version = scalar(chart_yaml, "appVersion")
+    except UnreadValue as exc:
+        print(f"charts/operator/Chart.yaml line {line_of(chart_yaml, exc.offset)}: {exc}", file=sys.stderr)
+        sys.exit(EXIT_CANNOT_EVALUATE)
     if not app_version:
         print("could not read appVersion from charts/operator/Chart.yaml", file=sys.stderr)
         sys.exit(EXIT_CANNOT_EVALUATE)
@@ -206,13 +246,19 @@ def operator_image() -> OperatorImage:
     if not block:
         print("could not find the top-level image: block in values.yaml", file=sys.stderr)
         sys.exit(EXIT_CANNOT_EVALUATE)
-    repo = scalar(block.group(1), "repository")
+    try:
+        repo = scalar(block.group(1), "repository")
+        tag = scalar(block.group(1), "tag") or ""
+    except UnreadValue as exc:
+        line = line_of(values_yaml, block.start(1) + exc.offset)
+        print(f"charts/operator/values.yaml line {line}: the operator image's {exc}", file=sys.stderr)
+        sys.exit(EXIT_CANNOT_EVALUATE)
     if not repo:
         print("could not read the operator image repository from values.yaml", file=sys.stderr)
         sys.exit(EXIT_CANNOT_EVALUATE)
     return OperatorImage(
         repository=repo,
-        tag=scalar(block.group(1), "tag") or "",
+        tag=tag,
         app_version=app_version,
         where=f"charts/operator/values.yaml:{line_of(values_yaml, block.start())}",
     )
@@ -270,7 +316,7 @@ def block_scalar(body: str, key: str) -> str | None:
     first = next((line for line in body.splitlines() if line.strip()), "")
     indent = first[: len(first) - len(first.lstrip())]
     m = re.search(rf"""^{re.escape(indent)}{re.escape(key)}:[ \t]*("[^"\n]*"|'[^'\n]*'|[^\n]*?)[ \t]*$""", body, re.M)
-    return unquote(m.group(1)) if m else None
+    return read_value(m.group(1), key, m.start(1)) if m else None
 
 
 def values_images(values_yaml: str) -> tuple[list[tuple[int, str]], list[str]]:
@@ -287,17 +333,24 @@ def values_images(values_yaml: str) -> tuple[list[tuple[int, str]], list[str]]:
     templated value, an empty flow mapping and a block with no repository name
     no image, and are left alone. Any other image key is reported: a block
     under a sequence item's key, a quoted key, an anchor, alias, tag or block
-    scalar, and a flow mapping that nests or spans lines.
+    scalar, and a flow mapping that nests or spans lines. So is a block whose
+    repository or tag is not a value on the key's own line, such as a block
+    scalar: read off the line, it is its indicator, `>-`, which is no image.
     """
     code = strip_comments(values_yaml, "yaml")
     refs: list[tuple[int, str]] = []
     read: set[int] = set()
+    unread: list[str] = []
     for m in IMAGE_BLOCK.finditer(code):
         line = line_of(code, m.end(1))
         read.add(line)
-        repo = block_scalar(m.group(2), "repository")
+        try:
+            repo = block_scalar(m.group(2), "repository")
+            tag = block_scalar(m.group(2), "tag") if repo else None
+        except UnreadValue as exc:
+            unread.append(f"line {line_of(code, m.start(2) + exc.offset)}: an image block's {exc}")
+            continue
         if repo:
-            tag = block_scalar(m.group(2), "tag")
             refs.append((line, f"{repo}:{tag}" if tag else repo))
     spanning: set[int] = set()
     for i, line in enumerate(code.splitlines(), 1):
@@ -318,7 +371,6 @@ def values_images(values_yaml: str) -> tuple[list[tuple[int, str]], list[str]]:
     for i, literal in literal_images(code):
         read.add(i)
         refs.append((i, literal))
-    unread: list[str] = []
     for m in IMAGE_KEY.finditer(code):
         i = line_of(code, m.start())
         if m.group(0).startswith("image") or i in read:
@@ -330,7 +382,7 @@ def values_images(values_yaml: str) -> tuple[list[tuple[int, str]], list[str]]:
                 f"line {i}: an image key this cannot read; write it as a block of repository and tag "
                 "under an indented image: key, a flow mapping of them on one line, or one value"
             )
-    return sorted(refs), unread
+    return sorted(refs), sorted(unread, key=lambda problem: int(problem.split(":")[0].split()[1]))
 
 
 def files_literals() -> list[tuple[str, str, set[str]]]:
@@ -517,6 +569,24 @@ def self_test() -> int:
     ]:
         expect(f"scalar({line!r})", scalar(line + "\n", "tag"), want)
 
+    def unread(read) -> str | None:
+        """The message a reader raises for a value it does not read, or None."""
+        try:
+            read()
+        except UnreadValue as exc:
+            return str(exc).split(",")[0]
+        return None
+
+    for text, want in [
+        ("tag: >-\n  1.0\n", "tag is a block scalar (>-)"),
+        ("tag: |\n  1.0\n", "tag is a block scalar (|)"),
+        ("tag: &t 1.0\n", "tag is an anchor (&t 1.0)"),
+        ("tag: *t\n", "tag is an alias (*t)"),
+        ("tag: !!str 1.0\n", "tag is a tag (!!str 1.0)"),
+        ('tag: ">-"\n', None),
+    ]:
+        expect(f"scalar({text!r}) refused", unread(lambda: scalar(text, "tag")), want)
+
     for line, want in [
         ("        image: ghcr.io/o/r:1.0", "ghcr.io/o/r:1.0"),
         ("        image: 'ghcr.io/o/r:latest'", "ghcr.io/o/r:latest"),
@@ -577,6 +647,37 @@ def self_test() -> int:
         ),
         ([(5, "ghcr.io/o/eval:0.1.3"), (9, "docker.io/o/ship"), (12, "ghcr.io/o/help:2.0"),
           (14, "quay.io/o/item"), (21, "public.ecr.aws/o/plain:3.1")], []),
+    )
+    expect(
+        "a block whose repository or tag is not a value on its line is reported at that line, "
+        "naming what it is, and not read as the indicator: a block scalar, with a tag and without, "
+        "and an alias",
+        values_images(
+            "evalRuntime:\n"
+            "  image:\n"
+            "    repository: >-\n"
+            "      ghcr.io/o/eval\n"
+            "    tag: \"0.1.3\"\n"
+            "  sidecar:\n"
+            "    image:\n"
+            "      repository: |\n"
+            "        docker.io/o/ship\n"
+            "  helper:\n"
+            "    image:\n"
+            "      repository: ghcr.io/o/help\n"
+            "      tag: *pinned\n"
+            "  quoted:\n"
+            "    image:\n"
+            "      repository: \">-not-an-indicator\"\n"
+        ),
+        ([(15, ">-not-an-indicator")], [
+            "line 3: an image block's repository is a block scalar (>-), not a value written on the key's "
+            "own line, which is all this reads; write the repository there, plain or quoted",
+            "line 8: an image block's repository is a block scalar (|), not a value written on the key's "
+            "own line, which is all this reads; write the repository there, plain or quoted",
+            "line 13: an image block's tag is an alias (*pinned), not a value written on the key's own "
+            "line, which is all this reads; write the tag there, plain or quoted",
+        ]),
     )
     expect(
         "a flow mapping that spans lines is reported, not passed over",
@@ -671,8 +772,10 @@ def self_test() -> int:
         return 1
     print("✓ check-image-refs self-test: references split, YAML scalars and image lines read in "
           "every quoting and as sequence items, values.yaml blocks read through comments and blank "
-          "lines at their own level and flow mappings on one line, every other image key below "
-          "the top level reported, rendered and non-reference values left alone, Go references in either string form told from "
+          "lines at their own level and flow mappings on one line, a block scalar, anchor, alias or "
+          "tag where a value belongs reported rather than read as its indicator, every other image "
+          "key below the top level reported, rendered and non-reference values left alone, Go "
+          "references in either string form told from "
           "annotation keys, replaces scoped to their pipeline, and each release rule decided on "
           "fixed input")
     return 0
