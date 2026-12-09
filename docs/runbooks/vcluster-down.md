@@ -55,9 +55,10 @@ Once the vcluster control plane is healthy and the tenant SA has re-synced to th
 
 ## Teardown held
 
-A deleted vcluster-tier `Platform` that stays, its finalizer held, is waiting on one of
-the teardown's two gates (ADR 0008, Teardown). The operator retries every 10 seconds
-and logs which gate held it:
+A deleted vcluster-tier `Platform` that stays, its finalizer held, is most often waiting
+on one of the teardown's two gates (ADR 0008, Teardown). The operator retries every 10
+seconds and logs `vcluster cleanup incomplete; will retry` with the step or gate that
+held it. The gates read:
 
 - `host objects labelled vcluster.loft.sh/managed-by=vcluster still present in <ns>`:
   what the syncer created on the host has not gone yet.
@@ -66,7 +67,7 @@ and logs which gate held it:
 
 ```bash
 kubectl -n eks-agent-platform logs -l app.kubernetes.io/name=operator --tail=500 \
-  | grep "vcluster teardown in progress"
+  | grep "vcluster cleanup incomplete"
 # What lingers on the host
 kubectl -n "$NS" get all,serviceaccount,secret,configmap -l vcluster.loft.sh/managed-by=vcluster
 # The Application: deleting, held by Argo CD's finalizer, and Argo CD's reason
