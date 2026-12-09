@@ -96,7 +96,7 @@ A Platform's eval runs hold a separate identity, not `tenant-runtime`, and `stat
    - Namespace `tenants-<platform>` (with `pod-security.kubernetes.io/enforce: restricted` label)
    - `ResourceQuota` + `LimitRange` defaults
    - Default-deny `NetworkPolicy` plus egress allow-list (DNS, the model gateway, OTel collector)
-   - ArgoCD `AppProject` scoped to the tenant namespace
+   - ArgoCD `AppProject` scoped to the tenant namespace, denying the gateway's kinds and the Cilium kinds to the tenant's Applications
    - `tenant-runtime` ServiceAccount, the one the app chart and the operator-built pods run under
    - IAM role `<cluster>-<platform>-tenant` bound to the `tenant-runtime` SA via an EKS Pod Identity association; attaches baseline Bedrock policy + everything in `spec.identity.extraPolicyArns`, and reconciles a `bedrock-model-scoping` inline policy that limits Bedrock invoke to the ARNs `spec.identity.allowedModelFamilies` / `allowedModels` expand to (both unset = all model invoke denied)
 4. Status reaches `Ready`; the app's ApplicationSet entry can start syncing.

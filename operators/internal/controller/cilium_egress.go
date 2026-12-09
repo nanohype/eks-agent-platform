@@ -290,9 +290,10 @@ func tenantEgressCiliumRules(datastorePorts []int, datastoreFQDNs []string) []in
 // because network policies are additive. Selecting only the Envoy pods gives the
 // gateway outbound TLS while leaving every application pod without it — so the
 // gateway is the *only* path to a model, enforced by the network rather than by
-// asking applications to use it. Adding this rule to the shared tenant list
-// instead would hand every pod a direct route to Bedrock and reduce the gateway
-// to a convention.
+// asking applications to use it, as long as no application pod wears the proxy
+// labels (see ensureGatewayEgressPolicy). Adding this rule to the shared tenant
+// list instead would hand every pod a direct route to Bedrock and reduce the
+// gateway to a convention.
 //
 // Scoped to 443 rather than a Bedrock FQDN: with the model plane on PrivateLink
 // the endpoint resolves to an in-VPC address, and FQDN matching would depend on
@@ -330,7 +331,9 @@ func gatewayEgressCiliumRules() []interface{} {
 
 // ensureGatewayCiliumEgress emits the gateway's outbound-TLS CiliumNetworkPolicy
 // on cilium clusters. No-op elsewhere, where the portable NetworkPolicy in
-// ensureGatewayEgressPolicy carries the same rule.
+// ensureGatewayEgressPolicy carries the same rule. Its endpointSelector is the
+// same three proxy labels, so it relies on the same admission policy that
+// ensureGatewayEgressPolicy describes.
 func (r *PlatformReconciler) ensureGatewayCiliumEgress(ctx context.Context, p *platformv1alpha1.Platform) error {
 	if r.NetworkEngine != NetworkEngineCilium {
 		return nil

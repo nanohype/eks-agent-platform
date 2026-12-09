@@ -139,7 +139,9 @@ Six threat categories, evaluated per architecture component.
 | Tenant's Application binds itself `edit` or `admin` → writes past the AppProject               | **E**oP     | The AppProject admits `Role` and `RoleBinding`, and Argo CD's controller holds every verb, so a sync could write any binding in the namespace. Each Platform's AppProject names a sync ServiceAccount for every destination it allows (`destinationServiceAccounts`), which the operator writes and binds to `eks-agent-platform-tenant-sync`, or on the vcluster tier to `eks-agent-platform-tenant-sync-vcluster`, which adds the vcluster syncer's host rights. Once Argo CD's sync impersonation is on, Kubernetes' escalation check holds every Role and RoleBinding a sync writes within those grants. Inside a vcluster a sync holds that vcluster's cluster-admin, as it does through the vcluster's kubeconfig. Until landing-zone turns impersonation on, a sync holds Argo CD's own rights (Planned hardening below). |
 | Tenant crafts a malicious `Platform` spec that triggers operator panic / unbounded reconcile   | **D**oS     | CEL rules (`x-kubernetes-validations`) reject malformed specs at admission. Reconciler has explicit error budgets via controller-runtime's backoff. CRD schema enforces enum + min/max constraints. |
 | Tenant adds a label that matches the operator's NetworkPolicy selector → pivot inbound traffic | **E**oP     | Operator NetworkPolicy accepts ingress only on the metrics port, from the namespaces and pod labels `networkPolicy.metricsScrapers` names (by default the `monitoring` namespace). The chart's values set it, not a tenant, so no tenant namespace is admitted unless the platform names one.                                                               |
+| Tenant pod wears Envoy Gateway's proxy labels → takes the gateway's TCP 443 to any address     | **E**oP     | `gateway-egress` and its Cilium twin select the gateway's Envoy pods by Envoy Gateway's three labels and allow them TCP 443 to any address, the one route to a model. A pod a tenant ships wearing the same labels would reach Bedrock with the tenant's role, past the gateway's guardrail, attribution and rate limits. The selector relies on an admission policy holding those labels to Envoy Gateway's own chain, on create and on update, in an object's labels and in its pod template: in a tenant namespace, a Deployment carrying them only from Envoy Gateway's ServiceAccount, a ReplicaSet only from the deployment controller, and a Pod only from the ReplicaSet controller (Planned hardening below). |
 | Tenant CR triggers an SSRF in a reconciler (e.g. fetching an unvalidated URL)                  | **E**oP / I | Reconcilers do not fetch external URLs at reconcile time. Eval reports and pricing data are fetched only by explicitly-named bucket/path; new reconcilers must hold this line.                      |
+| Tenant ships a `CiliumNetworkPolicy` or an egress `NetworkPolicy` → widens its boundary        | **E**oP / T | The operator's policies select every pod, and a tenant's policy is evaluated with them: an allow rule to every egress destination lets a model call skip the tenant's gateway, and with it the guardrail and attribution, and lifts the sandbox pods' exclusion of the instance metadata endpoint; a Cilium deny rule narrows them, and could cut a workload's telemetry off. The Platform's `AppProject` denies the whole `cilium.io` group beside the gateway groups (`tenantDeniedNamespacedKinds`), so no tenant Application creates a Cilium kind, whichever destination it syncs to. A `NetworkPolicy` stays creatable, since the tenant chart ships its own for the ingress its application serves. One that declares egress, and any write made directly through the API, is for admission control to refuse (Planned hardening below). |
 
 ### External attacks platform
 
@@ -207,6 +209,7 @@ Planned hardening:
       (`docs/runbooks/deploy-end-to-end.md`, B2b)
 - [ ] A component tag published through `release.yaml`, so GHCR holds each image as a Sigstore bundle signature and SPDX attestation on its digest
 - [ ] eks-gitops `verify-images` ImageValidatingPolicy on the Kyverno 3.9.2 chart, landing together with the bundle-format signing in `release.yaml`: release-workflow signer and SPDX attestation required, Deny on staging and production, Audit on development
+- [ ] An eks-gitops admission policy refusing, in a tenant namespace, a `NetworkPolicy` that declares egress and any `CiliumNetworkPolicy`, from any identity but the operator's, so a write made directly through the API is held as an Application's is
 - [ ] Drop from agent-iam the actions no interface in `operators/internal/awsclients/` declares —
       `iam:UntagRole`, `iam:UpdateRole` and `eks:UpdatePodIdentityAssociation` — which takes away
       the operator's path to lifting a suspension
@@ -215,6 +218,11 @@ Planned hardening:
       `tenant-key-access` naming a key other than the Platform's own, and any `UntagRole`
 - [ ] An explicit key policy on each tenant-substrate key that admits only that tenant's role, so
       an inline policy on another tenant's role cannot reach it (attack 3, the widening route)
+- [ ] An eks-gitops admission policy holding Envoy Gateway's proxy labels to its own chain in a
+      tenant namespace, on create and on update, in an object's labels and in its pod template:
+      a Deployment carrying them only from Envoy Gateway's ServiceAccount, a ReplicaSet only from
+      the deployment controller, a Pod only from the ReplicaSet controller, so `gateway-egress`
+      selects the gateway's pods alone
 
 ## Consequences
 
