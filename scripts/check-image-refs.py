@@ -17,8 +17,10 @@ the other end of the reference exists.
 The references:
   * the operator's own (repository + tag, falling back to appVersion the way
     the template does);
-  * every image in values.yaml, as a block of repository and tag or as one
-    `image:` value, a sequence item's first key included;
+  * every image in values.yaml: a block of repository and tag, its header
+    line bare or carrying a comment; a flow mapping of them held on one line;
+    or one `image:` value, a sequence item's first key included. A flow
+    mapping that spans lines stops the run, since this reads lines, not YAML;
   * every `image:` line in templates/ that a template action does not render;
   * the literal `image:` lines in the files/ trees the chart ships verbatim;
   * the image references compiled into the operator: any string naming
@@ -108,6 +110,15 @@ IMAGE_LINE = re.compile(r"""^\s*(?:-\s+)?image:[ \t]*("[^"\s]+"|'[^'\s]+'|[^\s"'
 # an anchor, an alias, a tag or a block scalar's indicator.
 NOT_A_REFERENCE = tuple("{[&*!|>")
 
+# A values.yaml image block: an `image:` header, bare or carrying a comment, and
+# the lines indented under it.
+IMAGE_BLOCK = re.compile(r"^([ \t]+)image:[ \t]*(?:#[^\n]*)?\n((?:\1[ \t]+.*\n)+)", re.M)
+
+# An `image:` line whose value is a flow mapping held on the line, and one that
+# opens a flow mapping and does not close it there.
+FLOW_IMAGE = re.compile(r"^\s*(?:-\s+)?image:[ \t]*\{(?P<body>[^{}]*)\}[ \t]*(?:#.*)?$")
+OPEN_FLOW_IMAGE = re.compile(r"^\s*(?:-\s+)?image:[ \t]*\{[^}]*$")
+
 # How long one registry lookup may take. A lookup that does not finish decided
 # nothing about the reference, so the run stops as unable to evaluate.
 REGISTRY_TIMEOUT_SECONDS = 120
@@ -176,7 +187,7 @@ def operator_image() -> OperatorImage:
         print("could not read appVersion from charts/operator/Chart.yaml", file=sys.stderr)
         sys.exit(EXIT_CANNOT_EVALUATE)
 
-    block = re.search(r"^image:\n((?:\s+.*\n)+)", values_yaml, re.M)
+    block = re.search(r"^image:[ \t]*(?:#[^\n]*)?\n((?:\s+.*\n)+)", values_yaml, re.M)
     if not block:
         print("could not find the top-level image: block in values.yaml", file=sys.stderr)
         sys.exit(EXIT_CANNOT_EVALUATE)
@@ -228,6 +239,48 @@ def literal_images(text: str) -> list[tuple[int, str]]:
     return out
 
 
+def flow_mapping(body: str) -> dict[str, str]:
+    """The keys and values of a flow mapping's body, unquoted."""
+    out: dict[str, str] = {}
+    for pair in body.split(","):
+        key, sep, value = pair.partition(":")
+        if sep:
+            out[unquote(key)] = unquote(value)
+    return out
+
+
+def values_images(values_yaml: str) -> tuple[list[tuple[int, str]], list[str]]:
+    """(line, ref) for each image a values file names below its top level, and
+    the lines this cannot read.
+
+    A block with a repository and no tag still renders a reference, one that
+    names no release, so it is collected rather than passed over. A flow
+    mapping that spans lines is not read: it is reported, so the run stops
+    rather than passing an image it never saw.
+    """
+    refs: list[tuple[int, str]] = []
+    unread: list[str] = []
+    for m in IMAGE_BLOCK.finditer(values_yaml):
+        nested = m.group(2)
+        nrepo = scalar(nested, "repository")
+        ntag = scalar(nested, "tag")
+        if nrepo:
+            refs.append((line_of(values_yaml, m.end(1)), f"{nrepo}:{ntag}" if ntag else nrepo))
+    for i, line in enumerate(values_yaml.splitlines(), 1):
+        flow = FLOW_IMAGE.match(line)
+        if flow:
+            fields = flow_mapping(flow.group("body"))
+            if fields.get("repository"):
+                tag = fields.get("tag", "")
+                refs.append((i, f"{fields['repository']}:{tag}" if tag else fields["repository"]))
+        elif OPEN_FLOW_IMAGE.match(line):
+            unread.append(f"line {i}: an image: flow mapping that spans lines; hold it on one line, or write a block")
+    # An image written as one value rather than a block: `image: <ref>`, at any
+    # depth. A block's own `image:` line holds no value, so it is not read twice.
+    refs.extend(literal_images(values_yaml))
+    return sorted(refs), unread
+
+
 def files_literals() -> list[tuple[str, str, set[str]]]:
     """(where, literal, the strings the chart replaces in that file) for each
     `image:` line in the files/ trees the chart ships verbatim."""
@@ -255,21 +308,15 @@ def chart_images() -> list[tuple[str, str]]:
     op = operator_image()
     refs.append((op.where, f"{op.repository}:{op.tag or op.app_version}"))
 
-    # Nested image blocks — evalRuntime today, anything added later for free.
-    # A block with a repository and no tag still renders a reference, one that
-    # names no release, so it is collected rather than passed over.
-    for m in re.finditer(r"^(\s+)image:\n((?:\1\s+.*\n)+)", values_yaml, re.M):
-        nested = m.group(2)
-        nrepo = scalar(nested, "repository")
-        ntag = scalar(nested, "tag")
-        if nrepo:
-            where = f"charts/operator/values.yaml:{line_of(values_yaml, m.end(1))}"
-            refs.append((where, f"{nrepo}:{ntag}" if ntag else nrepo))
-
-    # An image written as one value rather than a block: `image: <ref>`, at any
-    # depth. A block's own `image:` line holds no value, so it is not read twice.
-    for i, literal in literal_images(values_yaml):
-        refs.append((f"charts/operator/values.yaml:{i}", literal))
+    # Every other image values.yaml names: the nested blocks (evalRuntime today,
+    # anything added later for free), the flow mappings and the plain values.
+    nested, unread = values_images(values_yaml)
+    if unread:
+        for problem in unread:
+            print(f"charts/operator/values.yaml {problem}", file=sys.stderr)
+        sys.exit(EXIT_CANNOT_EVALUATE)
+    for i, ref in nested:
+        refs.append((f"charts/operator/values.yaml:{i}", ref))
 
     # An image written straight into a template. The operator's own
     # `image: {{ include "operator.image" . }}` renders from values.yaml and is
@@ -449,6 +496,42 @@ def self_test() -> int:
         [(4, "public.ecr.aws/o/side:2.0"), (8, "busybox:1.36"), (9, "quay.io/o/item:3.1")],
     )
 
+    expect(
+        "values.yaml images: blocks with a bare or a commented header, flow mappings held on a "
+        "line, and plain values; the top level, empty flow mappings and blocks with no repository "
+        "left alone",
+        values_images(
+            "image:\n"
+            "  repository: ghcr.io/o/op\n"
+            "\n"
+            "evalRuntime:\n"
+            "  image:\n"
+            "    repository: ghcr.io/o/eval\n"
+            "    tag: \"0.1.3\"\n"
+            "  sidecar:\n"
+            "    image:  # the log shipper\n"
+            "      repository: docker.io/o/ship\n"
+            "  helper:\n"
+            "    image: {repository: ghcr.io/o/help, tag: '2.0'}  # pinned\n"
+            "  extras:\n"
+            "    - image: {repository: \"quay.io/o/item\"}\n"
+            "  none:\n"
+            "    image: {}\n"
+            "  bare:\n"
+            "    image:\n"
+            "      pullPolicy: Always\n"
+            "  plain:\n"
+            "    image: public.ecr.aws/o/plain:3.1\n"
+        ),
+        ([(5, "ghcr.io/o/eval:0.1.3"), (9, "docker.io/o/ship"), (12, "ghcr.io/o/help:2.0"),
+          (14, "quay.io/o/item"), (21, "public.ecr.aws/o/plain:3.1")], []),
+    )
+    expect(
+        "a flow mapping that spans lines is reported, not passed over",
+        values_images("helper:\n  image: {repository: ghcr.io/o/help,\n    tag: '2.0'}\n")[1],
+        ["line 2: an image: flow mapping that spans lines; hold it on one line, or write a block"],
+    )
+
     for literal, want in [
         ('"ghcr.io/o/r"', "ghcr.io/o/r"),
         ('"ghcr.io/o/r:1.0"', "ghcr.io/o/r:1.0"),
@@ -492,9 +575,11 @@ def self_test() -> int:
             print(f"  - {f}", file=sys.stderr)
         return 1
     print("✓ check-image-refs self-test: references split, YAML scalars and image lines read in "
-          "every quoting and as sequence items, rendered and non-reference values left alone, Go "
-          "references in either string form told from annotation keys, "
-          "replaces scoped to their pipeline, and each release rule decided on fixed input")
+          "every quoting and as sequence items, values.yaml blocks read under a commented header "
+          "and flow mappings on one line, one spanning lines reported, rendered and "
+          "non-reference values left alone, Go references in either string form told from "
+          "annotation keys, replaces scoped to their pipeline, and each release rule decided on "
+          "fixed input")
     return 0
 
 

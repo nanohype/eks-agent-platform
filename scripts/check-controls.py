@@ -746,6 +746,29 @@ CONTROLS = [
     ),
     Control(
         gate="check-image-refs.py",
+        path="charts/operator/values.yaml",
+        before="image:\n  repository: ghcr.io/nanohype/eks-agent-platform/operator\n",
+        after="sidecar:\n  image: {repository: docker.io/library/zzsynthetic-untagged}\n\n"
+        "image:\n  repository: ghcr.io/nanohype/eks-agent-platform/operator\n",
+        args=["--offline"],
+        catches="an image written in values.yaml as a flow mapping of repository and tag on one "
+        "line. The plain-value reader leaves a flow collection alone and the block reader wants a "
+        "block, so the flow reader is what brings it to the release rules",
+        expect_output="docker.io/library/zzsynthetic-untagged names no release",
+    ),
+    Control(
+        gate="check-image-refs.py",
+        path="charts/operator/values.yaml",
+        before="image:\n  repository: ghcr.io/nanohype/eks-agent-platform/operator\n",
+        after="sidecar:\n  image:  # zzsynthetic\n    repository: docker.io/library/zzsynthetic-untagged\n\n"
+        "image:\n  repository: ghcr.io/nanohype/eks-agent-platform/operator\n",
+        args=["--offline"],
+        catches="an image block in values.yaml whose header line carries a comment. A reader that "
+        "wants the header to end at its colon passes over the block, and the image with it",
+        expect_output="docker.io/library/zzsynthetic-untagged names no release",
+    ),
+    Control(
+        gate="check-image-refs.py",
         path="charts/operator/templates/deployment.yaml",
         before='          image: {{ include "operator.image" . }}\n',
         after='          image: {{ include "operator.image" . }}\n'
@@ -880,6 +903,19 @@ CONTROLS = [
         "not supply — the chart and the binary are versioned separately, so this is exactly the "
         "drift that leaves every other gate green",
         expect_output='model-route-api',
+    ),
+    Control(
+        gate="check-ssm-contract.py",
+        path="operators/internal/controller/platform_datastore_policy.go",
+        before="func (r *PlatformReconciler) readSSMParameter(",
+        after="func (r *PlatformReconciler) zzSyntheticSSMRead(ctx context.Context) {\n"
+        "\t_, _ = r.SSM.GetParameter(ctx, &ssm.GetParameterInput{Name: aws.String(\"/eks-agent-platform/zz\")})\n"
+        "}\n\n"
+        "func (r *PlatformReconciler) readSSMParameter(",
+        catches="an SSM read built inline, in a function that neither the Config.assign arms nor "
+        "the *ParamPath builders account for. Its key never reaches the list landing-zone checks, "
+        "so it can go unpublished with every check green",
+        expect_output="zzSyntheticSSMRead calls GetParameter",
     ),
     Control(
         gate="check-ssm-contract.py",

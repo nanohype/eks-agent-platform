@@ -80,10 +80,12 @@ Terraform `data "aws_ssm_parameter"` blocks, as before, and the operator's
 specific-path reads. The latter are found by convention: a function whose name
 ends in ParamPath returns an SSM parameter name, and there are three
 (sesDomainParamPath, masterSecretParamPath, tenantKeyParamPath). The convention
-is what makes them findable — a specific-path read built inline, without going
-through such a function, is invisible to this check in exactly the way an
-unmarked human consumer is. That is a limit worth knowing rather than a claim
-this check does not make.
+is what makes them findable: a specific-path read built inline, without going
+through such a function or a Config.assign arm, would be invisible here in
+exactly the way an unmarked human consumer is. So every SSM read in the
+operator's code has to sit in a function KNOWN_READERS names, with how the keys
+it reads reach this check. A read anywhere else fails the run, and so does an
+entry whose function no longer reads SSM.
 
 The operator's GetParametersByPath sweep is not a consumed path. It reads a
 subtree and ignores what it does not recognise, so it names nothing.
@@ -140,6 +142,65 @@ REPO = Path(__file__).resolve().parent.parent
 COMPONENTS = REPO / "terraform" / "components"
 OPERATORS = REPO / "operators"
 OPERATOR_CONFIG = OPERATORS / "internal" / "operatorconfig" / "config.go"
+
+# Every function in the operator that calls SSM to read, and how the keys it
+# reads reach this check. The keys are found only through the Config.assign arms
+# and the *ParamPath builders, so a read outside these functions is a key the
+# list landing-zone checks never holds.
+KNOWN_READERS: dict[tuple[str, str], str] = {
+    ("operators/internal/operatorconfig/config.go", "Load"):
+        "the sweep of the cluster's prefix; the keys it keeps are Config.assign arms",
+    ("operators/internal/operatorconfig/config.go", "BaselineGuardrail"):
+        "baselineGuardrailKeys, decoded by the same Config.assign arms",
+    ("operators/internal/operatorconfig/config.go", "readOptional"):
+        "the one key its caller names: AMPEndpoint's ampEndpointKey, a Config.assign arm",
+    ("operators/internal/controller/platform_datastore_policy.go", "readSSMParameter"):
+        "the paths its callers build with the *ParamPath builders",
+}
+
+# A call that reads SSM parameters, and a top-level function's declaration, its
+# receiver if it has one, and its name.
+SSM_READ_CALL = re.compile(
+    r"\.(?P<call>GetParameter|GetParameters|GetParametersByPath|GetParameterHistory)\("
+    r"|\b(?P<paginator>NewGetParametersByPathPaginator|NewGetParameterHistoryPaginator)\("
+)
+GO_FUNC = re.compile(r"^func\s+(?:\([^)]*\)\s*)?(?P<name>\w+)", re.M)
+
+
+def ssm_read_sites() -> list[tuple[str, str, int, str]]:
+    """(file, enclosing function, line, call) for every SSM read in the operator's code.
+
+    Read as code: a commented-out call reads nothing. A call outside any
+    function names "" as its function, which no reader matches.
+    """
+    sites: list[tuple[str, str, int, str]] = []
+    for path in sorted(OPERATORS.rglob("*.go")):
+        if path.name.endswith("_test.go"):
+            continue
+        src = strip_comments(path.read_text(), "go")
+        funcs = [(m.start(), m.group("name")) for m in GO_FUNC.finditer(src)]
+        for m in SSM_READ_CALL.finditer(src):
+            enclosing = [name for start, name in funcs if start < m.start()]
+            sites.append((
+                str(path.relative_to(REPO)),
+                enclosing[-1] if enclosing else "",
+                src.count("\n", 0, m.start()) + 1,
+                m.group("call") or m.group("paginator"),
+            ))
+    return sites
+
+
+def reader_problems(sites: list[tuple[str, str, int, str]]) -> tuple[list[str], list[str]]:
+    """(reads outside a known reader, known readers that no longer read)."""
+    unknown = [
+        f"{file}:{line}  {fn or '(outside any function)'} calls {call}"
+        for file, fn, line, call in sites
+        if (file, fn) not in KNOWN_READERS
+    ]
+    reading = {(file, fn) for file, fn, _, _ in sites}
+    stale = [f"{file}  {fn}" for file, fn in KNOWN_READERS if (file, fn) not in reading]
+    return unknown, stale
+
 
 # The subtree the operator sweeps. A parameter under it is a candidate for rule
 # (2); anything else — /eks-agent-platform/org/... — is not, because the sweep is
@@ -650,6 +711,37 @@ def main(args: argparse.Namespace) -> int:
     keys = operator_keys()
     live = live_fields()
     consumed_paths = collect_consumed()
+
+    # Every SSM read sits in a function this gate knows, so no key is read past
+    # the conventions it finds keys by.
+    sites = ssm_read_sites()
+    if not sites:
+        print(
+            "ERROR: found no SSM read under operators/; the call pattern this check "
+            "looks for is not matching, and every read would look accounted for",
+            file=sys.stderr,
+        )
+        sys.exit(EXIT_CANNOT_EVALUATE)
+    unknown, stale = reader_problems(sites)
+    if unknown or stale:
+        out = sys.stderr if emit else sys.stdout
+        if unknown:
+            print("These SSM reads are in functions this gate does not know as readers:", file=out)
+            print(file=out)
+            for site in unknown:
+                print(f"  {site}", file=out)
+            print(file=out)
+            print("This gate finds the keys the operator reads through the Config.assign arms and", file=out)
+            print("the *ParamPath builders, and the list landing-zone checks is made from those. A", file=out)
+            print("key read anywhere else can go unpublished with every check green. Read it", file=out)
+            print("through one of the two, then add the function to KNOWN_READERS with how its", file=out)
+            print("keys reach this check.", file=out)
+        if stale:
+            print("KNOWN_READERS names functions that no longer read SSM; delete their entries:", file=out)
+            print(file=out)
+            for entry in stale:
+                print(f"  {entry}", file=out)
+        return 1
 
     # A Terraform read of a key no component here writes, with no claim naming
     # who does. It is the same broken contract the builders below are held to,
