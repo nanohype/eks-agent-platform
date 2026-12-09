@@ -233,7 +233,12 @@ type ModelGatewayStatus struct {
 	// routes then could sign a request for Bedrock. A Ready gateway is
 	// re-checked every two minutes and returns to Provisioning when the Gateway
 	// stops being Programmed or a Ready Envoy pod without a ready extproc
-	// appears.
+	// appears. Failed means the API server refused one of the gateway's
+	// resources as rendered, for a field its CRD does not define or a value its
+	// schema does not admit, so the Envoy Gateway, Envoy AI Gateway or Gateway
+	// API installed is not the version the operator renders for;
+	// RoutesReconciled names the resource and the refusal. A Failed gateway is
+	// retried, and moves on once the API server takes every resource.
 	// +optional
 	Phase string `json:"phase,omitempty"`
 
@@ -259,7 +264,9 @@ type ModelGatewayStatus struct {
 	//	RoutesReconciled                  the routes were emitted (False while
 	//	                                  waiting on the Platform, its gateway
 	//	                                  identity binding or the Gateway-API
-	//	                                  CRDs)
+	//	                                  CRDs; False/ResourceRefused names a
+	//	                                  resource the API server refused, and
+	//	                                  why)
 	//	DataPlaneProgrammed               whether Envoy Gateway reports the
 	//	                                  rendered Gateway Programmed, its Envoy
 	//	                                  Service addressed and Deployment
@@ -278,7 +285,9 @@ type ModelGatewayStatus struct {
 	//	                                  cannot sign a request yet, Unknown/
 	//	                                  EnvoyPodsUnreadable means the Envoy pods
 	//	                                  could not be read, Unknown/NotRendered
-	//	                                  means no Gateway was applied
+	//	                                  means no Gateway was applied, and
+	//	                                  Unknown/ResourceRefused means the pass
+	//	                                  stopped at a refused resource
 	//	GuardrailUnenforced               whether any route is served without a
 	//	                                  guardrail on every call: an imported
 	//	                                  route, an embeddings route, a route no
@@ -290,9 +299,11 @@ type ModelGatewayStatus struct {
 	// The last is three-valued, and the three are three different sentences.
 	// True names the routes and why each is unguarded. False says the routes
 	// were walked and none of them is. Unknown says the walk did not happen —
-	// which is every pass that returns before the routes are reached — so a
-	// reader deciding whether to point sensitive traffic at a route must treat
-	// Unknown as an unanswered question rather than as an absence of findings.
+	// which is every pass that returns before the routes are reached — or, as
+	// Unknown/ResourceRefused, that the API server refused a resource the walk
+	// rendered, so what the data plane serves is not what was walked. A reader
+	// deciding whether to point sensitive traffic at a route must treat Unknown
+	// as an unanswered question rather than as an absence of findings.
 	// +optional
 	// +listType=map
 	// +listMapKey=type

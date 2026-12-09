@@ -8,6 +8,15 @@ ENVTEST ?= go tool setup-envtest
 CRD_REF_DOCS ?= go tool crd-ref-docs
 ENVTEST_K8S_VERSION ?= 1.37
 
+# The data plane the ModelGateway reconciler renders for, whose CRDs the
+# gatewaycontract suite installs. Envoy AI Gateway v1.3.0 builds on Envoy
+# Gateway v1.10.0, whose chart installs Gateway API v1.6.1. Gateway API's
+# standard channel is taken: every channel serves its fields.
+AI_GATEWAY_VERSION ?= v1.3.0
+ENVOY_GATEWAY_VERSION ?= v1.10.0
+GATEWAY_API_VERSION ?= v1.6.1
+GATEWAY_CRDS := test/gatewaycontract/testdata/crds
+
 .PHONY: help
 help:
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "\033[36m%-25s\033[0m %s\n", $$1, $$2}'
@@ -55,6 +64,24 @@ test: generate fmt vet ## Unit + conformance tests with envtest (merged coverage
 .PHONY: coverage-check
 coverage-check: test ## Enforce per-package + security-critical coverage floors
 	go run ./hack/coverage-check cover.out
+
+.PHONY: gateway-crds
+# Each file is copied unchanged out of its module, which the go command checks
+# against the checksum database as it downloads. CI runs this and fails on any
+# difference, so a vendored CRD cannot be edited to let a rendered field pass.
+gateway-crds: ## Copy the data-plane CRDs the gatewaycontract suite installs out of their modules
+	go mod download github.com/envoyproxy/ai-gateway@$(AI_GATEWAY_VERSION) \
+	  github.com/envoyproxy/gateway@$(ENVOY_GATEWAY_VERSION) sigs.k8s.io/gateway-api@$(GATEWAY_API_VERSION)
+	mkdir -p $(GATEWAY_CRDS)
+	@set -euo pipefail; mods="$$(go env GOMODCACHE)"; \
+	  aig="$$mods/github.com/envoyproxy/ai-gateway@$(AI_GATEWAY_VERSION)/manifests/charts/ai-gateway-crds-helm/templates"; \
+	  eg="$$mods/github.com/envoyproxy/gateway@$(ENVOY_GATEWAY_VERSION)/charts/gateway-helm/charts/crds/crds/generated"; \
+	  gapi="$$mods/sigs.k8s.io/gateway-api@$(GATEWAY_API_VERSION)/config/crd/standard"; \
+	  cp "$$aig"/aigateway.envoyproxy.io_{aigatewayroutes,aiservicebackends,backendsecuritypolicies}.yaml \
+	     "$$eg"/gateway.envoyproxy.io_{envoyproxies,clienttrafficpolicies,backends,backendtrafficpolicies}.yaml \
+	     "$$gapi"/gateway.networking.k8s.io_{gateways,backendtlspolicies}.yaml \
+	     $(GATEWAY_CRDS)/; \
+	  chmod 0644 $(GATEWAY_CRDS)/*.yaml
 
 .PHONY: test-conformance
 test-conformance: generate ## Just the conformance suite (no race detector, fast feedback)

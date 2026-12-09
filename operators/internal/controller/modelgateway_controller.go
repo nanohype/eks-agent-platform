@@ -103,10 +103,12 @@ func (r *ModelGatewayReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	res, err := r.reconcileSelf(ctx, &gw)
 	if err != nil {
 		logger.Error(err, "reconcile failed")
-		// A failure that still determined a phase — the Envoy pod read, which
-		// leaves the gateway Provisioning with its contract withdrawn — writes
-		// it before the retry, so a stale Ready does not outlive the failure.
-		// Every other failure returns no phase and leaves the status alone.
+		// A failure that still determined a phase writes it before the retry,
+		// so a stale Ready does not outlive the failure: the Envoy pod read,
+		// which leaves the gateway Provisioning with its contract withdrawn,
+		// and a resource the API server refused as rendered, which leaves it
+		// Failed with the refusal named. Every other failure returns no phase
+		// and leaves the status alone.
 		if res.phase != "" {
 			if serr := r.modelGatewayApplyStatus(ctx, &gw, res); serr != nil {
 				logger.Error(serr, "status update after a failed reconcile")

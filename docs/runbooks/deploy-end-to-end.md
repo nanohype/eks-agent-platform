@@ -96,11 +96,13 @@ Confirm Envoy AI Gateway's `AIGatewayRoute` has the backend reference's
 `bodyMutation` field, which carries a Converse chat route's guardrail:
 `kubectl --context <cluster> explain aigatewayroute.spec.rules.backendRefs.bodyMutation`
 prints the field's description. `error: field "bodyMutation" does not exist`
-means this AI Gateway has no such field. The API server then drops it from every
-route the operator writes, so a Converse chat route serves without its
-guardrail, and `GuardrailUnenforced` does not name the route. Move the AI Gateway
-to v1.3.0, the version the operator is built against, before a tenant's
-ModelGateway serves a Converse chat route.
+means this AI Gateway has no such field. The operator writes with strict field
+validation, so the API server then refuses the `AIGatewayRoute` of every
+ModelGateway with a guarded route, and each goes `Failed` with `RoutesReconciled`
+naming the field. A route stored while the CRD had the field stays in place and
+is served without it, so a Converse chat route there reaches Bedrock without its
+guardrail. Move the AI Gateway to v1.3.0, the version the operator is built
+against, before a tenant's ModelGateway serves a Converse chat route.
 
 ### B1b. Agent-platform AWS substrate (`eks-agent-platform/terraform`)
 
@@ -280,8 +282,11 @@ no Ready, non-terminating Envoy pod of the Gateway was found, and
 `ExtProcNotInjected` or `ExtProcNotReady` name the pods that cannot sign a
 request yet. `Unknown`/`EnvoyPodsUnreadable` means the operator could not read
 those pods at all — check its pods `get`/`list` grant and its log — and holds
-`Provisioning`, with nothing published, until a read succeeds. Tenant `/readyz`
-green.
+`Provisioning`, with nothing published, until a read succeeds. A ModelGateway at
+`Failed` had a resource refused by the API server, which `RoutesReconciled`
+names with the field or value it refused: the Envoy Gateway, Envoy AI Gateway or
+Gateway API installed is not the version the operator renders for. Tenant
+`/readyz` green.
 
 `ExtProcNotInjected` for a minute or so on a new gateway is usually expected,
 not a fault. Envoy AI Gateway injects the extproc only when a pod is created, and

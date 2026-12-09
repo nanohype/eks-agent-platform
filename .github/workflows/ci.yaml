@@ -1143,10 +1143,14 @@ jobs:
       # python3 is absent into a failure: that test runs the splice gate's tag
       # grammar beside the step harness's. The runner image ships python3, and
       # the comparison needs no package beyond it.
+      # REQUIRE_ENVTEST does the same for the gatewaycontract suite, which skips
+      # without an API server and adds too little coverage for the floors to
+      # notice it gone.
       - name: go test with envtest + coverage floors
         env:
           REQUIRE_PROMTOOL: "1"
           REQUIRE_PYTHON3: "1"
+          REQUIRE_ENVTEST: "1"
         run: cd operators && make coverage-check
       # verify: false because the JSONSchema check it performs by default is a
       # network fetch of https://golangci-lint.run/jsonschema/... on every run,
@@ -1166,6 +1170,11 @@ jobs:
   # the Go API types (make crd-docs → controller-gen + crd-ref-docs). A type
   # change that isn't regenerated drifts the published reference and the shipped
   # CRDs from the code. Regenerate and diff so it can't.
+  #
+  # The data-plane CRDs the gatewaycontract suite installs are not generated
+  # here but copied from their upstream modules (make gateway-crds). They are
+  # held to those modules the same way, so a CRD edited to let a rendered field
+  # through fails here instead of hiding the field from the suite.
   crd-docs:
     name: crd reference in sync
     runs-on: ubuntu-latest
@@ -1185,6 +1194,18 @@ jobs:
       - run: cd operators && make manifests
       - name: fail on drift
         run: git diff --exit-code -- docs/crd-reference operators/config/crd operators/config/rbac operators/api charts/operator/crds
+      - run: cd operators && make gateway-crds
+      # git status rather than git diff, so a CRD the target copies that the
+      # tree lacks fails too.
+      - name: fail on vendored CRD drift
+        run: |
+          set -euo pipefail
+          drift="$(git status --porcelain -- operators/test/gatewaycontract/testdata)"
+          if [ -n "$drift" ]; then
+            printf '%s\n' "$drift"
+            echo "::error::operators/test/gatewaycontract/testdata differs from the modules make gateway-crds copies it from."
+            exit 1
+          fi
 
   docs:
     name: typedoc builds
