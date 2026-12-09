@@ -77,27 +77,16 @@ const (
 // tenant Application writes beside the vcluster's control plane (ADR 0008). A
 // vcluster-tier Platform with no vcluster configured has no destination at all.
 func (r *PlatformReconciler) tenantDestinations(p *platformv1alpha1.Platform) (destinations, accounts []interface{}) {
-	if p.Spec.Isolation != isolationVCluster {
-		return []interface{}{map[string]interface{}{
-				"server":    hostClusterServer,
-				"namespace": PlatformNamespace(p),
-			}}, []interface{}{map[string]interface{}{
-				"server":                hostClusterServer,
-				"namespace":             PlatformNamespace(p),
-				"defaultServiceAccount": tenantSyncServiceAccount,
-			}}
+	server, namespace, account := hostClusterServer, PlatformNamespace(p), tenantSyncServiceAccount
+	if p.Spec.Isolation == isolationVCluster {
+		if r.VClusterCfg.ChartRepoURL == "" {
+			return []interface{}{}, []interface{}{}
+		}
+		server, namespace, account = vclusterInClusterServer(p), "*", metav1.NamespaceSystem+":"+tenantSyncServiceAccount
 	}
-	if r.VClusterCfg.ChartRepoURL == "" {
-		return []interface{}{}, []interface{}{}
-	}
-	return []interface{}{map[string]interface{}{
-			"server":    vclusterInClusterServer(p),
-			"namespace": "*",
-		}}, []interface{}{map[string]interface{}{
-			"server":                vclusterInClusterServer(p),
-			"namespace":             "*",
-			"defaultServiceAccount": metav1.NamespaceSystem + ":" + tenantSyncServiceAccount,
-		}}
+	destinations = []interface{}{map[string]interface{}{"server": server, "namespace": namespace}}
+	accounts = []interface{}{map[string]interface{}{"server": server, "namespace": namespace, "defaultServiceAccount": account}}
+	return destinations, accounts
 }
 
 // ensureTenantSyncIdentity writes the Platform's sync ServiceAccount and binds it
