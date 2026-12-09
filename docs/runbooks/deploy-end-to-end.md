@@ -243,9 +243,9 @@ The order:
    tenant-sync grants cannot hold. RBAC grants a kind and a verb, not what an object
    says, so these stay open with the switch on or off until the policy is enforcing
    (ADR 0003, Planned hardening). It closes a tenant Application's:
-   - pod run under `argocd-sync`, or under the gateway's `<platform>-gateway` outside
-     Envoy Gateway's own chain, and a `kubernetes.io/service-account-token` Secret
-     minted for either;
+   - pod run under any ServiceAccount but the namespace's tenant runtime account,
+     `argocd-sync` and the gateway's `<platform>-gateway` among them, and a
+     `kubernetes.io/service-account-token` Secret minted for one;
    - binding of its grants to a subject outside the namespace, such as
      `system:authenticated`;
    - `NetworkPolicy` that declares egress, and update or delete of one the operator
