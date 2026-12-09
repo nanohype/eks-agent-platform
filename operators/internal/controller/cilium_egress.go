@@ -330,7 +330,9 @@ func gatewayEgressCiliumRules() []interface{} {
 
 // ensureGatewayCiliumEgress emits the gateway's outbound-TLS CiliumNetworkPolicy
 // on cilium clusters. No-op elsewhere, where the portable NetworkPolicy in
-// ensureGatewayEgressPolicy carries the same rule.
+// ensureGatewayEgressPolicy carries the same rule. Its endpointSelector is the
+// same three proxy labels, so it relies on the same admission policy that
+// ensureGatewayEgressPolicy describes.
 func (r *PlatformReconciler) ensureGatewayCiliumEgress(ctx context.Context, p *platformv1alpha1.Platform) error {
 	if r.NetworkEngine != NetworkEngineCilium {
 		return nil

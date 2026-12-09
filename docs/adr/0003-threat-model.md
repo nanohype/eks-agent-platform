@@ -138,6 +138,7 @@ Six threat categories, evaluated per architecture component.
 | ---------------------------------------------------------------------------------------------- | ----------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Tenant crafts a malicious `Platform` spec that triggers operator panic / unbounded reconcile   | **D**oS     | CEL rules (`x-kubernetes-validations`) reject malformed specs at admission. Reconciler has explicit error budgets via controller-runtime's backoff. CRD schema enforces enum + min/max constraints. |
 | Tenant adds a label that matches the operator's NetworkPolicy selector → pivot inbound traffic | **E**oP     | Operator NetworkPolicy accepts ingress only on the metrics port, from the namespaces and pod labels `networkPolicy.metricsScrapers` names (by default the `monitoring` namespace). The chart's values set it, not a tenant, so no tenant namespace is admitted unless the platform names one.                                                               |
+| Tenant pod wears Envoy Gateway's proxy labels → takes the gateway's TCP 443 to any address     | **E**oP     | `gateway-egress` and its Cilium twin select the gateway's Envoy pods by Envoy Gateway's three labels and allow them TCP 443 to any address, the one route to a model. A pod a tenant ships wearing the same labels would reach Bedrock with the tenant's role, past the gateway's guardrail and attribution. The selector relies on an admission policy holding those labels to Envoy Gateway's own chain: in a tenant namespace, a Deployment carrying them only from Envoy Gateway's ServiceAccount, a ReplicaSet only from the deployment controller, and a Pod only from the ReplicaSet controller (Planned hardening below). |
 | Tenant CR triggers an SSRF in a reconciler (e.g. fetching an unvalidated URL)                  | **E**oP / I | Reconcilers do not fetch external URLs at reconcile time. Eval reports and pricing data are fetched only by explicitly-named bucket/path; new reconcilers must hold this line.                      |
 
 ### External attacks platform
@@ -211,6 +212,10 @@ Planned hardening:
       `tenant-key-access` naming a key other than the Platform's own, and any `UntagRole`
 - [ ] An explicit key policy on each tenant-substrate key that admits only that tenant's role, so
       an inline policy on another tenant's role cannot reach it (attack 3, the widening route)
+- [ ] An eks-gitops admission policy holding Envoy Gateway's proxy labels to its own chain in a
+      tenant namespace: a Deployment carrying them only from Envoy Gateway's ServiceAccount, a
+      ReplicaSet only from the deployment controller, a Pod only from the ReplicaSet controller,
+      so `gateway-egress` selects the gateway's pods alone
 
 ## Consequences
 
