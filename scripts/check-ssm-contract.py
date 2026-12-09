@@ -158,11 +158,13 @@ KNOWN_READERS: dict[tuple[str, str], str] = {
         "the paths its callers build with the *ParamPath builders",
 }
 
-# A call that reads SSM parameters, and a top-level function's declaration, its
-# receiver if it has one, and its name.
+# A call that reads SSM parameters through the operator's client
+# (awsclients.SSM, which declares these three reads), or a paginator over
+# GetParametersByPath, which that client satisfies; and a top-level function's
+# declaration, its receiver if it has one, and its name.
 SSM_READ_CALL = re.compile(
-    r"\.(?P<call>GetParameter|GetParameters|GetParametersByPath|GetParameterHistory)\("
-    r"|\b(?P<paginator>NewGetParametersByPathPaginator|NewGetParameterHistoryPaginator)\("
+    r"\.(?P<call>GetParameter|GetParameters|GetParametersByPath)\("
+    r"|\b(?P<paginator>NewGetParametersByPathPaginator)\("
 )
 GO_FUNC = re.compile(r"^func\s+(?:\([^)]*\)\s*)?(?P<name>\w+)", re.M)
 

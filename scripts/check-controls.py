@@ -932,6 +932,18 @@ CONTROLS = [
     Control(
         gate="check-ssm-contract.py",
         path="operators/internal/controller/platform_datastore_policy.go",
+        before="func (r *PlatformReconciler) readSSMParameter(",
+        after="func (r *PlatformReconciler) zzSyntheticSSMSweep() *ssm.GetParametersByPathPaginator {\n"
+        "\treturn ssm.NewGetParametersByPathPaginator(r.SSM, &ssm.GetParametersByPathInput{})\n"
+        "}\n\n"
+        "func (r *PlatformReconciler) readSSMParameter(",
+        catches="an SSM read through a paginator, which reads with no GetParametersByPath call in "
+        "sight. The operator's client satisfies the paginator, so a sweep can be built anywhere",
+        expect_output="zzSyntheticSSMSweep calls NewGetParametersByPathPaginator",
+    ),
+    Control(
+        gate="check-ssm-contract.py",
+        path="operators/internal/controller/platform_datastore_policy.go",
         before="out, err := r.SSM.GetParameter(ctx, &ssm.GetParameterInput{Name: aws.String(path)})",
         after="var out *ssm.GetParameterOutput\n\tvar err error",
         catches="a reader KNOWN_READERS still names after its SSM read moved elsewhere. The entry "
