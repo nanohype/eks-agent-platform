@@ -178,6 +178,35 @@ func TestARefusedWriteFailsThePass(t *testing.T) {
 	}
 }
 
+// A refusal longer than a condition holds is written cut to fit, not refused
+// with the status write that reports it. The API server's text is its own,
+// and a CRD with many fields can be refused at length.
+func TestARefusalLongerThanAConditionHoldsIsWrittenCut(t *testing.T) {
+	s := mgwScheme(t)
+	mg := twoRouteGateway()
+	cl := fake.NewClientBuilder().WithScheme(s).WithObjects(mg).WithStatusSubresource(mg).Build()
+	r := &ModelGatewayReconciler{Client: cl, Scheme: s}
+
+	refused := "ensure AIGatewayRoute p-gateway: " + strings.Repeat("unknown field; ", conditionMessageMax/8)
+	if err := r.modelGatewayApplyStatus(context.Background(), mg, gatewayReconcileResult{phase: phaseFailed, refused: refused}); err != nil {
+		t.Fatalf("applyStatus: %v", err)
+	}
+	var got agentsv1alpha1.ModelGateway
+	if err := cl.Get(context.Background(), client.ObjectKeyFromObject(mg), &got); err != nil {
+		t.Fatalf("get: %v", err)
+	}
+	for _, c := range got.Status.Conditions {
+		if c.Type != "RoutesReconciled" {
+			continue
+		}
+		if c.Reason != reasonResourceRefused || len([]rune(c.Message)) > conditionMessageMax || !strings.HasSuffix(c.Message, conditionMessageCut) {
+			t.Errorf("RoutesReconciled is %s with a %d-character message, want %s cut to at most %d", c.Reason, len([]rune(c.Message)), reasonResourceRefused, conditionMessageMax)
+		}
+		return
+	}
+	t.Fatal("no RoutesReconciled condition was written")
+}
+
 // TestARefusedWriteWithdrawsWhatAReadyGatewayClaimed is the case strict
 // validation exists for. A Ready gateway, every route guarded, meets an AI
 // Gateway whose AIGatewayRoute has no bodyMutation. The fake API server here

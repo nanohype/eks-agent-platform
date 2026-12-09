@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	awshttp "github.com/aws/aws-sdk-go-v2/aws/transport/http"
@@ -87,4 +88,45 @@ func TestConditionErrorText(t *testing.T) {
 			t.Errorf("got %q want %q", got, err.Error())
 		}
 	})
+}
+
+// A message within a condition's cap is kept as it is, and one over it is cut
+// to exactly the cap, the cut marked, counting characters as the schema does:
+// a message of multi-byte characters is longer in bytes than in characters,
+// and a cut inside one would not be valid text.
+func TestBoundedConditionMessageFitsTheCondition(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		in   string
+	}{
+		{"short", "ensure AIGatewayRoute p-gateway: refused"},
+		{"exactly the cap", strings.Repeat("x", conditionMessageMax)},
+		{"one past the cap", strings.Repeat("x", conditionMessageMax+1)},
+		{"multi-byte characters past the cap", strings.Repeat("é", conditionMessageMax+10)},
+		{"the cap in characters, over it in bytes", strings.Repeat("é", conditionMessageMax)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := boundedConditionMessage(tc.in)
+			if !utf8.ValidString(got) {
+				t.Fatal("the bounded message is not valid UTF-8")
+			}
+			n := utf8.RuneCountInString(got)
+			if n > conditionMessageMax {
+				t.Fatalf("the bounded message is %d characters, over the %d a condition holds", n, conditionMessageMax)
+			}
+			if utf8.RuneCountInString(tc.in) <= conditionMessageMax {
+				if got != tc.in {
+					t.Errorf("a message within the cap was changed")
+				}
+				return
+			}
+			if n != conditionMessageMax || !strings.HasSuffix(got, conditionMessageCut) {
+				t.Errorf("a message over the cap reads %d characters ending %q, want %d ending with the cut marked",
+					n, got[len(got)-min(len(got), 40):], conditionMessageMax)
+			}
+			if !strings.HasPrefix(tc.in, strings.TrimSuffix(got, conditionMessageCut)) {
+				t.Error("the bounded message is not the start of the original")
+			}
+		})
+	}
 }

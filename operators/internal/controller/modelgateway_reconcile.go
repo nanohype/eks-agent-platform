@@ -1357,7 +1357,7 @@ func (r *ModelGatewayReconciler) modelGatewayApplyStatus(ctx context.Context, mg
 	case res.phase == phaseFailed:
 		cond.Status = metav1.ConditionFalse
 		cond.Reason = reasonResourceRefused
-		cond.Message = res.refused
+		cond.Message = boundedConditionMessage(res.refused)
 	case !res.routesRendered():
 		cond.Status = metav1.ConditionFalse
 		cond.Reason = phasePending
