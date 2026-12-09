@@ -733,6 +733,43 @@ CONTROLS = [
         expect_output="sandbox-worker names no release",
     ),
     Control(
+        gate="check-image-refs.py",
+        path="charts/operator/values.yaml",
+        before="image:\n  repository: ghcr.io/nanohype/eks-agent-platform/operator\n",
+        after="sidecar:\n  image: docker.io/library/zzsynthetic-untagged\n\n"
+        "image:\n  repository: ghcr.io/nanohype/eks-agent-platform/operator\n",
+        args=["--offline"],
+        catches="an image written in values.yaml as one value rather than a block of repository and "
+        "tag. The block reader passes over it, so the plain-value reader is what brings it to the "
+        "release rules",
+        expect_output="docker.io/library/zzsynthetic-untagged names no release",
+    ),
+    Control(
+        gate="check-image-refs.py",
+        path="charts/operator/templates/deployment.yaml",
+        before='          image: {{ include "operator.image" . }}\n',
+        after='          image: {{ include "operator.image" . }}\n'
+        "        - image: docker.io/library/zzsynthetic-untagged\n"
+        "          name: zzsynthetic\n",
+        args=["--offline"],
+        catches="an image written straight into a template, as a sequence item's first key. Helm "
+        "renders it as written, with no values.yaml entry for any other reader to find",
+        expect_output="docker.io/library/zzsynthetic-untagged names no release",
+    ),
+    Control(
+        gate="check-image-refs.py",
+        path="operators/internal/controller/sandboxpool_reconcile.go",
+        # Placed beside the default image's constant, whose tag each
+        # sandbox-worker release moves, so the edit is derived from its shape.
+        anchor=r'(?m)^const defaultSandboxWorkerImage = "[^"]+"$',
+        rewrite=lambda m: m.group(0) + '\n\nconst zzSyntheticImage = "docker.io/library/zzsynthetic:latest"',
+        args=["--offline"],
+        catches="an image constant compiled into the operator that names a registry other than "
+        "ghcr.io. The Go scan reads any registry's host with a tag, so a third-party pin reaches "
+        "the release rules too",
+        expect_output="docker.io/library/zzsynthetic:latest names no release",
+    ),
+    Control(
         gate="check-crd-instantiation.py",
         # SandboxPool, not Platform. Renaming Platform plants TWO violations —
         # the kind stops being instantiated AND every platformRef in the render
