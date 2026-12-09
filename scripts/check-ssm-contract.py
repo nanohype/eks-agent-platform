@@ -84,10 +84,14 @@ function or a Config.assign arm, would be invisible here in exactly the way an
 unmarked human consumer is.
 
 So every SSM read in the operator's code has to sit in the body of a function
-KNOWN_READERS names. A read is a call of one of the three reads the operator's
-SSM client declares, or one of them taken as a value, or a paginator over the
-sweep. A read anywhere else fails the run, a package-level initializer
-included, and so does an entry whose function no longer reads SSM. Each entry
+KNOWN_READERS names. A read is a call of one of the four reads SSM serves a
+parameter's value through, or one of them taken as a value, or a paginator over
+the sweep or a parameter's history. Three of the four are the ones the
+operator's SSM client declares; the fourth, GetParameterHistory, serves every
+version's value, and a read through it needs a client of its own, which it
+would be as invisible here without. A read anywhere else fails the run, a
+package-level initializer included, and so does an entry whose function no
+longer reads SSM. Each entry
 says how the keys its function reads reach this check, and where those keys are
 named outside the function, the run holds them to it: a list of keys may hold
 only keys a Config.assign arm decodes, and every call of a reader whose key its
@@ -200,13 +204,15 @@ CALLER_KEY_FORMS = {
 ARM_KEY_ARG = re.compile(r"clusterPrefix\([^()]*\)\s*\+\s*(?P<const>[A-Za-z_]\w*)")
 BUILDER_KEY_ARG = re.compile(r"(?P<builder>\w+ParamPath)\s*\(")
 
-# A reference to one of the three reads the operator's SSM client declares
-# (awsclients.SSM), called or taken as a value, or to the paginator over
-# GetParametersByPath, which that client satisfies; and a top-level function's
-# declaration, its receiver if it has one, and its name.
+# A reference to one of the four reads SSM serves a parameter's value through,
+# called or taken as a value: the three the operator's SSM client declares
+# (awsclients.SSM), and GetParameterHistory, which that client does not; or to
+# the paginator over GetParametersByPath or GetParameterHistory, which any
+# client with that read satisfies. And a top-level function's declaration, its
+# receiver if it has one, and its name.
 SSM_READ = re.compile(
-    r"\.(?P<method>GetParametersByPath|GetParameters|GetParameter)\b"
-    r"|\b(?P<paginator>NewGetParametersByPathPaginator)\b"
+    r"\.(?P<method>GetParametersByPath|GetParameterHistory|GetParameters|GetParameter)\b"
+    r"|\b(?P<paginator>NewGetParametersByPathPaginator|NewGetParameterHistoryPaginator)\b"
 )
 GO_FUNC = re.compile(r"^func\s+(?:\([^)]*\)\s*)?(?P<name>\w+)", re.M)
 # The type keyword before a brace that opens a struct or interface type, not a body.

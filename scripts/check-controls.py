@@ -970,6 +970,31 @@ CONTROLS = [
     Control(
         gate="check-ssm-contract.py",
         path="operators/internal/controller/platform_datastore_policy.go",
+        before="func (r *PlatformReconciler) readSSMParameter(",
+        after="func (r *PlatformReconciler) zzSyntheticSSMHistory(ctx context.Context, c *ssm.Client) {\n"
+        "\t_, _ = c.GetParameterHistory(ctx, &ssm.GetParameterHistoryInput{Name: aws.String(\"/eks-agent-platform/zz\")})\n"
+        "}\n\n"
+        "func (r *PlatformReconciler) readSSMParameter(",
+        catches="an SSM read through GetParameterHistory, which serves every version's value. The "
+        "operator's client does not declare it, so the read comes through a client of its own, and "
+        "its key reaches the list landing-zone checks no more than an inline GetParameter's does",
+        expect_output="zzSyntheticSSMHistory reads through GetParameterHistory",
+    ),
+    Control(
+        gate="check-ssm-contract.py",
+        path="operators/internal/controller/platform_datastore_policy.go",
+        before="func (r *PlatformReconciler) readSSMParameter(",
+        after="func (r *PlatformReconciler) zzSyntheticSSMHistoryPages(c *ssm.Client) *ssm.GetParameterHistoryPaginator {\n"
+        "\treturn ssm.NewGetParameterHistoryPaginator(c, &ssm.GetParameterHistoryInput{})\n"
+        "}\n\n"
+        "func (r *PlatformReconciler) readSSMParameter(",
+        catches="an SSM read through the paginator over GetParameterHistory, which reads with no "
+        "GetParameterHistory call in sight",
+        expect_output="zzSyntheticSSMHistoryPages reads through NewGetParameterHistoryPaginator",
+    ),
+    Control(
+        gate="check-ssm-contract.py",
+        path="operators/internal/controller/platform_datastore_policy.go",
         # Just after readSSMParameter's body, where a read would once have been
         # credited to the function before it, a known reader.
         before="// ensureDatastorePolicy reconciles the datastore-access inline policy on a tenant\n",
