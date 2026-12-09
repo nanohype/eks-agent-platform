@@ -88,7 +88,7 @@ so a role labelled into the tenant's is caught the same way as a widened base
 role. Neither may hold escalate, bind, impersonate, a wildcard, a group the
 AppProject denies (read from tenantDeniedNamespacedKinds), ResourceQuota,
 LimitRange, DaemonSets or any External Secrets kind. The tenant role, bound on
-both tiers, also may not reach into another pod: no exec, attach, port-forward
+the namespace tier, also may not reach into another pod: no exec, attach, port-forward
 or ephemeral containers, and no Pod update or patch, which could replace a pod's
 image. The vcluster Application's role holds exec as the vcluster chart's host
 Role does, and its exact grants are scripts/check-vcluster-chart.py's to hold.
@@ -122,14 +122,14 @@ RECONCILE_GO = CONTROLLER / "platform_reconcile.go"
 # A rule that names no resourceNames grants every name of its resources.
 ANY_NAME = "*"
 
-# What a tenant's sync identity never holds, in either tier.
+# What a sync identity the operator binds on the host never holds.
 NEVER_VERBS = {"*", "escalate", "bind", "impersonate"}
 OPERATOR_OWNED = {("", "resourcequotas"), ("", "limitranges")}
 # Each External Secrets kind reaches Secrets Manager with the External Secrets
 # controller's own role, so any of them in a tenant's hands reaches secrets
 # outside the tenant's own. Its generators sit in groups under the same domain.
 EXTERNAL_SECRETS = "external-secrets.io"
-# What the tenant role never holds, on either tier: a way into another pod.
+# What the tenant role never holds: a way into another pod.
 INTO_ANOTHER_POD = {("", "pods/exec"), ("", "pods/attach"), ("", "pods/portforward"),
                     ("", "pods/ephemeralcontainers")}
 

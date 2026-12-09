@@ -368,10 +368,10 @@ app chart must land in the **virtual** cluster. Two ways were weighed:
   translates the vcluster kubeconfig Secret (`vc-<name>` in `tenants-<platform>`) into
   an ArgoCD cluster Secret whose server is the in-cluster vcluster endpoint
   (`https://<vcluster-service>.tenants-<platform>.svc`), reachable by the in-cluster
-  ArgoCD. The Platform's `AppProject.destinations` gains that server, scoped so this
-  tenant reaches only its own vcluster and not another tenant's, beside the tenant
-  namespace on the host, which it keeps. The tenant's ApplicationSet entry sets its
-  destination to the registered cluster. **Chosen.**
+  ArgoCD. The Platform's `AppProject.destinations` is that server alone, scoped so
+  this tenant can deploy only into its own vcluster, not the host and not another
+  tenant's vcluster. The tenant's ApplicationSet entry sets its destination to the
+  registered cluster. **Chosen.**
 - **Operator applies the tenant's resources into the vcluster directly**, bypassing
   ArgoCD cluster registration. Rejected. The tenant's _app chart_ is GitOps-owned by
   contract; having the operator apply it would split delivery into two mechanisms
@@ -387,13 +387,12 @@ as `argocd-vcluster-sync`, bound to `eks-agent-platform-vcluster-sync`: the verb
 sync sends on the chart's objects, and its host Role's grants so that Kubernetes admits
 that Role.
 `scripts/check-vcluster-chart.py` holds the role to exactly the chart's render. A
-tenant's Applications go through the Platform's project as `argocd-sync`, bound to the
-same grants as on the namespace tier, which hold no exec on pods. The host namespace
-still holds two accounts bound to exec on pods, the chart's `vc-vcluster` and the
-vcluster Application's own `argocd-vcluster-sync`, and those grants create pods there:
-a tenant Application can run one under either account until eks-gitops' admission
-policy refuses a pod under any account but the namespace's tenant runtime one
-(ADR 0003).
+tenant's Applications go only into the vcluster: the Platform's project names no
+destination on the host, so the operator binds no tenant identity there. The host
+namespace holds two accounts bound to exec on pods, the chart's `vc-vcluster` and the
+vcluster Application's own `argocd-vcluster-sync`, and no tenant Application writes
+beside them. A pod a tenant makes inside the vcluster lands on the host under a
+ServiceAccount name the syncer translates, never one of those two (ADR 0003).
 
 Note the deliberate split, which mirrors the host tier exactly:
 
@@ -445,12 +444,14 @@ it.**
   provides. The next rung, a dedicated cluster
   (`tenant-isolation-tiers.md`), is the answer when even shared nodes are
   unacceptable.
-- **No isolation for what a tenant Application writes on the host.** The Platform's
-  project keeps the tenant namespace on the host as a destination, so a tenant
-  Application can still run a pod there, outside the virtual cluster. The
-  `vcluster-control-plane` policy admits pods carrying the control plane's labels to
-  the host API server, and nothing holds those labels to the vcluster's own
-  StatefulSet (ADR 0003).
+- **No tenant Application writes on the host.** The Platform's project names the
+  vcluster alone, so a tenant's workloads reach the host namespace only as what its
+  vcluster's syncer writes there. The `vcluster-control-plane` policy admits pods
+  carrying the control plane's labels, `app=vcluster` and `release=vcluster`, to the
+  host API server. The syncer rewrites the `release` label of every pod it syncs
+  (vcluster's single-namespace translator, `LabelsToTranslate`), so no pod a tenant
+  makes inside its vcluster carries both on the host (ADR 0003). That rests on the
+  pinned vcluster release, 0.36.1, translating that label.
 - **This ADR is the source of truth for the tier's isolation claim.** `SECURITY.md`
   and `docs/architecture/tenant-isolation-tiers.md` state API-server-level isolation
   because this section decides it; a change here moves them. Kernel-level isolation
