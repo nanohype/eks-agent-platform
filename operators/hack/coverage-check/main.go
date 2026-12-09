@@ -39,14 +39,17 @@ import (
 // policy renderers. These mint the IAM roles, the per-tenant S3 bucket-policy
 // statements, the per-model, per-datastore, per-capability and per-secret IAM
 // policies, the tenant-key-access policy naming the tenant's one key ARN, the
-// per-Platform eval-reports policy, the ClusterRole that lets tenant-runtime
-// impersonate a Platform's named operators, and every network policy the
-// operator writes under either engine: each Platform namespace's tenant egress,
-// tenant ingress, with the metrics scrapers it admits, and gateway egress; each
-// fleet's, sandbox pool worker's, metrics bridge's and session pod's; and the
-// vcluster control plane's and API access. Together they are the tenant
-// isolation boundary; a single uncovered branch there is an unproven security
-// control.
+// per-Platform eval-reports policy, and the ClusterRole that lets
+// tenant-runtime impersonate a Platform's named operators. The network policy
+// renderers write every network policy the operator applies, under either
+// engine:
+//   - each Platform namespace's tenant egress, gateway egress, and tenant
+//     ingress with the metrics scrapers it admits;
+//   - each fleet's, sandbox pool worker's, metrics bridge's and session pod's;
+//   - the vcluster control plane's egress and its API access.
+//
+// Together they are the tenant isolation boundary; a single uncovered branch
+// there is an unproven security control.
 //
 // The membership test is what the file GENERATES, not where it sits. Model
 // scoping renders the explicit-Deny document that bounds which Bedrock models a
