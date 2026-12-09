@@ -81,6 +81,19 @@ WHAT THIS CHECKS
        passes. A flag merges ahead of the release that defines it, as a CRD
        field does.
 
+    E. Every field the chart's values schema lets a tenantMetricsScrapers entry
+       carry is one the binary at that tag decodes. The chart renders the list
+       as --tenant-metrics-scrapers, and the binary decodes it with unknown
+       fields refused, so an entry setting a field added after its
+       appVersion's release stops every operator pod at startup, while check
+       D, which sees only that the flag is defined, passes. The fields the
+       binary decodes are the json tags of MetricsScraper at the tag. The
+       entry schema has to refuse every field it does not name, or a clean
+       comparison of the ones it names would say nothing about the rest, so
+       an open one stops the gate. Types are not compared, as C compares no
+       types: a value of the wrong type fails the same decode, but the schema
+       and the Go type are written together, in one change, and read alike.
+
 The appVersion is resolved to source through the release tag (`operator-v<X>`),
 which is the only thing that builds an image — see `.github/workflows/release.yaml`.
 A missing tag is a failure, not a skip: it means the chart names a version this
@@ -88,20 +101,22 @@ repo cannot account for.
 
 TWO MODES
 
-    default    the merge gate. A and B fail it. A C or D mismatch is reported
-               as a HOLD and does not: the chart's CRDs are generated from HEAD's
-               Go types (the crd-docs job diffs them), the chart passes the flags
-               HEAD's binary defines, and an operator tag can only be cut from a
-               commit after its merge, so every change to a CRD field or a flag
-               merges ahead of the release that can honour it. Failing the merge
-               on C or D would forbid changing either at all.
+    default    the merge gate. A and B fail it. A C, D or E mismatch is
+               reported as a HOLD and does not: the chart's CRDs are generated
+               from HEAD's Go types (the crd-docs job diffs them), the chart
+               passes the flags HEAD's binary defines and admits the scraper
+               fields it decodes, and an operator tag can only be cut from a
+               commit after its merge, so every change to a CRD field, a flag or
+               a scraper field merges ahead of the release that can honour it.
+               Failing the merge on C, D or E would forbid changing any of them.
 
     --release  the publication gate, run by the charts-oci job before it
-               packages charts/operator. A, B, C and D all fail it, and the job
-               holds the operator chart rather than publish it — so the chart
-               is published only once appVersion names an operator release
-               whose CRDs match the ones it installs and that defines every flag
-               it passes.
+               packages charts/operator. A, B, C, D and E all fail it, and the
+               job holds the operator chart rather than publish it — so the
+               chart is published only once appVersion names an operator
+               release whose CRDs match the ones it installs, that defines every
+               flag it passes and that decodes every field a tenantMetricsScrapers
+               entry may carry.
 
 WHAT IT DOES NOT COVER, DELIBERATELY
 
@@ -114,16 +129,16 @@ WHAT IT DOES NOT COVER, DELIBERATELY
     claimed to do it would be claiming more than it delivers.
 
 Usage:
-    scripts/check-runtime-contract.py             # merge gate: A and B fail, C and D hold
+    scripts/check-runtime-contract.py             # merge gate: A and B fail, C, D and E hold
     scripts/check-runtime-contract.py --list      # print both sides, then check
-    scripts/check-runtime-contract.py --release   # publication gate: A, B, C and D fail
-    scripts/check-runtime-contract.py --self-test # prove C's and D's comparisons can fail
+    scripts/check-runtime-contract.py --release   # publication gate: A, B, C, D and E fail
+    scripts/check-runtime-contract.py --self-test # prove C's, D's and E's comparisons can fail
 """
 
 from __future__ import annotations
 
 import argparse
-
+import json
 import re
 import subprocess
 import pathlib
@@ -131,6 +146,7 @@ import sys
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 from _chart_flags import defined_flags, passed_flags
+from _source_text import strip_comments
 from _tooling import EXIT_CANNOT_EVALUATE, require_binary
 from pathlib import Path
 
@@ -147,6 +163,14 @@ CHART_CRDS = ROOT / "charts" / "operator" / "crds"
 OPERATOR_CRDS = "operators/config/crd/bases"
 DEPLOYMENT = ROOT / "charts" / "operator" / "templates" / "deployment.yaml"
 OPERATOR_MAIN = "operators/cmd/main.go"
+VALUES_SCHEMA = ROOT / "charts" / "operator" / "values.schema.json"
+
+# Check E's two sides: the flag the chart renders networkPolicy.tenantMetricsScrapers
+# into, and the Go type the operator decodes each of its entries into. The type
+# is found by its declaration rather than by its file, so a release that moves
+# it is still read.
+SCRAPER_FLAG = "tenant-metrics-scrapers"
+SCRAPER_TYPE = "MetricsScraper"
 
 # The sentinel a parameter's default carries when the reconciler is responsible
 # for it. Distinct from REPLACE_BY_APPLICATIONSET, which names a different filler
@@ -351,6 +375,134 @@ def flag_contract_skew(deployment: str, main_go: str, ref: str) -> list[str]:
     ]
 
 
+def _resolve(doc: dict, node: object, where: str) -> object:
+    """`node`, or the definition its `$ref` names, followed until it names none.
+
+    Keywords beside a `$ref` are not read: they apply alongside the definition
+    it names, so they can only narrow what it admits, never widen it.
+    """
+    seen: set[str] = set()
+    while isinstance(node, dict) and "$ref" in node:
+        ref = node["$ref"]
+        if not isinstance(ref, str) or not ref.startswith("#/") or ref in seen:
+            print(f"FAIL: {where} has a $ref this check cannot follow ({ref!r}); "
+                  "check E cannot read what a tenantMetricsScrapers entry may carry.")
+            sys.exit(EXIT_CANNOT_EVALUATE)
+        seen.add(ref)
+        node = doc
+        for part in ref[2:].split("/"):
+            node = node.get(part.replace("~1", "/").replace("~0", "~")) if isinstance(node, dict) else None
+    return node
+
+
+def scraper_entry_fields(schema_text: str, where: str) -> list[str]:
+    """Check E, chart half: every field the values schema lets a tenantMetricsScrapers entry carry.
+
+    An entry schema that does not refuse the fields it leaves unnamed stops the
+    gate: what it names is then not all it admits, and a comparison of what it
+    names would pass whatever else the chart renders into the flag.
+    """
+    try:
+        doc = json.loads(schema_text)
+    except json.JSONDecodeError as exc:
+        print(f"FAIL: {where} is not parseable JSON:\n{exc}")
+        sys.exit(EXIT_CANNOT_EVALUATE)
+    node: object = doc
+    for key in ("properties", "networkPolicy", "properties", "tenantMetricsScrapers", "items"):
+        node = _resolve(doc, node, where)
+        node = node.get(key) if isinstance(node, dict) else None
+    entry = _resolve(doc, node, where)
+    fields = sorted(entry.get("properties") or {}) if isinstance(entry, dict) else []
+    if not fields:
+        print(f"FAIL: parsed no tenantMetricsScrapers entry fields out of {where}; check E would compare nothing.")
+        sys.exit(EXIT_CANNOT_EVALUATE)
+    if entry.get("additionalProperties") is not False or entry.get("patternProperties"):
+        print(f"FAIL: {where} lets a tenantMetricsScrapers entry carry fields it does not name, so check E "
+              "cannot list what the chart renders into the flag. Refuse the rest with additionalProperties: "
+              "false and no patternProperties.")
+        sys.exit(EXIT_CANNOT_EVALUATE)
+    return fields
+
+
+# One field of a struct, as gofmt writes it: its name, its type, then its tag.
+# An embedded field has no name before its type, so it does not match, and the
+# reader stops on it rather than guess which fields it promotes.
+GO_FIELD = re.compile(r"^\s*(?P<name>[A-Za-z_]\w*)\s+(?P<type>[^\s`][^`]*?)\s*(?:`(?P<tag>[^`]*)`)?\s*$")
+JSON_TAG = re.compile(r'(?:^|\s)json:"(?P<value>[^"]*)"')
+
+
+def decoded_fields(go_source: str, where: str) -> set[str]:
+    """Check E, binary half: the JSON names encoding/json decodes into MetricsScraper.
+
+    Read from the json tags, as code, so a field inside a comment decodes
+    nothing. A field whose name is not in a json tag stops the gate rather than
+    being guessed at: an embedded type promotes fields this does not read, and
+    an untagged field is matched by its Go name, case-insensitively, which this
+    does not model. An unexported field, or one tagged "-", is never set.
+    """
+    code = strip_comments(go_source, "go")
+    body = re.search(rf"^type\s+{SCRAPER_TYPE}\s+struct\s*\{{(.*?)^\}}", code, re.M | re.S)
+    if not body:
+        print(f"FAIL: found no `type {SCRAPER_TYPE} struct` in {where}; check E would compare nothing.")
+        sys.exit(EXIT_CANNOT_EVALUATE)
+    names: set[str] = set()
+    for line in body.group(1).splitlines():
+        if not line.strip():
+            continue
+        field = GO_FIELD.match(line)
+        if field and not field.group("name")[0].isupper():
+            continue
+        tag = JSON_TAG.search(field.group("tag") or "") if field else None
+        name = tag.group("value").split(",")[0] if tag else ""
+        if not name:
+            print(f"FAIL: {where} declares {SCRAPER_TYPE} with a field whose JSON name is not in a json tag "
+                  f"({line.strip()!r}); check E cannot tell what it decodes.")
+            sys.exit(EXIT_CANNOT_EVALUATE)
+        if tag.group("value") != "-":
+            names.add(name)
+    if not names:
+        print(f"FAIL: parsed no decoded fields out of {SCRAPER_TYPE} in {where}; check E would compare nothing.")
+        sys.exit(EXIT_CANNOT_EVALUATE)
+    return names
+
+
+def scraper_type_source(ref: str) -> tuple[str, str]:
+    """(source, where) of the one file that declares MetricsScraper at `ref`, tests aside."""
+    proc = subprocess.run(
+        ["git", "grep", "-l", "-E", rf"^type {SCRAPER_TYPE} struct", ref, "--", "operators/", ":(exclude)*_test.go"],
+        cwd=ROOT, capture_output=True, text=True,
+    )
+    if proc.returncode not in (0, 1):
+        sys.exit(f"FAIL: `git grep` for {SCRAPER_TYPE} at {ref} exited {proc.returncode}\n{proc.stderr.strip()}")
+    files = proc.stdout.split()
+    if len(files) != 1:
+        print(f"FAIL: the operator at {ref} defines --{SCRAPER_FLAG}, and {len(files)} file(s) declare "
+              f"{SCRAPER_TYPE} there ({', '.join(files) or 'none'}); check E cannot tell what it decodes.")
+        sys.exit(EXIT_CANNOT_EVALUATE)
+    return run("git", "show", files[0]), f"{files[0].split(':', 1)[1]} at {ref}"
+
+
+def scraper_field_skew(schema: tuple[str, str], scraper_type: tuple[str, str] | None, ref: str) -> list[str]:
+    """Check E: every field a tenantMetricsScrapers entry may carry is one the binary at `ref` decodes.
+
+    `schema` and `scraper_type` are (text, where). `scraper_type` is None when
+    that release defines no --tenant-metrics-scrapers: the schema is still read,
+    so an open one stops the gate whatever appVersion names, and the flag
+    itself is check D's to report.
+    """
+    admitted = scraper_entry_fields(*schema)
+    if scraper_type is None:
+        return []
+    decoded = decoded_fields(*scraper_type)
+    return [
+        f"the chart lets a tenantMetricsScrapers entry carry {name}, which {SCRAPER_TYPE} at {ref} has no "
+        "field for: that release refuses a field it does not decode, so an entry setting it stops every "
+        "operator pod at startup"
+        for name in admitted
+        if name not in decoded
+    ]
+
+
 def declared_parameters() -> dict[str, str | None]:
     """Parameter name -> default value, from the template's arguments.parameters."""
     try:
@@ -458,11 +610,27 @@ def main(listing: bool, release: bool) -> int:
     binary_main = run("git", "show", f"{tag}:{OPERATOR_MAIN}")
     skew += flag_contract_skew(deployment, binary_main, tag)
     passed = passed_flags(deployment) or []
+    defined = defined_flags(binary_main)
     if listing:
-        defined = defined_flags(binary_main)
         print(f"flags the chart passes, against {tag} ({len(passed)}):")
         for name in passed:
             print(f"  --{name:<30} {'defined' if name in defined else 'NOT DEFINED'}")
+        print()
+    # E. the binary decodes every field the chart lets a scraper entry carry
+    schema = (VALUES_SCHEMA.read_text(encoding="utf-8"), str(VALUES_SCHEMA.relative_to(ROOT)))
+    scraper_type = scraper_type_source(tag) if SCRAPER_FLAG in defined else None
+    skew += scraper_field_skew(schema, scraper_type, tag)
+    if listing:
+        admitted = scraper_entry_fields(*schema)
+        if scraper_type is None:
+            print(f"fields a tenantMetricsScrapers entry may carry ({len(admitted)}): not compared, since "
+                  f"{tag} defines no --{SCRAPER_FLAG}")
+        else:
+            decoded = decoded_fields(*scraper_type)
+            print(f"fields a tenantMetricsScrapers entry may carry, against {SCRAPER_TYPE} in "
+                  f"{scraper_type[1]} ({len(admitted)}):")
+            for name in admitted:
+                print(f"  {name:<32} {'decoded' if name in decoded else 'NOT DECODED'}")
         print()
     if release:
         failures.extend(skew)
@@ -485,8 +653,9 @@ def main(listing: bool, release: bool) -> int:
         print(
             "\n  This does not fail the merge. The charts-oci release job runs this gate with"
             "\n  --release and holds the operator chart until appVersion names an operator release"
-            "\n  whose CRDs match the chart's and that defines every flag the chart passes: tag"
-            "\n  operator-v<next> from a commit carrying them, then point appVersion at it.\n"
+            "\n  whose CRDs match the chart's, that defines every flag the chart passes and that"
+            "\n  decodes every field a tenantMetricsScrapers entry may carry: tag operator-v<next>"
+            "\n  from a commit carrying them, then point appVersion at it.\n"
         )
 
     print(
@@ -495,13 +664,15 @@ def main(listing: bool, release: bool) -> int:
         f"declares all {len(supplied)} it sends"
         + ("; publication is held above." if skew
            else ", its CRDs decode every field the chart's declare and describe the same status, "
-                f"and it defines all {len(passed)} flag(s) the chart passes.")
+                f"it defines all {len(passed)} flag(s) the chart passes"
+                + (f", and its {SCRAPER_TYPE} decodes every field a tenantMetricsScrapers entry may carry."
+                   if scraper_type else "."))
     )
     return 0
 
 
 def self_test() -> int:
-    """Checks C and D against synthetic inputs: each skew they must report, and each change they must not."""
+    """Checks C, D and E against synthetic inputs: each skew they must report, and each change they must not."""
 
     def crd(*fields: str, version: str = "v1alpha1", description: str = "", pattern: str = "",
             described: str = "") -> str:
@@ -616,21 +787,97 @@ def self_test() -> int:
          "passes --zap-log-level"),
     ]
 
+    def values_schema(*fields: str, entry_extra: dict | None = None, via_ref: bool = True) -> tuple[str, str]:
+        """A values schema whose tenantMetricsScrapers entries name `fields` and refuse the rest.
+
+        `entry_extra` is merged into the entry schema; `via_ref` reaches the
+        list through $defs, as the chart's own schema does.
+        """
+        entry = {"type": "object", "additionalProperties": False,
+                 "properties": {f: {"type": "string"} for f in fields}, **(entry_extra or {})}
+        scrapers = {"type": "array", "items": entry}
+        doc: dict = {"properties": {"networkPolicy": {"properties": {}}}}
+        if via_ref:
+            doc["$defs"] = {"tenantMetricsScrapers": scrapers, "networkPolicy": doc.pop("properties")["networkPolicy"]}
+            doc["$defs"]["networkPolicy"]["properties"]["tenantMetricsScrapers"] = {"$ref": "#/$defs/tenantMetricsScrapers"}
+            doc["properties"] = {"networkPolicy": {"$ref": "#/$defs/networkPolicy"}}
+        else:
+            doc["properties"]["networkPolicy"]["properties"]["tenantMetricsScrapers"] = scrapers
+        return json.dumps(doc), "self-test values.schema.json"
+
+    def scraper_go(*fields: str, prelude: str = "") -> tuple[str, str]:
+        """A Go file declaring MetricsScraper with `fields` as written, after `prelude`."""
+        body = "".join(f"\t{f}\n" for f in fields)
+        return f"package controller\n\n{prelude}type {SCRAPER_TYPE} struct {{\n{body}}}\n", "self-test metrics_scrapers.go"
+
+    namespace = 'Namespace string `json:"namespace"`'
+    pod_labels = 'PodLabels map[string]string `json:"podLabels,omitempty"`'
+    ports = 'Ports []intstr.IntOrString `json:"ports,omitempty"`'
+    scraper_cases: list[tuple[str, tuple[str, str], tuple[str, str] | None, str | None]] = [
+        ("the binary decodes every field an entry may carry",
+         values_schema("namespace", "podLabels", "ports"), scraper_go(namespace, pod_labels, ports), None),
+        ("the binary decodes a field the chart does not admit",
+         values_schema("namespace"), scraper_go(namespace, pod_labels), None),
+        ("the chart admits a field the binary lacks",
+         values_schema("namespace", "podLabels", "ports"), scraper_go(namespace, pod_labels),
+         "carry ports, which MetricsScraper at operator-vX has no field for"),
+        ("the chart admits a field the binary lacks, with no $ref on the way",
+         values_schema("namespace", "ports", via_ref=False), scraper_go(namespace), "carry ports"),
+        ("a field tagged \"-\" is never decoded",
+         values_schema("namespace", "ports"), scraper_go(namespace, 'Ports []int32 `json:"-"`'), "carry ports"),
+        ("an unexported field is never decoded",
+         values_schema("namespace", "ports"), scraper_go(namespace, 'ports []int32 `json:"ports"`'), "carry ports"),
+        ("a field inside a comment decodes nothing",
+         values_schema("namespace", "ports"), scraper_go(namespace, '// Ports []int32 `json:"ports"`'), "carry ports"),
+        ("another type's field is not MetricsScraper's",
+         values_schema("namespace", "ports"),
+         scraper_go(namespace, prelude='type other struct {\n\tPorts []int32 `json:"ports"`\n}\n\n'), "carry ports"),
+        ("a release defining no --tenant-metrics-scrapers leaves the flag to check D",
+         values_schema("namespace", "ports"), None, None),
+    ]
+
     failures: list[str] = []
     results = [(label, crd_contract_skew(texts(chart), texts(binary), "operator-vX"), want)
                for label, chart, binary, want in cases]
     results += [(label, flag_contract_skew(chart, binary, "operator-vX"), want)
                 for label, chart, binary, want in flag_cases]
+    results += [(label, scraper_field_skew(schema, source, "operator-vX"), want)
+                for label, schema, source, want in scraper_cases]
     stops = 0
     # Either side parsing to nothing stops the gate as unable to evaluate, never
     # a pass: an empty set on either side makes the comparison true whatever the
-    # chart passes.
-    for label, chart, binary in [
-        ("an args block naming no flag", deployment(), main_go("a")),
-        ("a main.go defining no flag", deployment("--a=1"), main_go()),
+    # chart passes. So does an entry schema admitting fields it does not name,
+    # and a field whose JSON name the reader would have to guess.
+    for label, attempt in [
+        ("an args block naming no flag", lambda: flag_contract_skew(deployment(), main_go("a"), "operator-vX")),
+        ("a main.go defining no flag", lambda: flag_contract_skew(deployment("--a=1"), main_go(), "operator-vX")),
+        ("an entry schema naming no field",
+         lambda: scraper_field_skew(values_schema(), scraper_go(namespace), "operator-vX")),
+        ("an entry schema admitting fields it does not name",
+         lambda: scraper_field_skew(values_schema("namespace", entry_extra={"additionalProperties": True}),
+                                    scraper_go(namespace), "operator-vX")),
+        ("an entry schema admitting fields by pattern",
+         lambda: scraper_field_skew(values_schema("namespace", entry_extra={"patternProperties": {"^x-": {}}}),
+                                    scraper_go(namespace), "operator-vX")),
+        ("an open entry schema, whatever release appVersion names",
+         lambda: scraper_field_skew(values_schema("namespace", entry_extra={"additionalProperties": True}),
+                                    None, "operator-vX")),
+        ("a $ref outside the schema",
+         lambda: scraper_field_skew(("{\"properties\": {\"networkPolicy\": {\"$ref\": \"other.json#/np\"}}}",
+                                     "self-test values.schema.json"), scraper_go(namespace), "operator-vX")),
+        ("a source declaring no MetricsScraper",
+         lambda: scraper_field_skew(values_schema("namespace"),
+                                    ("package controller\n", "self-test metrics_scrapers.go"), "operator-vX")),
+        ("an untagged field",
+         lambda: scraper_field_skew(values_schema("namespace"), scraper_go("Namespace string"), "operator-vX")),
+        ("a MetricsScraper whose every field is tagged \"-\", which decodes nothing",
+         lambda: scraper_field_skew(values_schema("namespace"), scraper_go('Namespace string `json:"-"`'),
+                                    "operator-vX")),
+        ("an embedded field",
+         lambda: scraper_field_skew(values_schema("namespace"), scraper_go(namespace, "Selector"), "operator-vX")),
     ]:
         try:
-            flag_contract_skew(chart, binary, "operator-vX")
+            attempt()
         except SystemExit as stopped:
             ok = stopped.code == EXIT_CANNOT_EVALUATE
             outcome = f"stopped with exit {stopped.code}"
@@ -668,8 +915,8 @@ def self_test() -> int:
 def _parse_args() -> argparse.Namespace:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--list', action='store_true', help='print every contract term checked, not only the failures')
-    ap.add_argument('--release', action='store_true', help='fail on CRD and flag skew too, as the charts-oci publication gate does')
-    ap.add_argument('--self-test', action='store_true', help="prove the CRD and flag comparisons report skew and ignore what they should")
+    ap.add_argument('--release', action='store_true', help='fail on CRD, flag and scraper-field skew too, as the charts-oci publication gate does')
+    ap.add_argument('--self-test', action='store_true', help="prove the CRD, flag and scraper-field comparisons report skew and ignore what they should")
     return ap.parse_args()
 
 

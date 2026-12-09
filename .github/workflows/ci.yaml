@@ -954,12 +954,14 @@ jobs:
   # rather than a mispaired release.
   #
   # The CRD half of the contract — the chart's CRDs decoding the same fields as
-  # the binary's — and the flags the chart passes are reported here as a
-  # publication hold rather than failed: the chart's CRDs are generated from
-  # this tree's Go types and its flags are the ones this tree's binary defines,
-  # so a CRD change or a new flag always merges ahead of the release that
-  # carries it. release.yaml's charts-oci job runs the same gate with --release
-  # and holds the operator chart until appVersion names that release.
+  # the binary's — the flags the chart passes and the fields a
+  # tenantMetricsScrapers entry may carry are reported here as a publication
+  # hold rather than failed: the chart's CRDs are generated from this tree's Go
+  # types, its flags are the ones this tree's binary defines and its scraper
+  # fields the ones that binary decodes, so a CRD change, a new flag or a new
+  # scraper field always merges ahead of the release that carries it.
+  # release.yaml's charts-oci job runs the same gate with --release and holds
+  # the operator chart until appVersion names that release.
   #
   # fetch-depth: 0 because the check resolves appVersion to source through the
   # release tag, and a shallow checkout has no tags to resolve it with.
