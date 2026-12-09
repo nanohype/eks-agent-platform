@@ -369,6 +369,17 @@ func main() {
 			gatewayReconciler.GuardrailID = opConfig.BaselineGuardrailID
 			gatewayReconciler.GuardrailVersion = opConfig.BaselineGuardrailVersion
 		}
+		if awsClients != nil {
+			// A new version of the environment's guardrail is a new value in the
+			// two parameters landing-zone's agent-iam writes, and a baseline can
+			// be published after this process read its keys. Neither is a chart
+			// value, so nothing restarts the pod when one lands. The reconciler
+			// reads the two keys again on an interval instead of keeping the
+			// values above for the life of the process.
+			gatewayReconciler.ResolveBaseline = func(ctx context.Context) (string, string, error) {
+				return operatorconfig.BaselineGuardrail(ctx, awsClients.SSM, clusterName)
+			}
+		}
 		if err := gatewayReconciler.SetupWithManager(mgr); err != nil {
 			return fmt.Errorf("register the ModelGateway reconciler: %w", err)
 		}

@@ -24,9 +24,12 @@ There is no guardrail component in this tree either. A model route that names no
 back to the cluster's baseline guardrail, which is the environment's: landing-zone's
 `bedrock-guardrail`, one per environment. landing-zone's `agent-iam` publishes its id and numbered
 version at `/eks-agent-platform/<cluster>/agent-iam/guardrail_id` and `guardrail_version`. The
-operator reads them once, at startup, and does not re-read them while it runs; a periodic re-read
-is not implemented. A new version therefore reaches gateways once the operator restarts:
-`kubectl --context <cluster> rollout restart deployment -n eks-agent-platform -l app.kubernetes.io/name=operator`.
+operator reads them at startup and again every five minutes while it runs. A new version, or a
+baseline published after the operator started, reaches every Ready gateway within about seven
+minutes (the five-minute re-read plus a Ready gateway's two-minute recheck), with no restart. A
+read that fails keeps the version read last, and the operator logs the failure. A baseline
+withdrawn from SSM is withdrawn from the routes too, and each gateway's `GuardrailUnenforced`
+condition names them.
 
 ## Dependency graph
 
@@ -92,6 +95,10 @@ Consumers:
   - this tree's: `kill-switch.event_bus_name`, the `cost-pipeline.athena_workgroup`,
     `cost-pipeline.athena_database` and `cost-pipeline.cur_table_name` that `cost-access`
     republishes, and `eval-runtime.runner_namespace` and `eval-runtime.eval_reports_bucket`.
+
+  It reads three of them again while it runs: `agent-iam.guardrail_id` and
+  `agent-iam.guardrail_version` every five minutes, and `managed-monitoring.amp_endpoint` at most
+  every five minutes until it has one.
 
 ## Backends
 

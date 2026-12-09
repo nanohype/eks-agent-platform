@@ -242,7 +242,39 @@ func AMPEndpoint(ctx context.Context, ssmClient awsclients.SSM, clusterName, env
 	if clusterName == "" {
 		return "", fmt.Errorf("operatorconfig: cluster name is required")
 	}
-	name := clusterPrefix(clusterName) + ampEndpointKey
+	return readOptional(ctx, ssmClient, clusterPrefix(clusterName)+ampEndpointKey)
+}
+
+// baselineGuardrailKeys are the two keys BaselineGuardrail reads, decoded by
+// the same Config.assign arms Load's sweep goes through.
+var baselineGuardrailKeys = []string{"agent-iam/guardrail_id", "agent-iam/guardrail_version"}
+
+// BaselineGuardrail reads just the cluster's baseline guardrail: the id and
+// numbered version landing-zone's agent-iam publishes. The ModelGateway
+// reconciler reads them again through this on an interval, so a new guardrail
+// version, or a baseline published after the operator started, reaches the
+// gateways without a restart.
+//
+// A key not published reads as empty, as it does in Load: no baseline, which
+// the reconciler reports on every route it leaves unguarded. Any other failure
+// is an error, and says nothing about the guardrail.
+func BaselineGuardrail(ctx context.Context, ssmClient awsclients.SSM, clusterName string) (id, version string, err error) {
+	if clusterName == "" {
+		return "", "", fmt.Errorf("operatorconfig: cluster name is required")
+	}
+	cfg := &Config{}
+	for _, key := range baselineGuardrailKeys {
+		value, err := readOptional(ctx, ssmClient, clusterPrefix(clusterName)+key)
+		if err != nil {
+			return "", "", err
+		}
+		cfg.assign(key, value)
+	}
+	return cfg.BaselineGuardrailID, cfg.BaselineGuardrailVersion, nil
+}
+
+// readOptional reads one parameter, answering "" for one that does not exist.
+func readOptional(ctx context.Context, ssmClient awsclients.SSM, name string) (string, error) {
 	out, err := ssmClient.GetParameter(ctx, &ssm.GetParameterInput{
 		Name:           &name,
 		WithDecryption: ptrBool(true),

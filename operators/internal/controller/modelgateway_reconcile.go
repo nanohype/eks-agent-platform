@@ -15,14 +15,17 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/utils/clock"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	agentsv1alpha1 "github.com/nanohype/eks-agent-platform/operators/api/agents/v1alpha1"
 	platformv1alpha1 "github.com/nanohype/eks-agent-platform/operators/api/platform/v1alpha1"
@@ -319,6 +322,75 @@ type guardrail struct {
 // to a number, so a ref always names a numbered version and never the draft.
 func refGuardrail(ref *agentsv1alpha1.GuardrailRef) guardrail {
 	return guardrail{id: ref.Name, version: strconv.FormatInt(int64(ref.Version), 10)}
+}
+
+// baselineRereadInterval is how long passes serve the baseline guardrail last
+// read before one reads it from SSM again. A new version that landing-zone
+// publishes, or a baseline published after the operator started, reaches a
+// Ready gateway within this plus readyRecheckInterval, with no restart. It
+// matches the AMP endpoint's re-resolve interval (promResolveBackoff), for the
+// same reason: it costs one read of each key per interval, however many
+// gateways the cluster runs.
+const baselineRereadInterval = 5 * time.Minute
+
+// baselineReadTimeout bounds one read of the baseline guardrail. A read that
+// hangs then holds up only the pass that made it, and ends before the next
+// read is due, so two reads never race to store their answers.
+const baselineReadTimeout = 30 * time.Second
+
+// baseline is the cluster's baseline guardrail for this pass: the one
+// resolveGuardrail falls back to for a route that names none and whose gateway
+// sets no default.
+//
+// The first pass reads it from SSM, because the value read at startup can be
+// old by then: a replica that waited for the leader lease read it when it
+// started. After that, the first pass to find baselineRereadInterval gone since
+// the last read reads it again, and the passes that run meanwhile serve the
+// value they find. A key that is not published reads as empty, as it does at
+// startup, so a baseline landing-zone withdraws leaves the routes too, and
+// GuardrailUnenforced names each one. A read that fails keeps the value read
+// last instead of failing every gateway's pass on an SSM error, and the next
+// read is an interval later.
+func (r *ModelGatewayReconciler) baseline(ctx context.Context) guardrail {
+	r.baselineMu.Lock()
+	last := guardrail{id: r.GuardrailID, version: r.GuardrailVersion}
+	now := r.now()
+	due := r.ResolveBaseline != nil && !now.Before(r.baselineDue)
+	if due {
+		r.baselineDue = now.Add(baselineRereadInterval)
+	}
+	r.baselineMu.Unlock()
+	if !due {
+		return last
+	}
+
+	readCtx, cancel := context.WithTimeout(ctx, baselineReadTimeout)
+	defer cancel()
+	id, version, err := r.ResolveBaseline(readCtx)
+	logger := log.FromContext(ctx)
+	if err != nil {
+		logger.Error(err, "could not read the cluster's baseline guardrail; routes keep the one read last",
+			"guardrailID", last.id, "guardrailVersion", last.version, "retryAfter", baselineRereadInterval)
+		return last
+	}
+	read := guardrail{id: id, version: version}
+	r.baselineMu.Lock()
+	r.GuardrailID, r.GuardrailVersion = read.id, read.version
+	r.baselineMu.Unlock()
+	if read != last {
+		logger.Info("the cluster's baseline guardrail changed; each gateway takes it on its next pass",
+			"guardrailID", read.id, "guardrailVersion", read.version,
+			"previousGuardrailID", last.id, "previousGuardrailVersion", last.version)
+	}
+	return read
+}
+
+// now is the current time as Clock reads it.
+func (r *ModelGatewayReconciler) now() time.Time {
+	if r.Clock == nil {
+		return clock.RealClock{}.Now()
+	}
+	return r.Clock.Now()
 }
 
 // numberedVersion matches a guardrail version Bedrock numbers, the same range
@@ -1072,7 +1144,7 @@ func (r *ModelGatewayReconciler) reconcileSelf(ctx context.Context, mg *agentsv1
 		return gatewayReconcileResult{phase: phasePending, waitingOn: tenantSAReleaseMessage}, nil
 	}
 
-	endpoint, unguarded, err := r.ensureGatewayResources(ctx, mg, platform, guardrail{id: r.GuardrailID, version: r.GuardrailVersion})
+	endpoint, unguarded, err := r.ensureGatewayResources(ctx, mg, platform, r.baseline(ctx))
 	if err != nil {
 		if errors.Is(err, errGatewayCRDsNotInstalled) {
 			return gatewayReconcileResult{phase: phasePending, waitingOn: gatewayPrerequisitesMessage}, nil
