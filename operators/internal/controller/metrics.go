@@ -174,13 +174,40 @@ var evalIdentityUnboundTotal = prometheus.NewCounterVec(
 // leave every new version landing-zone publishes unapplied, and a baseline gone
 // from SSM is one the next operator start will not find. A read cut short
 // because the operator is stopping is not counted. Zero is the healthy value.
-var baselineGuardrailUnreadableTotal = prometheus.NewCounterVec(
-	prometheus.CounterOpts{
-		Name: "agents_baseline_guardrail_unreadable_total",
-		Help: "Reads of the cluster's baseline guardrail that left every gateway on the one read last: the read failed (reason read_failed), or SSM held no guardrail a route can carry (reason not_applicable).",
-	},
-	[]string{"reason"},
-)
+var baselineGuardrailUnreadableTotal = newBaselineGuardrailUnreadableTotal()
+
+// baselineUnreadableCounter is agents_baseline_guardrail_unreadable_total with
+// one counter per reason, each created with it. A read is counted through its
+// reason's field, so every reason counted is one the counter starts with.
+type baselineUnreadableCounter struct {
+	vec *prometheus.CounterVec
+	// readFailed: the read itself failed.
+	readFailed prometheus.Counter
+	// notApplicable: SSM answered with no baseline a route can carry, while the
+	// reconciler held one that can.
+	notApplicable prometheus.Counter
+}
+
+// newBaselineGuardrailUnreadableTotal builds the counter with every reason
+// already at zero. A labelled series is exported only once its label value is
+// first used, and increase() over a series that first appears at an event reads
+// that event as where it starts, not as an increase, so a rule over a counter
+// with no series yet misses the first read it could not use. Creating each
+// reason's counter here exports its series from the start.
+func newBaselineGuardrailUnreadableTotal() baselineUnreadableCounter {
+	vec := prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Name: "agents_baseline_guardrail_unreadable_total",
+			Help: "Reads of the cluster's baseline guardrail that left every gateway on the one read last: the read failed (reason read_failed), or SSM held no guardrail a route can carry (reason not_applicable).",
+		},
+		[]string{"reason"},
+	)
+	return baselineUnreadableCounter{
+		vec:           vec,
+		readFailed:    vec.WithLabelValues("read_failed"),
+		notApplicable: vec.WithLabelValues("not_applicable"),
+	}
+}
 
 // forgetPlatformSeries drops every series a Platform owns. Called as the
 // Platform's finalizer is released, so a deleted Platform leaves no stale count
@@ -205,6 +232,6 @@ func init() {
 		killSwitchUnroutedTotal, fleetReadyAgents, evalSuiteScore,
 		sloBurnRate, sloHoldActive, sloHoldUnobservedTotal,
 		budgetSpendUnreadableTotal, scheduleGroupTagsUnconvergedTotal,
-		evalIdentityUnboundTotal, baselineGuardrailUnreadableTotal,
+		evalIdentityUnboundTotal, baselineGuardrailUnreadableTotal.vec,
 	)
 }

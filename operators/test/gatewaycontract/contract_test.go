@@ -87,6 +87,41 @@ func TestEveryRouteFitsTheDataPlaneCRDs(t *testing.T) {
 	}
 }
 
+// TestAConditionMessageOverItsLimitRefusesTheWholeStatusWrite is why the
+// operator cuts a condition's message to fit: the API server holds it to 32768
+// characters, as every CRD here declares, and refuses a status write carrying
+// a longer one whole, the phase and the condition meant to report a failure
+// with it. At the limit, the same write is stored.
+func TestAConditionMessageOverItsLimitRefusesTheWholeStatusWrite(t *testing.T) {
+	ctx := context.Background()
+	ref := &agentsv1alpha1.GuardrailRef{Name: "routegr", Version: 7}
+	mg := fetch(ctx, t, newGateway(ctx, t, []agentsv1alpha1.ModelRouteSpec{
+		{Name: "claude", ModelFamily: "anthropic", ModelID: "anthropic.claude-sonnet-4-6-v1:0", GuardrailRef: ref},
+	}))
+	write := func(length int) error {
+		failed := mg.DeepCopy()
+		failed.Status.Phase = "Failed"
+		failed.Status.Conditions = []metav1.Condition{{
+			Type: "RoutesReconciled", Status: metav1.ConditionFalse, Reason: "ResourceRefused",
+			Message: strings.Repeat("x", length), LastTransitionTime: metav1.Now(), ObservedGeneration: mg.Generation,
+		}}
+		return k8sClient.Status().Update(ctx, failed)
+	}
+
+	if err := write(32769); !apierrors.IsInvalid(err) || !strings.Contains(err.Error(), "message") {
+		t.Fatalf("a 32769-character message: got %v, want the status write refused as invalid for its message", err)
+	}
+	if got := fetch(ctx, t, mg); got.Status.Phase == "Failed" || len(got.Status.Conditions) != len(mg.Status.Conditions) {
+		t.Errorf("the refused write stored phase %q and %d condition(s); want none of it stored", got.Status.Phase, len(got.Status.Conditions))
+	}
+	if err := write(32768); err != nil {
+		t.Fatalf("a 32768-character message: %v, want the write stored", err)
+	}
+	if got := fetch(ctx, t, mg); got.Status.Phase != "Failed" {
+		t.Errorf("the write at the limit stored phase %q, want Failed", got.Status.Phase)
+	}
+}
+
 // TestADataPlaneWithoutBodyMutationFailsTheGateway is what strict validation is
 // for. Written without it, a route carrying bodyMutation on an Envoy AI Gateway
 // whose AIGatewayRoute has no such field is stored without the field, and the

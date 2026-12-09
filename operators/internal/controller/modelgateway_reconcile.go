@@ -384,14 +384,14 @@ func (r *ModelGatewayReconciler) baseline(ctx context.Context) guardrail {
 		if ctx.Err() != nil {
 			return last
 		}
-		baselineGuardrailUnreadableTotal.WithLabelValues(baselineReadFailed).Inc()
+		baselineGuardrailUnreadableTotal.readFailed.Inc()
 		logger.Error(err, "could not read the cluster's baseline guardrail; routes keep the one read last",
 			"guardrailID", last.id, "guardrailVersion", last.version, "retryAfter", baselineRereadInterval)
 		return last
 	}
 	read := guardrail{id: id, version: version}
 	if last.applicable() && !read.applicable() {
-		baselineGuardrailUnreadableTotal.WithLabelValues(baselineNotApplicable).Inc()
+		baselineGuardrailUnreadableTotal.notApplicable.Inc()
 		logger.Error(errBaselineNotApplicable, "the cluster's baseline guardrail in SSM is not one a route can carry; routes keep the one read last",
 			"foundGuardrailID", read.id, "foundGuardrailVersion", read.version,
 			"guardrailID", last.id, "guardrailVersion", last.version)
@@ -407,15 +407,6 @@ func (r *ModelGatewayReconciler) baseline(ctx context.Context) guardrail {
 	}
 	return read
 }
-
-// The reasons agents_baseline_guardrail_unreadable_total counts a read under.
-const (
-	// baselineReadFailed: the read itself failed.
-	baselineReadFailed = "read_failed"
-	// baselineNotApplicable: SSM answered with no baseline a route can carry,
-	// while the reconciler held one that can.
-	baselineNotApplicable = "not_applicable"
-)
 
 // errBaselineNotApplicable is what a read that kept the baseline because SSM
 // holds none a route can carry logs as its error.
