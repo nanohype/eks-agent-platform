@@ -8,6 +8,8 @@ package controller
 
 import (
 	"context"
+	"fmt"
+	"path"
 	"slices"
 	"testing"
 	"time"
@@ -256,40 +258,8 @@ func TestEnsureAppProjectScopesTheTenant(t *testing.T) {
 			t.Errorf("sourceRepos contains \"*\" — a tenant could sync manifests from any repository")
 		}
 	}
-	// namespaceResourceBlacklist — the deny half. The whitelist above stays
-	// {*,*} because a tenant deploys arbitrary application resources; what it
-	// must not deploy is the gateway data plane or a network policy of its own.
-	// Without the gateway groups a tenant's Application can create a route kind
-	// in its own namespace naming another tenant's Gateway as parentRef, which
-	// the destination scoping does not stop because the object never leaves the
-	// tenant's namespace. Without the network policy kinds it can ship a policy
-	// that widens the operator's, since policies are additive allow-lists.
-	//
-	// Asserted as the deny is written: the operator-owned groups whole, so a new
-	// kind in any of them is covered without editing anything, and
-	// networking.k8s.io by its one kind, so the Ingress a tenant's application
-	// ships stays creatable.
-	denied, _, _ := unstructured.NestedSlice(ap.Object, "spec", "namespaceResourceBlacklist")
-	deniedKinds := map[string][]string{}
-	for _, raw := range denied {
-		e, _ := raw.(map[string]interface{})
-		g, _ := e["group"].(string)
-		k, _ := e["kind"].(string)
-		deniedKinds[g] = append(deniedKinds[g], k)
-	}
-	routes := "a tenant Application could create a route there naming another tenant's Gateway as parentRef"
-	for _, want := range []struct{ group, kind, why string }{
-		{"gateway.networking.k8s.io", "*", routes},
-		{"aigateway.envoyproxy.io", "*", routes},
-		{"gateway.envoyproxy.io", "*", "a tenant Application could restyle its Gateway's proxy or rewrite a rate limit"},
-		{"networking.k8s.io", "NetworkPolicy", "a tenant Application could widen the operator's network policies, " +
-			"and denying the group would refuse the Ingress it may ship"},
-		{"cilium.io", "*", "a tenant Application could widen the operator's network policies with a CiliumNetworkPolicy"},
-	} {
-		if got := deniedKinds[want.group]; !slices.Equal(got, []string{want.kind}) {
-			t.Errorf("namespaceResourceBlacklist denies %q in %s, want %q alone: %s", got, want.group, want.kind, want.why)
-		}
-	}
+	// namespaceResourceBlacklist — the deny half, held by assertTenantDenyList.
+	assertTenantDenyList(t, ap)
 
 	// The whitelist must NOT be narrowed to a kind list: that is the option that
 	// breaks ordinary app deployment, and it fails at admission naming a kind
@@ -313,4 +283,94 @@ func TestEnsureAppProjectScopesTheTenant(t *testing.T) {
 				"outside the org", repo)
 		}
 	}
+}
+
+// TestEnsureAppProjectDeniesTheSameKindsOnTheVClusterTier: the deny list is the
+// project's, so it binds an Application whichever destination it syncs to,
+// the vcluster tier's virtual cluster among them. A vcluster Platform's
+// project carries the same list as a namespace one.
+func TestEnsureAppProjectDeniesTheSameKindsOnTheVClusterTier(t *testing.T) {
+	p := newHoldPlatform()
+	p.Spec.Isolation = isolationVCluster
+	r := newHoldReconciler(t, p)
+	r.VClusterCfg = VClusterConfig{ChartRepoURL: "https://charts.loft.sh", ChartVersion: "0.36.1"}
+	if err := r.ensureAppProject(context.Background(), p); err != nil {
+		t.Fatalf("ensureAppProject: %v", err)
+	}
+	ap := &unstructured.Unstructured{}
+	ap.SetGroupVersionKind(appProjectGVK)
+	if err := r.Get(context.Background(), client.ObjectKey{Namespace: argoCDNamespace, Name: p.Name}, ap); err != nil {
+		t.Fatalf("get AppProject: %v", err)
+	}
+	dests, _, _ := unstructured.NestedSlice(ap.Object, "spec", "destinations")
+	servers := make([]string, 0, len(dests))
+	for _, raw := range dests {
+		d, _ := raw.(map[string]interface{})
+		s, _ := d["server"].(string)
+		servers = append(servers, s)
+	}
+	if !slices.Contains(servers, vclusterInClusterServer(p)) {
+		t.Fatalf("the vcluster tier's project has no destination for its virtual cluster, %s: %v", vclusterInClusterServer(p), servers)
+	}
+	assertTenantDenyList(t, ap)
+}
+
+// assertTenantDenyList holds a Platform AppProject's namespaceResourceBlacklist
+// to the four groups a tenant's Application may not write, whole, and to
+// nothing else. Then it reads the list as Argo CD does, so what it promises is
+// held directly: the gateway's kinds and Cilium's are refused, and a
+// NetworkPolicy, the ingress a tenant chart ships, stays creatable.
+func assertTenantDenyList(t *testing.T, ap *unstructured.Unstructured) {
+	t.Helper()
+	denied, _, _ := unstructured.NestedSlice(ap.Object, "spec", "namespaceResourceBlacklist")
+	got := make([]string, 0, len(denied))
+	for _, raw := range denied {
+		e, _ := raw.(map[string]interface{})
+		got = append(got, fmt.Sprintf("%v/%v", e["group"], e["kind"]))
+	}
+	want := []string{"aigateway.envoyproxy.io/*", "cilium.io/*", "gateway.envoyproxy.io/*", "gateway.networking.k8s.io/*"}
+	slices.Sort(got)
+	if !slices.Equal(got, want) {
+		t.Errorf("namespaceResourceBlacklist = %v, want %v: each operator- or cluster-owned group whole, and nothing "+
+			"else, since every entry refuses a kind some tenant application may ship", got, want)
+	}
+
+	routes := "a tenant Application could create a route naming another tenant's Gateway as parentRef"
+	for _, c := range []struct {
+		group, kind string
+		refused     bool
+		why         string
+	}{
+		{"gateway.networking.k8s.io", "HTTPRoute", true, routes},
+		{"aigateway.envoyproxy.io", "AIGatewayRoute", true, routes},
+		{"gateway.envoyproxy.io", "EnvoyProxy", true, "a tenant Application could restyle its Gateway's proxy"},
+		{"gateway.envoyproxy.io", "BackendTrafficPolicy", true, "a tenant Application could rewrite a rate limit"},
+		{"cilium.io", "CiliumNetworkPolicy", true, "a tenant Application could widen the operator's network policies, or narrow them with deny rules"},
+		{"cilium.io", "CiliumEnvoyConfig", true, "a tenant Application could reconfigure the proxy Cilium runs for its pods"},
+		{"networking.k8s.io", "NetworkPolicy", false, "the tenant chart ships its own, declaring the ingress its application serves"},
+		{"networking.k8s.io", "Ingress", false, "a tenant's application ships its own Ingress"},
+		{"apps", "Deployment", false, "a tenant deploys its application"},
+		{"", "Service", false, "a tenant's application ships its own Service"},
+	} {
+		if got := argoCDRefuses(denied, c.group, c.kind); got != c.refused {
+			t.Errorf("the project refuses %s.%s = %v, want %v: %s", c.kind, c.group, got, c.refused, c.why)
+		}
+	}
+}
+
+// argoCDRefuses reports whether a project's namespaceResourceBlacklist refuses
+// kind in group, matching as Argo CD does: an entry refuses a resource when its
+// kind, then its group, each match as a glob.
+func argoCDRefuses(blacklist []interface{}, group, kind string) bool {
+	for _, raw := range blacklist {
+		e, _ := raw.(map[string]interface{})
+		g, _ := e["group"].(string)
+		k, _ := e["kind"].(string)
+		kindMatches, _ := path.Match(k, kind)
+		groupMatches, _ := path.Match(g, group)
+		if kindMatches && groupMatches {
+			return true
+		}
+	}
+	return false
 }

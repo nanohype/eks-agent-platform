@@ -586,7 +586,7 @@ func (r *PlatformReconciler) ensureAppProject(ctx context.Context, p *platformv1
 // so an allow-list of kinds would fail at admission naming a kind rather than a
 // policy, for workloads that were never the concern.
 //
-// The concerns are the gateway data plane and the network boundary.
+// The concerns are the gateway data plane and Cilium's policy.
 //
 // A tenant declares a ModelGateway CR and the operator renders the Gateway, its
 // AIGatewayRoute, the AIServiceBackends and the policies; nothing a tenant ships
@@ -594,24 +594,28 @@ func (r *PlatformReconciler) ensureAppProject(ctx context.Context, p *platformv1
 // create an HTTPRoute or AIGatewayRoute in its OWN namespace naming another
 // tenant's Gateway as parentRef — Gateway API permits a cross-namespace parent,
 // and the destination scoping does not stop it because the object never leaves
-// the tenant's namespace. The listener's allowedRoutes: Same closes that today,
-// and this closes the step before it: with no route kind creatable, there is
+// the tenant's namespace. The listener's allowedRoutes: Same closes that, and
+// this closes the step before it: with no route kind creatable, there is
 // nothing to attach.
 //
 // The operator's network policies select every pod in the tenant namespace, in
-// both directions, and network policies are additive allow-lists, so a policy a
-// tenant ships can only widen them. One NetworkPolicy allowing every egress
-// destination would let a model call leave without passing the tenant's
-// gateway, so neither its guardrail nor its attribution sees it, and would lift
-// the sandbox pods' exclusion of the instance metadata endpoint. A
-// CiliumNetworkPolicy allowing the same is unioned the same way.
+// both directions, and a CiliumNetworkPolicy a tenant ships is evaluated with
+// them. An allow rule widens them: one allowing every egress destination would
+// let a model call leave without passing the tenant's gateway, so neither its
+// guardrail nor its attribution sees it, and would lift the sandbox pods'
+// exclusion of the instance metadata endpoint. A deny rule, which Cilium applies
+// ahead of any allow, narrows them, and could cut a workload's telemetry off. No
+// tenant contract ships a Cilium kind.
 //
-// The gateway groups and cilium.io are denied by group: every kind in them is
-// the operator's or the cluster's — the data plane, its backends and traffic
-// policies, and Cilium's policies and the network configuration it reads — so
-// the group is the honest boundary, and it does not have to be revisited when
-// one of them adds a kind. networking.k8s.io is denied by kind, NetworkPolicy
-// alone, since it also holds the Ingress a tenant's application may ship.
+// NetworkPolicy stays creatable: the tenant chart ships its own, declaring the
+// ingress its application serves (see ensureTenantIngressPolicy). One that
+// declares egress widens the boundary as a Cilium allow rule would, but this
+// list matches kinds, not content, so refusing it is admission control's job.
+//
+// Each group is denied whole: every kind in them is the operator's or the
+// cluster's — the data plane, its backends and traffic policies, and Cilium's
+// policies and the network configuration it reads — so the group is the honest
+// boundary, and it does not have to be revisited when one of them adds a kind.
 //
 // This constrains ArgoCD Applications in the tenant's project, whichever
 // destination they sync to. The operator writes these objects through its own
@@ -630,9 +634,6 @@ func tenantDeniedNamespacedKinds() []interface{} {
 		// tenant restyle the proxy its own Gateway runs, and BackendTrafficPolicy
 		// the one that would let it rewrite a rate limit.
 		map[string]interface{}{"group": "gateway.envoyproxy.io", "kind": "*"},
-		// The standard network policy, by kind: the group's Ingress stays the
-		// tenant's to ship.
-		map[string]interface{}{"group": "networking.k8s.io", "kind": "NetworkPolicy"},
 		// Cilium: CiliumNetworkPolicy, and the Envoy, local-redirect and node
 		// configuration beside it.
 		map[string]interface{}{"group": "cilium.io", "kind": "*"},
