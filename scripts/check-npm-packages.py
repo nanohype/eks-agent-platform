@@ -75,7 +75,7 @@ GITHUB_REPOSITORY = re.compile(r"^https://github\.com/[\w.-]+/[\w.-]+$")
 # A publishConfig key that names the registry for one scope.
 SCOPED_REGISTRY = re.compile(r"^@[^/:]+:registry$")
 # The names this repository releases, and so the only ones a public member may carry.
-PACKAGE_NAME = re.compile(r"^@nanohype/eks-agent-[a-z0-9]+(?:-[a-z0-9]+)*$")
+PACKAGE_NAME = re.compile(r"@nanohype/eks-agent-[a-z0-9]+(?:-[a-z0-9]+)*")
 
 
 def manifest(directory: pathlib.Path) -> dict:
@@ -149,7 +149,7 @@ def problems(directory: pathlib.Path, pkg: dict, repository: str) -> list[str]:
     """How this package departs from what release.yaml's publish relies on, or nothing."""
     found: list[str] = []
     name = pkg.get("name")
-    if not isinstance(name, str) or not PACKAGE_NAME.match(name):
+    if not isinstance(name, str) or not PACKAGE_NAME.fullmatch(name):
         found.append(
             f"name is {name!r}, not @nanohype/eks-agent-<name>; the publish takes every public "
             "member, so it would go out under that name"
@@ -255,6 +255,7 @@ def self_test() -> int:
         ("a doubled hyphen", variant(name="@nanohype/eks-agent--core"), False),
         ("an upper-case name", variant(name="@nanohype/eks-agent-Core"), False),
         ("a trailing hyphen", variant(name="@nanohype/eks-agent-core-"), False),
+        ("a trailing newline", variant(name="@nanohype/eks-agent-core\n"), False),
         ("another repository", variant(repository__url="https://github.com/o/other.git"), False),
         ("a git+https spelling", variant(repository__url="git+" + repo), False),
         ("no directory", variant(repository={"type": "git", "url": repo}), False),

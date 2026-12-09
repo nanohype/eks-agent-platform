@@ -91,8 +91,9 @@ WHAT THIS CHECKS
        entry schema has to refuse every field it does not name, or a clean
        comparison of the ones it names would say nothing about the rest, so
        an open one stops the gate. Types are not compared, as C compares no
-       types: a value of the wrong type fails the same decode, but the schema
-       and the Go type are written together, in one change, and read alike.
+       types, so a field whose type the schema changes after its appVersion's
+       release passes E while that release refuses the new form at startup.
+       Change a field's type under a new name, which E then holds.
 
 The appVersion is resolved to source through the release tag (`operator-v<X>`),
 which is the only thing that builds an image — see `.github/workflows/release.yaml`.
@@ -186,9 +187,12 @@ SUPPLIED_PARAM = re.compile(r'map\[string\]any\{"name":\s*"([a-z0-9-]+)",\s*"val
 
 
 def run(*args: str) -> str:
+    """A git command's output. One that fails stops the gate as unable to
+    evaluate: it read nothing, which is not a finding about the tree."""
     proc = subprocess.run(args, cwd=ROOT, capture_output=True, text=True)
     if proc.returncode != 0:
-        sys.exit(f"FAIL: `{' '.join(args)}` exited {proc.returncode}\n{proc.stderr.strip()}")
+        print(f"FAIL: `{' '.join(args)}` exited {proc.returncode}\n{proc.stderr.strip()}", file=sys.stderr)
+        sys.exit(EXIT_CANNOT_EVALUATE)
     return proc.stdout
 
 
@@ -473,7 +477,9 @@ def scraper_type_source(ref: str) -> tuple[str, str]:
         cwd=ROOT, capture_output=True, text=True,
     )
     if proc.returncode not in (0, 1):
-        sys.exit(f"FAIL: `git grep` for {SCRAPER_TYPE} at {ref} exited {proc.returncode}\n{proc.stderr.strip()}")
+        print(f"FAIL: `git grep` for {SCRAPER_TYPE} at {ref} exited {proc.returncode}\n{proc.stderr.strip()}",
+              file=sys.stderr)
+        sys.exit(EXIT_CANNOT_EVALUATE)
     files = proc.stdout.split()
     if len(files) != 1:
         print(f"FAIL: the operator at {ref} defines --{SCRAPER_FLAG}, and {len(files)} file(s) declare "
@@ -501,6 +507,28 @@ def scraper_field_skew(schema: tuple[str, str], scraper_type: tuple[str, str] | 
         for name in admitted
         if name not in decoded
     ]
+
+
+def publication_skew(
+    chart_crds: dict[str, tuple[str, str]],
+    binary_crds: dict[str, tuple[str, str]],
+    deployment: str,
+    binary_main: str,
+    schema: tuple[str, str],
+    scraper_type_at,
+    ref: str,
+) -> list[str]:
+    """Checks C, D and E together: every finding that holds the chart's publication.
+
+    `scraper_type_at(ref)` returns (source, where) of MetricsScraper at `ref`,
+    and is asked only when that release defines --tenant-metrics-scrapers.
+    """
+    scraper_type = scraper_type_at(ref) if SCRAPER_FLAG in defined_flags(binary_main) else None
+    return (
+        crd_contract_skew(chart_crds, binary_crds, ref)
+        + flag_contract_skew(deployment, binary_main, ref)
+        + scraper_field_skew(schema, scraper_type, ref)
+    )
 
 
 def declared_parameters() -> dict[str, str | None]:
@@ -602,30 +630,28 @@ def main(listing: bool, release: bool) -> int:
             + ", ".join(sorted(appset_owned))
         )
 
-    # C. the chart's CRDs and the binary's decode the same fields and describe
-    # the same status
-    skew = crd_contract_skew(chart_crd_texts(), binary_crd_texts(tag), tag)
-    # D. the binary defines every flag the chart passes it
+    # C, D and E: the binary's CRDs decode the same fields as the chart's and
+    # describe the same status, it defines every flag the chart passes it, and
+    # it decodes every field the chart lets a scraper entry carry.
     deployment = DEPLOYMENT.read_text(encoding="utf-8")
     binary_main = run("git", "show", f"{tag}:{OPERATOR_MAIN}")
-    skew += flag_contract_skew(deployment, binary_main, tag)
+    schema = (VALUES_SCHEMA.read_text(encoding="utf-8"), str(VALUES_SCHEMA.relative_to(ROOT)))
+    skew = publication_skew(chart_crd_texts(), binary_crd_texts(tag), deployment, binary_main, schema,
+                            scraper_type_source, tag)
     passed = passed_flags(deployment) or []
     defined = defined_flags(binary_main)
+    compared = SCRAPER_FLAG in defined
     if listing:
         print(f"flags the chart passes, against {tag} ({len(passed)}):")
         for name in passed:
             print(f"  --{name:<30} {'defined' if name in defined else 'NOT DEFINED'}")
         print()
-    # E. the binary decodes every field the chart lets a scraper entry carry
-    schema = (VALUES_SCHEMA.read_text(encoding="utf-8"), str(VALUES_SCHEMA.relative_to(ROOT)))
-    scraper_type = scraper_type_source(tag) if SCRAPER_FLAG in defined else None
-    skew += scraper_field_skew(schema, scraper_type, tag)
-    if listing:
         admitted = scraper_entry_fields(*schema)
-        if scraper_type is None:
+        if not compared:
             print(f"fields a tenantMetricsScrapers entry may carry ({len(admitted)}): not compared, since "
                   f"{tag} defines no --{SCRAPER_FLAG}")
         else:
+            scraper_type = scraper_type_source(tag)
             decoded = decoded_fields(*scraper_type)
             print(f"fields a tenantMetricsScrapers entry may carry, against {SCRAPER_TYPE} in "
                   f"{scraper_type[1]} ({len(admitted)}):")
@@ -666,7 +692,7 @@ def main(listing: bool, release: bool) -> int:
            else ", its CRDs decode every field the chart's declare and describe the same status, "
                 f"it defines all {len(passed)} flag(s) the chart passes"
                 + (f", and its {SCRAPER_TYPE} decodes every field a tenantMetricsScrapers entry may carry."
-                   if scraper_type else "."))
+                   if compared else "."))
     )
     return 0
 
@@ -843,6 +869,31 @@ def self_test() -> int:
                 for label, chart, binary, want in flag_cases]
     results += [(label, scraper_field_skew(schema, source, "operator-vX"), want)
                 for label, schema, source, want in scraper_cases]
+
+    # The three checks as main() runs them, so dropping one from the verdict
+    # fails here rather than only under --release against a real tag.
+    def never_asked(ref: str) -> tuple[str, str]:
+        raise AssertionError(f"MetricsScraper was read at {ref}, which defines no --{SCRAPER_FLAG}")
+
+    same_crds = texts({"p.yaml": base})
+    results += [
+        ("the publication skew carries a scraper field the binary lacks",
+         publication_skew(same_crds, same_crds, deployment(f"--{SCRAPER_FLAG}=x"), main_go(SCRAPER_FLAG),
+                          values_schema("namespace", "ports"), lambda ref: scraper_go(namespace), "operator-vX"),
+         "carry ports, which MetricsScraper at operator-vX has no field for"),
+        ("the publication skew carries a flag the binary lacks",
+         publication_skew(same_crds, same_crds, deployment("--a=1", "--b=2"), main_go("a"),
+                          values_schema("namespace"), never_asked, "operator-vX"),
+         "passes --b, which the operator at operator-vX does not define"),
+        ("the publication skew carries a CRD field the binary lacks",
+         publication_skew(texts({"p.yaml": crd("spec.tenant", "status.phase", "status.evalRoleArn")}), same_crds,
+                          deployment("--a=1"), main_go("a"), values_schema("namespace"), never_asked, "operator-vX"),
+         "declares status.evalRoleArn"),
+        ("the publication skew asks no type of a release without the flag, and is clean",
+         publication_skew(same_crds, same_crds, deployment("--a=1"), main_go("a"),
+                          values_schema("namespace", "ports"), never_asked, "operator-vX"),
+         None),
+    ]
     stops = 0
     # Either side parsing to nothing stops the gate as unable to evaluate, never
     # a pass: an empty set on either side makes the comparison true whatever the

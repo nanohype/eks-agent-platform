@@ -112,18 +112,17 @@ REPLACE = re.compile(r'\breplace\s+"([^"]+)"')
 # value plain, single- or double-quoted.
 IMAGE_LINE = re.compile(r"""^\s*(?:-\s+)?image:[ \t]*("[^"\s]+"|'[^'\s]+'|[^\s"'#]+)""")
 
-# The start of a plain YAML value that is not a reference: a flow collection,
-# an anchor, an alias, a tag or a block scalar's indicator.
-NOT_A_REFERENCE = tuple("{[&*!|>")
-
-# What a value opening with each of those indicators is. A key's value read off
-# its line is the indicator and what follows it there, which for a block scalar
-# is `>-` with the text on the lines below, so a reader that finds one says what
-# it is rather than reading the indicator as the value.
+# The indicators a plain YAML value starts with when it is not a reference, and
+# what each one opens: a block scalar, an anchor, an alias, a tag or a flow
+# collection. A key's value read off its line is the indicator and what follows
+# it there, which for a block scalar is `>-` with the text on the lines below, so
+# a reader that finds one says what it is rather than reading the indicator as
+# the value.
 INDICATOR_KINDS = {
     "|": "a block scalar", ">": "a block scalar", "&": "an anchor", "*": "an alias",
     "!": "a tag", "{": "a flow collection", "[": "a flow collection",
 }
+NOT_A_REFERENCE = tuple(INDICATOR_KINDS)
 
 # YAML's null, as a value naming no image.
 NULLS = ("null", "Null", "NULL", "~")
@@ -185,8 +184,8 @@ def read_value(raw: str, key: str, offset: int) -> str:
     kind = INDICATOR_KINDS.get(raw[:1])
     if kind:
         raise UnreadValue(
-            f"{key} is {kind} ({raw}), not a value written on the key's own line, which is all this "
-            f"reads; write the {key} there, plain or quoted",
+            f"{key} is {kind} ({raw}), which this reads no value from; write the {key} as a plain "
+            f"or quoted value on the key's line",
             offset,
         )
     return unquote(raw)
@@ -671,12 +670,12 @@ def self_test() -> int:
             "      repository: \">-not-an-indicator\"\n"
         ),
         ([(15, ">-not-an-indicator")], [
-            "line 3: an image block's repository is a block scalar (>-), not a value written on the key's "
-            "own line, which is all this reads; write the repository there, plain or quoted",
-            "line 8: an image block's repository is a block scalar (|), not a value written on the key's "
-            "own line, which is all this reads; write the repository there, plain or quoted",
-            "line 13: an image block's tag is an alias (*pinned), not a value written on the key's own "
-            "line, which is all this reads; write the tag there, plain or quoted",
+            "line 3: an image block's repository is a block scalar (>-), which this reads no value from; "
+            "write the repository as a plain or quoted value on the key's line",
+            "line 8: an image block's repository is a block scalar (|), which this reads no value from; "
+            "write the repository as a plain or quoted value on the key's line",
+            "line 13: an image block's tag is an alias (*pinned), which this reads no value from; write the "
+            "tag as a plain or quoted value on the key's line",
         ]),
     )
     expect(
