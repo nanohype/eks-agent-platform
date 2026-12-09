@@ -10,8 +10,6 @@ import (
 	"context"
 	"fmt"
 
-	corev1 "k8s.io/api/core/v1"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 
@@ -35,30 +33,20 @@ func vclusterProjectName(p *platformv1alpha1.Platform) string {
 	return safeConcatName(PlatformNamespace(p), "vcluster")
 }
 
-// ensureVClusterSyncProject writes the vcluster Application's sync identity, its
-// ServiceAccount bound to vclusterSyncClusterRole in the tenant namespace, and
-// then the project that names it, so the project never names an identity the
-// operator has not written. The project admits the pinned chart's repository and
-// the tenant namespace alone, and no cluster-scoped kind.
+// ensureVClusterSyncProject writes the vcluster Application's project, then the
+// identity it names. The project admits the pinned chart's repository and the
+// tenant namespace alone, and no cluster-scoped kind. It comes first, so a
+// project name another writer holds stops the pass before the operator writes
+// an identity that no project of this Platform's names. Nothing syncs through
+// the project before the vcluster Application, written after both, names it.
 func (r *PlatformReconciler) ensureVClusterSyncProject(ctx context.Context, p *platformv1alpha1.Platform, cfg VClusterConfig) error {
 	ns := PlatformNamespace(p)
-	sa := &corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: vclusterSyncServiceAccount, Namespace: ns}}
-	if _, err := controllerutil.CreateOrUpdate(ctx, r.Client, sa, func() error {
-		sa.Labels = r.labelsForPlatform(p)
-		return nil
-	}); err != nil {
-		return fmt.Errorf("ensure vcluster sync ServiceAccount: %w", err)
-	}
-	if err := r.ensureHostSyncBinding(ctx, p, vclusterSyncServiceAccount, vclusterSyncClusterRole); err != nil {
-		return fmt.Errorf("ensure vcluster sync RoleBinding: %w", err)
-	}
-
 	ap := &unstructured.Unstructured{}
 	ap.SetGroupVersionKind(appProjectGVK)
 	ap.SetName(vclusterProjectName(p))
 	ap.SetNamespace(argoCDNamespace)
 	if _, err := controllerutil.CreateOrUpdate(ctx, r.Client, ap, func() error {
-		if err := projectHeldByAnother(ap, p); err != nil {
+		if err := checkProjectOwner(ap, p); err != nil {
 			return err
 		}
 		ap.SetLabels(r.labelsForPlatform(p))
@@ -77,16 +65,29 @@ func (r *PlatformReconciler) ensureVClusterSyncProject(ctx context.Context, p *p
 		}
 		return unstructured.SetNestedField(ap.Object, spec, "spec")
 	}); err != nil {
-		return fmt.Errorf("ensure vcluster AppProject: %w", err)
+		return r.warnIfProjectNotOwned(p, fmt.Errorf("ensure vcluster AppProject: %w", err))
+	}
+	return r.ensureVClusterApplicationIdentity(ctx, p)
+}
+
+// ensureVClusterApplicationIdentity writes the identity the vcluster Application
+// syncs as once Argo CD's sync impersonation is on: its ServiceAccount in the
+// tenant namespace, bound there to vclusterSyncClusterRole.
+func (r *PlatformReconciler) ensureVClusterApplicationIdentity(ctx context.Context, p *platformv1alpha1.Platform) error {
+	if err := r.ensureSyncServiceAccount(ctx, p, vclusterSyncServiceAccount); err != nil {
+		return fmt.Errorf("ensure vcluster sync ServiceAccount: %w", err)
+	}
+	if err := r.ensureHostSyncBinding(ctx, p, vclusterSyncServiceAccount, vclusterSyncClusterRole); err != nil {
+		return fmt.Errorf("ensure vcluster sync RoleBinding: %w", err)
 	}
 	return nil
 }
 
 // deleteVClusterProject removes the vcluster Application's project, if the
 // operator wrote it for this Platform. Teardown runs it last, once the vcluster
-// Application is gone: Argo CD uninstalls the release through this project, as
-// its identity, so the project must outlive the Application. The identity goes
-// with the tenant namespace.
+// Application is gone: Argo CD uninstalls the release through this project, and
+// once sync impersonation is on as the identity it names, so the project must
+// outlive the Application. The identity goes with the tenant namespace.
 func (r *PlatformReconciler) deleteVClusterProject(ctx context.Context, p *platformv1alpha1.Platform) error {
 	if err := r.deleteOwnedProject(ctx, p, vclusterProjectName(p)); err != nil {
 		return fmt.Errorf("delete vcluster AppProject: %w", err)

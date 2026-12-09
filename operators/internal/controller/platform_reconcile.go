@@ -529,7 +529,7 @@ func (r *PlatformReconciler) ensureAppProject(ctx context.Context, p *platformv1
 	ap.SetName(p.Name)
 	ap.SetNamespace(argoCDNamespace)
 	_, err := controllerutil.CreateOrUpdate(ctx, r.Client, ap, func() error {
-		if err := projectHeldByAnother(ap, p); err != nil {
+		if err := checkProjectOwner(ap, p); err != nil {
 			return err
 		}
 		labels := r.labelsForPlatform(p)
@@ -593,7 +593,7 @@ func (r *PlatformReconciler) ensureAppProject(ctx context.Context, p *platformv1
 		}
 		return unstructured.SetNestedField(ap.Object, spec, "spec")
 	})
-	return err
+	return r.warnIfProjectNotOwned(p, err)
 }
 
 // tenantDeniedNamespacedKinds is the deny half of the tenant's namespaced

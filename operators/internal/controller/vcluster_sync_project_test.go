@@ -319,6 +319,118 @@ func TestVClusterTeardownKeepsTheProjectUntilArgoCDHasUninstalled(t *testing.T) 
 	})
 }
 
+// TestVClusterTeardownWritesTheIdentityBeforeDeletingTheApplication: Argo CD
+// uninstalls the release as the vcluster project's identity once sync
+// impersonation is on, so a binding removed before teardown is written again
+// before the Application is deleted. A tenant namespace that is gone or
+// terminating takes the release with it, so the refusal to write there does
+// not hold the teardown; any other refusal does, before the Application goes.
+func TestVClusterTeardownWritesTheIdentityBeforeDeletingTheApplication(t *testing.T) {
+	ctx := context.Background()
+	s := vclusterProjectScheme(t)
+	p := syncIdentityPlatform(isolationVCluster)
+	ns := PlatformNamespace(p)
+	bindingKey := client.ObjectKey{Namespace: ns, Name: vclusterSyncServiceAccount}
+	appKey := client.ObjectKey{Namespace: argoCDNamespace, Name: vclusterAppName(p)}
+	saNamed := func(obj client.Object) bool {
+		sa, ok := obj.(*corev1.ServiceAccount)
+		return ok && sa.Name == vclusterSyncServiceAccount
+	}
+	// installed writes the vcluster tier's project, identity and Application, then
+	// removes the identity's binding, as a sync or a hand might have.
+	installed := func(t *testing.T, funcs interceptor.Funcs) (client.Client, *PlatformReconciler) {
+		t.Helper()
+		cl := fake.NewClientBuilder().WithScheme(s).WithInterceptorFuncs(funcs).Build()
+		r := &PlatformReconciler{Client: cl, Scheme: s}
+		if err := r.ensureVClusterSyncProject(ctx, p, testVClusterCfg); err != nil {
+			t.Fatalf("ensureVClusterSyncProject: %v", err)
+		}
+		if err := r.ensureVClusterApplication(ctx, p, testVClusterCfg); err != nil {
+			t.Fatalf("ensureVClusterApplication: %v", err)
+		}
+		if err := cl.Delete(ctx, &rbacv1.RoleBinding{ObjectMeta: metav1.ObjectMeta{Name: bindingKey.Name, Namespace: ns}}); err != nil {
+			t.Fatalf("remove the identity's binding: %v", err)
+		}
+		if err := cl.Delete(ctx, &corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: bindingKey.Name, Namespace: ns}}); err != nil {
+			t.Fatalf("remove the identity's ServiceAccount: %v", err)
+		}
+		return cl, r
+	}
+	applicationDeleting := func(t *testing.T, cl client.Client) bool {
+		t.Helper()
+		app := &unstructured.Unstructured{}
+		app.SetGroupVersionKind(argoApplicationGVK)
+		if err := cl.Get(ctx, appKey, app); err != nil {
+			t.Fatalf("get the vcluster Application: %v", err)
+		}
+		return app.GetDeletionTimestamp() != nil
+	}
+
+	t.Run("a removed binding is written again before the Application is deleted", func(t *testing.T) {
+		var boundAtDelete error = errors.New("the Application was never deleted")
+		cl, r := installed(t, interceptor.Funcs{
+			Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+				if u, ok := obj.(*unstructured.Unstructured); ok && u.GroupVersionKind() == argoApplicationGVK {
+					boundAtDelete = c.Get(ctx, bindingKey, &rbacv1.RoleBinding{})
+				}
+				return c.Delete(ctx, obj, opts...)
+			},
+		})
+		if err := r.cleanupVClusterResources(ctx, p, IAMConfig{}); err == nil || !strings.Contains(err.Error(), "Argo CD is still uninstalling") {
+			t.Fatalf("cleanupVClusterResources: %v, want the teardown held while Argo CD uninstalls", err)
+		}
+		if boundAtDelete != nil {
+			t.Errorf("the identity's binding when the Application was deleted: %v, want it written again first", boundAtDelete)
+		}
+		rb := &rbacv1.RoleBinding{}
+		if err := cl.Get(ctx, bindingKey, rb); err != nil || rb.RoleRef.Name != vclusterSyncClusterRole {
+			t.Errorf("the identity's binding after the pass: %v, roleRef %+v, want it bound to %s", err, rb.RoleRef, vclusterSyncClusterRole)
+		}
+	})
+
+	terminating := &apierrors.StatusError{ErrStatus: metav1.Status{
+		Status: metav1.StatusFailure, Code: 403, Reason: metav1.StatusReasonForbidden,
+		Message: "serviceaccounts \"" + vclusterSyncServiceAccount + "\" is forbidden: unable to create new content in namespace " + ns + " because it is being terminated",
+		Details: &metav1.StatusDetails{Causes: []metav1.StatusCause{{
+			Type: corev1.NamespaceTerminatingCause, Message: "namespace " + ns + " is being terminated", Field: "metadata.namespace",
+		}}},
+	}}
+	for _, tc := range []struct {
+		name string
+		err  error
+		held bool
+	}{
+		{"a namespace already gone does not hold the teardown", apierrors.NewNotFound(corev1.Resource("namespaces"), ns), false},
+		{"a terminating namespace does not hold the teardown", terminating, false},
+		{"any other refusal holds it before the Application goes", errors.New("refused"), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			refuse := false
+			cl, r := installed(t, interceptor.Funcs{
+				Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+					if refuse && saNamed(obj) {
+						return tc.err
+					}
+					return c.Create(ctx, obj, opts...)
+				},
+			})
+			refuse = true
+			err := r.cleanupVClusterResources(ctx, p, IAMConfig{})
+			if tc.held {
+				if !errors.Is(err, tc.err) || applicationDeleting(t, cl) {
+					t.Errorf("cleanupVClusterResources: %v, Application deleting %v; want the refusal, before the Application is deleted",
+						err, applicationDeleting(t, cl))
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), "Argo CD is still uninstalling") || !applicationDeleting(t, cl) {
+				t.Errorf("cleanupVClusterResources: %v, Application deleting %v; want the Application deleted and the teardown held on it",
+					err, applicationDeleting(t, cl))
+			}
+		})
+	}
+}
+
 // TestDeleteVClusterProject: the teardown removes the vcluster Application's
 // project, and tolerates its absence and Argo CD's.
 func TestDeleteVClusterProject(t *testing.T) {

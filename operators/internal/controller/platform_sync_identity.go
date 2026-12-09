@@ -51,6 +51,8 @@ const (
 	// Application syncs as, in the tenant namespace on the host. It is not the
 	// tenant's: the Application syncs through a project of its own
 	// (vclusterProjectName), so no Application of the tenant's can sync as it.
+	// A pod in that namespace can still run as it, as one can as the vcluster's
+	// own vc-vcluster, until eks-gitops' admission policy refuses both (ADR 0003).
 	vclusterSyncServiceAccount = "argocd-vcluster-sync"
 
 	// vclusterSyncClusterRole is what the vcluster Application writes into the
@@ -93,19 +95,24 @@ func tenantDestinationServiceAccounts(p *platformv1alpha1.Platform, vcluster boo
 // informer over every RoleBinding in the cluster, and a binding ensureSyncBinding
 // has just deleted is never read back from it.
 func (r *PlatformReconciler) ensureTenantSyncIdentity(ctx context.Context, p *platformv1alpha1.Platform) error {
-	ns := PlatformNamespace(p)
-	sa := &corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: tenantSyncServiceAccount, Namespace: ns}}
-	if _, err := controllerutil.CreateOrUpdate(ctx, r.Client, sa, func() error {
-		sa.Labels = r.labelsForPlatform(p)
-		return nil
-	}); err != nil {
+	if err := r.ensureSyncServiceAccount(ctx, p, tenantSyncServiceAccount); err != nil {
 		return fmt.Errorf("ensure sync ServiceAccount: %w", err)
 	}
-
 	if err := r.ensureHostSyncBinding(ctx, p, tenantSyncServiceAccount, tenantSyncClusterRole); err != nil {
 		return fmt.Errorf("ensure sync RoleBinding: %w", err)
 	}
 	return nil
+}
+
+// ensureSyncServiceAccount writes the ServiceAccount name, one of the identities
+// Argo CD syncs as, in the Platform's tenant namespace under its labels.
+func (r *PlatformReconciler) ensureSyncServiceAccount(ctx context.Context, p *platformv1alpha1.Platform, name string) error {
+	sa := &corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: PlatformNamespace(p)}}
+	_, err := controllerutil.CreateOrUpdate(ctx, r.Client, sa, func() error {
+		sa.Labels = r.labelsForPlatform(p)
+		return nil
+	})
+	return err
 }
 
 // ensureHostSyncBinding binds the ServiceAccount sa in the Platform's tenant

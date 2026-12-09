@@ -8,6 +8,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -26,18 +27,31 @@ import (
 // stamps LabelPlatform on every project it writes, and writes or deletes one
 // only when that label names the Platform at hand.
 
-// projectHeldByAnother reports an AppProject that exists under a name the
-// operator derives for p, but that the operator did not write for p. An object
-// not yet created, with no resourceVersion, is p's to write.
-func projectHeldByAnother(ap *unstructured.Unstructured, p *platformv1alpha1.Platform) error {
+// errProjectNotOwned marks checkProjectOwner's refusal.
+var errProjectNotOwned = errors.New("the operator overwrites no AppProject it did not write for this Platform")
+
+// checkProjectOwner refuses an AppProject that exists under a name the operator
+// derives for p, but that the operator did not write for p. An object not yet
+// created, with no resourceVersion, is p's to write.
+func checkProjectOwner(ap *unstructured.Unstructured, p *platformv1alpha1.Platform) error {
 	if ap.GetResourceVersion() == "" {
 		return nil
 	}
 	if owner := ap.GetLabels()[LabelPlatform]; owner != p.Name {
-		return fmt.Errorf("AppProject %s/%s is not Platform %s's: its %s label is %q, and the operator overwrites no project it did not write for this Platform",
-			ap.GetNamespace(), ap.GetName(), p.Name, LabelPlatform, owner)
+		return fmt.Errorf("AppProject %s/%s is not Platform %s's: its %s label is %q, and %w",
+			ap.GetNamespace(), ap.GetName(), p.Name, LabelPlatform, owner, errProjectNotOwned)
 	}
 	return nil
+}
+
+// warnIfProjectNotOwned records a Warning event on p when err is
+// checkProjectOwner's refusal, so the Platform says why its reconcile stops
+// rather than the operator's log alone. It returns err unchanged.
+func (r *PlatformReconciler) warnIfProjectNotOwned(p *platformv1alpha1.Platform, err error) error {
+	if errors.Is(err, errProjectNotOwned) {
+		r.recordWarning(p, "AppProjectNotOwned", "WriteAppProject", "%v", err)
+	}
+	return err
 }
 
 // deleteOwnedProject deletes the AppProject name when the operator wrote it for
@@ -54,7 +68,7 @@ func (r *PlatformReconciler) deleteOwnedProject(ctx context.Context, p *platform
 		}
 		return fmt.Errorf("read it: %w", err)
 	}
-	if err := projectHeldByAnother(ap, p); err != nil {
+	if err := checkProjectOwner(ap, p); err != nil {
 		logf.FromContext(ctx).Info("leaving an AppProject the operator did not write for this Platform", "reason", err.Error())
 		return nil
 	}

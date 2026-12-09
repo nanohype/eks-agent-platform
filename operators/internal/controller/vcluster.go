@@ -45,8 +45,8 @@ var errArgoCDRequired = errors.New("isolation: vcluster requires ArgoCD (AppProj
 // autoscaler (KEDA) inside the isolation boundary.
 type VClusterConfig struct {
 	// ChartRepoURL is the vcluster chart repository (https://charts.loft.sh, or
-	// the OCI mirror oci://ghcr.io/loft-sh/charts/vcluster). Also added to the
-	// Platform AppProject's sourceRepos allow-list for the vcluster tier.
+	// the OCI mirror oci://ghcr.io/loft-sh/charts/vcluster). Also the only
+	// repository the vcluster Application's own project admits.
 	ChartRepoURL string
 	// ChartVersion pins the vcluster chart's targetRevision (e.g. 0.35.2).
 	// Renovate proposes bumps; a human reviews — the operator never auto-upgrades.
@@ -260,9 +260,9 @@ const argoCDResourcesFinalizer = "resources-finalizer.argocd.argoproj.io"
 // the tenant host namespace, project its own (vclusterProjectName). ArgoCD performs
 // the Helm install; the operator never shells out to Helm. It carries Argo CD's
 // resources finalizer, so deleting it at teardown uninstalls the release through
-// the vcluster project's identity. Returns a NoKindMatch error when ArgoCD's CRDs
-// are absent — the caller maps that to errArgoCDRequired (fail closed, never a
-// silent downgrade).
+// the vcluster project, and once sync impersonation is on as the identity that
+// project names. Returns a NoKindMatch error when ArgoCD's CRDs are absent — the
+// caller maps that to errArgoCDRequired (fail closed, never a silent downgrade).
 func (r *PlatformReconciler) ensureVClusterApplication(ctx context.Context, p *platformv1alpha1.Platform, cfg VClusterConfig) error {
 	app := &unstructured.Unstructured{}
 	app.SetGroupVersionKind(argoApplicationGVK)
@@ -317,7 +317,7 @@ func vclusterControlPlaneSelector() map[string]string {
 // selector) keeps the host API unreachable from tenant workload pods that do not
 // carry them. A tenant Application aimed at the host namespace can create a pod
 // with any labels, these among them, and nothing holds them to the vcluster's
-// own StatefulSet yet (ADR 0003).
+// own StatefulSet (ADR 0003).
 //
 // The rule is additive to the namespace-wide tenant egress under cilium (per-
 // endpoint allow-lists union), so the vcluster pod keeps DNS/gateway/OTel
@@ -766,9 +766,10 @@ func (r *PlatformReconciler) reconcileVClusterTier(ctx context.Context, p *platf
 	if r.VCluster == nil {
 		return false, errVClusterFactoryUnset
 	}
-	// 0. The vcluster Application syncs through a project of its own, as an
-	//    identity of its own (ensureVClusterSyncProject); both exist before the
-	//    Application names the project.
+	// 0. The vcluster Application syncs through a project of its own, and once
+	//    sync impersonation is on as an identity of its own
+	//    (ensureVClusterSyncProject); both exist before the Application names the
+	//    project.
 	if err := r.ensureVClusterSyncProject(ctx, p, r.VClusterCfg); err != nil {
 		if isNoKindMatch(err) {
 			return false, errArgoCDRequired
@@ -833,10 +834,14 @@ func (r *PlatformReconciler) reconcileVClusterTier(ctx context.Context, p *platf
 // provisioning, finalizer-gated (ADR 0008 teardown order):
 //  1. delete tenant app Applications targeting the vcluster,
 //  2. delete the ArgoCD cluster-Secret registration,
-//  3. delete the vcluster Application. Its resources finalizer has Argo CD
-//     uninstall the release first: the StatefulSet, its Services and its RBAC.
-//     The chart sets the vcluster's Service as the owner of every host object its
-//     syncer created, so the garbage collector removes those with it,
+//  3. write the vcluster Application's sync identity again, then delete the
+//     Application. Its resources finalizer has Argo CD uninstall the release
+//     first: the StatefulSet, its Services and its RBAC, as that identity once
+//     sync impersonation is on, so a binding removed since the last pass is put
+//     back. A tenant namespace that is gone or terminating takes the release
+//     with it and needs no identity. The chart sets the vcluster's Service as
+//     the owner of every host object its syncer created, so the garbage
+//     collector removes those with it,
 //  4. delete the synced-SA Pod Identity association (AWS-side; a namespace delete
 //     will NOT reap it),
 //  5. gate: refuse to return clean until no vcluster-managed host objects remain,
@@ -859,6 +864,10 @@ func (r *PlatformReconciler) cleanupVClusterResources(ctx context.Context, p *pl
 		return err
 	}
 	if err := r.deleteVClusterClusterSecret(ctx, p); err != nil {
+		return err
+	}
+	if err := r.ensureVClusterApplicationIdentity(ctx, p); err != nil &&
+		!apierrors.IsNotFound(err) && !apierrors.HasStatusCause(err, corev1.NamespaceTerminatingCause) {
 		return err
 	}
 	if err := r.deleteVClusterApplication(ctx, p); err != nil {

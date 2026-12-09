@@ -386,6 +386,25 @@ func TestPlatformReconciler_VClusterTier_RequeuesUntilSyncedNoDowngrade(t *testi
 	}
 }
 
+// TestTerminatingNamespaceRefusalCarriesItsCause: the vcluster teardown does
+// not wait on writing the vcluster Application's identity into a tenant
+// namespace that is being deleted, and tells that refusal by the cause the API
+// server attaches to it. The controller's unit tests fake the refusal in this
+// shape; this is the API server's own. Nothing finalizes a namespace here, so
+// one deleted stays terminating.
+func TestTerminatingNamespaceRefusalCarriesItsCause(t *testing.T) {
+	ctx := context.Background()
+	ns := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: uniqueName(t, "terminating")}}
+	mustCreate(ctx, t, ns)
+	if err := k8sClient.Delete(ctx, ns); err != nil {
+		t.Fatalf("delete the namespace: %v", err)
+	}
+	err := k8sClient.Create(ctx, &corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: "argocd-vcluster-sync", Namespace: ns.Name}})
+	if !apierrors.HasStatusCause(err, corev1.NamespaceTerminatingCause) {
+		t.Errorf("creating in a terminating namespace: %v, want a refusal carrying %s", err, corev1.NamespaceTerminatingCause)
+	}
+}
+
 // TestPlatformReconciler_VClusterTier_FinalizerTearsDownInOrder proves the
 // finalizer-gated teardown: on delete the operator removes the ArgoCD cluster
 // Secret and the vcluster Application, and only completes (drops the finalizer,
@@ -441,6 +460,14 @@ func TestPlatformReconciler_VClusterTier_FinalizerTearsDownInOrder(t *testing.T)
 		return err == nil
 	}
 
+	// A sync, or a hand, removed the vcluster Application's identity before the
+	// teardown. Argo CD uninstalls the release as that identity once sync
+	// impersonation is on, so the first finalizer pass writes it again.
+	identity := types.NamespacedName{Name: "argocd-vcluster-sync", Namespace: tenantNS}
+	if err := k8sClient.Delete(ctx, &rbacv1.RoleBinding{ObjectMeta: metav1.ObjectMeta{Name: identity.Name, Namespace: identity.Namespace}}); err != nil {
+		t.Fatalf("remove the vcluster Application's binding: %v", err)
+	}
+
 	// Delete the Platform — the finalizer must gate teardown.
 	if err := k8sClient.Delete(ctx, p); err != nil {
 		t.Fatalf("delete platform: %v", err)
@@ -458,6 +485,10 @@ func TestPlatformReconciler_VClusterTier_FinalizerTearsDownInOrder(t *testing.T)
 	var stillThere platformv1alpha1.Platform
 	if err := k8sClient.Get(ctx, types.NamespacedName{Name: p.Name, Namespace: p.Namespace}, &stillThere); err != nil {
 		t.Fatalf("platform should still exist while drain is pending: %v", err)
+	}
+	rb := &rbacv1.RoleBinding{}
+	if err := k8sClient.Get(ctx, identity, rb); err != nil || rb.RoleRef.Name != "eks-agent-platform-vcluster-sync" {
+		t.Errorf("the vcluster Application's binding after the first teardown pass: %v, roleRef %+v, want it written again", err, rb.RoleRef)
 	}
 	// The Application is deleting, held by Argo CD's finalizer until the release
 	// is uninstalled.

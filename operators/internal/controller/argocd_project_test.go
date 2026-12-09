@@ -9,13 +9,17 @@ package controller
 import (
 	"context"
 	"errors"
+	"fmt"
 	"reflect"
 	"strings"
 	"testing"
 
+	corev1 "k8s.io/api/core/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/client-go/tools/events"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
@@ -49,7 +53,9 @@ func readProject(ctx context.Context, t *testing.T, c client.Client, name string
 // writes for a Platform overwrites an AppProject of the same name that it did
 // not write for that Platform: one with no Platform label, as Argo CD's default
 // project and landing-zone's platform project are, or one labelled for another
-// Platform. Each refusal names the project, and the project is left as it was.
+// Platform. Each refusal names the project in its error and in a Warning event
+// on the Platform, the project is left as it was, and no identity is written
+// for a vcluster project the Platform does not hold.
 func TestAppProjectWritersTakeOverNoProjectOfAnother(t *testing.T) {
 	ctx := context.Background()
 	p := syncIdentityPlatform(isolationVCluster)
@@ -75,17 +81,60 @@ func TestAppProjectWritersTakeOverNoProjectOfAnother(t *testing.T) {
 				s := vclusterProjectScheme(t)
 				held := heldProject(w.project, holder.labels)
 				cl := fake.NewClientBuilder().WithScheme(s).WithObjects(held).Build()
-				r := &PlatformReconciler{Client: cl, Scheme: s, VClusterCfg: testVClusterCfg}
+				rec := events.NewFakeRecorder(4)
+				r := &PlatformReconciler{Client: cl, Scheme: s, VClusterCfg: testVClusterCfg, Recorder: rec}
 				err := w.write(r)
-				if err == nil || !strings.Contains(err.Error(), "AppProject "+argoCDNamespace+"/"+w.project+" is not Platform "+p.Name+"'s") {
+				refusal := "AppProject " + argoCDNamespace + "/" + w.project + " is not Platform " + p.Name + "'s"
+				if !errors.Is(err, errProjectNotOwned) || !strings.Contains(err.Error(), refusal) {
 					t.Fatalf("writing %s over one it did not write: %v, want a refusal naming the project", w.name, err)
+				}
+				if len(rec.Events) != 1 {
+					t.Fatalf("%d events, want 1: the Warning saying why the reconcile stops", len(rec.Events))
+				}
+				if ev := <-rec.Events; !strings.Contains(ev, "Warning AppProjectNotOwned") || !strings.Contains(ev, refusal) {
+					t.Errorf("event %q, want an AppProjectNotOwned Warning naming the project", ev)
 				}
 				got := readProject(ctx, t, cl, w.project)
 				if !reflect.DeepEqual(got.GetLabels(), holder.labels) || got.Object["spec"].(map[string]interface{})["description"] != "held by another writer" {
 					t.Errorf("the project was changed: labels %v, spec %v", got.GetLabels(), got.Object["spec"])
 				}
+				key := client.ObjectKey{Namespace: PlatformNamespace(p), Name: vclusterSyncServiceAccount}
+				if err := cl.Get(ctx, key, &corev1.ServiceAccount{}); !apierrors.IsNotFound(err) {
+					t.Errorf("the vcluster Application's ServiceAccount: %v, want none written behind a refused project", err)
+				}
+				if err := cl.Get(ctx, key, &rbacv1.RoleBinding{}); !apierrors.IsNotFound(err) {
+					t.Errorf("the vcluster Application's RoleBinding: %v, want none written behind a refused project", err)
+				}
 			})
 		}
+	}
+}
+
+// TestWarnIfProjectNotOwned: only the ownership check's refusal raises the
+// AppProjectNotOwned Warning, and the error comes back as it went in.
+func TestWarnIfProjectNotOwned(t *testing.T) {
+	p := syncIdentityPlatform(isolationVCluster)
+	refused := errors.New("refused")
+	notOwned := fmt.Errorf("ensure vcluster AppProject: %w", errProjectNotOwned)
+	for _, tc := range []struct {
+		name  string
+		err   error
+		event bool
+	}{
+		{"no error", nil, false},
+		{"another refusal", refused, false},
+		{"the ownership check's refusal, wrapped", notOwned, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := events.NewFakeRecorder(2)
+			r := &PlatformReconciler{Recorder: rec}
+			if got := r.warnIfProjectNotOwned(p, tc.err); got != tc.err {
+				t.Errorf("returned %v, want %v unchanged", got, tc.err)
+			}
+			if got := len(rec.Events) == 1; got != tc.event {
+				t.Errorf("%d events, want an AppProjectNotOwned Warning: %v", len(rec.Events), tc.event)
+			}
+		})
 	}
 }
 
