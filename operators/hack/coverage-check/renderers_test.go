@@ -113,6 +113,13 @@ func isAuthorizationType(expr ast.Expr, rbacAliases map[string]bool) bool {
 // number of files it parsed.
 func authorizationRenderers(t *testing.T) ([]string, int) {
 	t.Helper()
+	return internalFilesWhere(t, rendersAuthorization)
+}
+
+// internalFilesWhere walks internal/ and returns the module-relative path of
+// every non-test Go file match accepts, plus the number of files it parsed.
+func internalFilesWhere(t *testing.T, match func(*ast.File) bool) ([]string, int) {
+	t.Helper()
 	fset := token.NewFileSet()
 	var renderers []string
 	examined := 0
@@ -129,7 +136,7 @@ func authorizationRenderers(t *testing.T) ([]string, int) {
 			return err
 		}
 		examined++
-		if rendersAuthorization(file) {
+		if match(file) {
 			rel, err := filepath.Rel(moduleRoot, path)
 			if err != nil {
 				return err
@@ -216,6 +223,98 @@ var _ = other.ClusterRole{}`, false},
 			}
 			if got := rendersAuthorization(file); got != tc.want {
 				t.Errorf("rendersAuthorization = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+// guardrailFields are the backend-reference fields Envoy AI Gateway reads a
+// model route's guardrail from: the request headers InvokeModel reads, and the
+// request body that Converse reads and an InvokeModel route's removal edits.
+var guardrailFields = map[string]bool{
+	`"headerMutation"`: true,
+	`"bodyMutation"`:   true,
+}
+
+// appliesGuardrail reports whether a parsed file writes a backend reference's
+// header or body mutation, the place a model route's guardrail is set: an
+// assignment to a map index, or a composite-literal key, naming either field.
+func appliesGuardrail(file *ast.File) bool {
+	found := false
+	ast.Inspect(file, func(n ast.Node) bool {
+		if found {
+			return false
+		}
+		switch x := n.(type) {
+		case *ast.AssignStmt:
+			for _, lhs := range x.Lhs {
+				if ix, ok := lhs.(*ast.IndexExpr); ok && isGuardrailField(ix.Index) {
+					found = true
+				}
+			}
+		case *ast.KeyValueExpr:
+			found = isGuardrailField(x.Key)
+		}
+		return !found
+	})
+	return found
+}
+
+func isGuardrailField(expr ast.Expr) bool {
+	lit, ok := expr.(*ast.BasicLit)
+	return ok && lit.Kind == token.STRING && guardrailFields[lit.Value]
+}
+
+// TestGuardrailAppliersCarryTheFileFloor holds every file under internal/ that
+// appliesGuardrail detects at a 100% file floor. The model gateway reconciler
+// writes both fields, so a walk that finds none has stopped recognising it.
+func TestGuardrailAppliersCarryTheFileFloor(t *testing.T) {
+	appliers, examined := internalFilesWhere(t, appliesGuardrail)
+	if examined == 0 {
+		t.Fatal("parsed no Go files under internal/; the walk found nothing to judge")
+	}
+	if len(appliers) == 0 {
+		t.Fatalf("found no file writing a backend reference's header or body mutation in %d files: check the walk root and appliesGuardrail", examined)
+	}
+	for _, path := range appliers {
+		floor, ok := floors.fileFloors[path]
+		if !ok {
+			t.Errorf("%s applies a model route's guardrail and has no fileFloors entry; add it at 100", path)
+			continue
+		}
+		if floor != 100 {
+			t.Errorf("%s applies a model route's guardrail and is floored at %.0f, not 100", path, floor)
+		}
+	}
+	t.Logf("%d guardrail appliers in %d files examined under internal/", len(appliers), examined)
+}
+
+// TestAppliesGuardrail_RecognisesEachShape proves the detector sees both
+// shapes of a write, and passes a file that only reads the fields or writes
+// another one.
+func TestAppliesGuardrail_RecognisesEachShape(t *testing.T) {
+	cases := []struct {
+		name string
+		src  string
+		want bool
+	}{
+		{"header mutation set on a map", `package x
+func f(ref map[string]any) { ref["headerMutation"] = map[string]any{} }`, true},
+		{"body mutation in a literal", `package x
+var _ = map[string]any{"bodyMutation": map[string]any{}}`, true},
+		{"body mutation only read", `package x
+func f(ref map[string]any) any { return ref["bodyMutation"] }`, false},
+		{"another backend field set", `package x
+func f(ref map[string]any) { ref["modelNameOverride"] = "m" }`, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			file, err := parser.ParseFile(token.NewFileSet(), "x.go", tc.src, parser.SkipObjectResolution)
+			if err != nil {
+				t.Fatalf("parse: %v", err)
+			}
+			if got := appliesGuardrail(file); got != tc.want {
+				t.Errorf("appliesGuardrail = %v, want %v", got, tc.want)
 			}
 		})
 	}

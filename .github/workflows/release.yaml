@@ -15,10 +15,10 @@ name: release
 #
 # The invariant a branch build would defend, that every image the chart names
 # exists, is checked by `scripts/check-image-refs.py` against GHCR, run from
-# image-refs-registry.yaml on each push to main and weekly. A registry's answer
-# is not a fact about the commit, so it gates no merge: a pull request that
-# points the chart at an unpublished image merges, and then turns main red. Tag
-# the code, then point the chart at what exists.
+# image-refs-registry.yaml on each push to main and weekly. ci.yaml's controls
+# job also runs that check on a pull request's tree, so a pull request that
+# points the chart at an unpublished image fails its merge gate. Tag the code,
+# then point the chart at what exists.
 # A release publishes immutable, signed artifacts, so a run in flight is never
 # cancelled: interrupting between `cosign sign` and `cosign attest` leaves a
 # signed image carrying no attestation, which the admission policy rejects while
