@@ -160,21 +160,26 @@ var evalIdentityUnboundTotal = prometheus.NewCounterVec(
 )
 
 // baselineGuardrailUnreadableTotal counts reads of the cluster's baseline
-// guardrail from SSM that failed, so every gateway kept the guardrail read last.
+// guardrail that left every gateway on the guardrail read last, by reason:
+// read_failed when the SSM read failed, and not_applicable when SSM answered
+// with no guardrail a route can carry (the keys gone or empty, an id with no
+// version, a version that is not a number) while the reconciler held one that
+// can.
 //
 // It exists because the failure is otherwise invisible. The ModelGateway
 // reconciler keeps the value it read last rather than failing the pass, so the
 // failure never reaches controller_runtime_reconcile_errors_total, and no
 // gateway's status changes: its routes still carry a guardrail, the one read
-// before. A read that fails at every interval, after an IAM change for
-// instance, leaves every new version landing-zone publishes unapplied, and
-// before this the only evidence was a log line. A read cut short because the
-// operator is stopping is not counted. Zero is the healthy value.
-var baselineGuardrailUnreadableTotal = prometheus.NewCounter(
+// before. Reads that fail at every interval, after an IAM change for instance,
+// leave every new version landing-zone publishes unapplied, and a baseline gone
+// from SSM is one the next operator start will not find. A read cut short
+// because the operator is stopping is not counted. Zero is the healthy value.
+var baselineGuardrailUnreadableTotal = prometheus.NewCounterVec(
 	prometheus.CounterOpts{
 		Name: "agents_baseline_guardrail_unreadable_total",
-		Help: "Reads of the cluster's baseline guardrail from SSM that failed, so every gateway kept the guardrail read last.",
+		Help: "Reads of the cluster's baseline guardrail that left every gateway on the one read last: the read failed (reason read_failed), or SSM held no guardrail a route can carry (reason not_applicable).",
 	},
+	[]string{"reason"},
 )
 
 // forgetPlatformSeries drops every series a Platform owns. Called as the

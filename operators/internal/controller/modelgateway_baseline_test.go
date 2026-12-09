@@ -42,11 +42,11 @@ func (b *baselineSource) resolve(context.Context) (string, string, error) {
 	return b.id, b.version, b.err
 }
 
-// publish changes what the next read answers.
-func (b *baselineSource) publish(id, version string, err error) {
+// publish changes what the next read answers, and ends any failure.
+func (b *baselineSource) publish(id, version string) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	b.id, b.version, b.err = id, version, err
+	b.id, b.version, b.err = id, version, nil
 }
 
 func (b *baselineSource) count() int {
@@ -85,6 +85,42 @@ func changed(id, version, previousID, previousVersion string) string {
 		id, version, previousID, previousVersion)
 }
 
+// unreadableCounts is agents_baseline_guardrail_unreadable_total for each reason.
+func unreadableCounts() [2]float64 {
+	return [2]float64{
+		testutil.ToFloat64(baselineGuardrailUnreadableTotal.WithLabelValues(baselineReadFailed)),
+		testutil.ToFloat64(baselineGuardrailUnreadableTotal.WithLabelValues(baselineNotApplicable)),
+	}
+}
+
+// within is how long a test waits on another goroutine before it fails rather
+// than hangs the package's run.
+const within = 10 * time.Second
+
+// receive is the next value from ch, failing the test if none comes within.
+func receive[T any](t *testing.T, ch <-chan T, what string) T {
+	t.Helper()
+	select {
+	case v := <-ch:
+		return v
+	case <-time.After(within):
+		t.Fatalf("%s did not happen within %v", what, within)
+		var zero T
+		return zero
+	}
+}
+
+// waitFor waits for wg, failing the test if it does not finish within.
+func waitFor(t *testing.T, wg *sync.WaitGroup, what string) {
+	t.Helper()
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	receive(t, done, what)
+}
+
 // TestBaselineWithoutAResolverIsTheStartupValue: with no SSM to read, as in
 // envtest, every pass serves the baseline the reconciler was given.
 func TestBaselineWithoutAResolverIsTheStartupValue(t *testing.T) {
@@ -111,7 +147,7 @@ func TestBaselineIsReadOnTheFirstPassThenOncePerInterval(t *testing.T) {
 	if got := r.baseline(ctx); got != (guardrail{id: "gr-1", version: "2"}) || src.count() != 1 {
 		t.Fatalf("first pass: baseline %+v after %d reads, want version 2 after 1", got, src.count())
 	}
-	src.publish("gr-2", "1", nil)
+	src.publish("gr-2", "1")
 	clk.Step(baselineRereadInterval - time.Nanosecond)
 	if got := r.baseline(ctx); got != (guardrail{id: "gr-1", version: "2"}) || src.count() != 1 {
 		t.Fatalf("inside the interval: baseline %+v after %d reads, want the value read last, unread", got, src.count())
@@ -142,22 +178,22 @@ func TestBaselineKeepsTheLastValueWhenAReadFails(t *testing.T) {
 	src := &baselineSource{err: errors.New("ThrottlingException")}
 	r := &ModelGatewayReconciler{GuardrailID: "gr-1", GuardrailVersion: "3", ResolveBaseline: src.resolve, Clock: clk}
 	ctx, lines := loggedContext()
-	before := testutil.ToFloat64(baselineGuardrailUnreadableTotal)
+	before := testutil.ToFloat64(baselineGuardrailUnreadableTotal.WithLabelValues(baselineReadFailed))
 
 	for range 2 {
 		if got := r.baseline(ctx); got != (guardrail{id: "gr-1", version: "3"}) || src.count() != 1 {
 			t.Fatalf("failed read: baseline %+v after %d reads, want the startup value after 1", got, src.count())
 		}
 	}
-	if got := testutil.ToFloat64(baselineGuardrailUnreadableTotal) - before; got != 1 {
+	if got := testutil.ToFloat64(baselineGuardrailUnreadableTotal.WithLabelValues(baselineReadFailed)) - before; got != 1 {
 		t.Errorf("a failed read counted %v times, want once", got)
 	}
-	src.publish("gr-1", "4", nil)
+	src.publish("gr-1", "4")
 	clk.Step(baselineRereadInterval)
 	if got := r.baseline(ctx); got != (guardrail{id: "gr-1", version: "4"}) || src.count() != 2 {
 		t.Fatalf("next read: baseline %+v after %d reads, want version 4 after 2", got, src.count())
 	}
-	if got := testutil.ToFloat64(baselineGuardrailUnreadableTotal) - before; got != 1 {
+	if got := testutil.ToFloat64(baselineGuardrailUnreadableTotal.WithLabelValues(baselineReadFailed)) - before; got != 1 {
 		t.Errorf("a read that succeeds was counted: %v failures counted, want 1", got)
 	}
 
@@ -184,13 +220,13 @@ func TestBaselineReadCutShortByShutdownIsNotAFailure(t *testing.T) {
 			return "", "", readCtx.Err()
 		},
 	}
-	before := testutil.ToFloat64(baselineGuardrailUnreadableTotal)
+	before := unreadableCounts()
 
 	if got := r.baseline(ctx); got != (guardrail{id: "gr-1", version: "3"}) {
 		t.Fatalf("baseline = %+v, want the value read last", got)
 	}
-	if got := testutil.ToFloat64(baselineGuardrailUnreadableTotal) - before; got != 0 {
-		t.Errorf("a read cut short by shutdown was counted %v times, want none", got)
+	if got := unreadableCounts(); got != before {
+		t.Errorf("a read cut short by shutdown was counted: %v, then %v", before, got)
 	}
 	if len(*lines) != 0 {
 		t.Errorf("a read cut short by shutdown logged %q, want nothing", *lines)
@@ -231,7 +267,11 @@ func TestBaselineIsReadOnceByPassesRunningTogether(t *testing.T) {
 			if reads.Add(1) == 1 {
 				close(reading)
 			}
-			<-release
+			select {
+			case <-release:
+			case <-time.After(within):
+				t.Error("the read was never released")
+			}
 			return "gr-1", "2", nil
 		},
 	}
@@ -240,13 +280,13 @@ func TestBaselineIsReadOnceByPassesRunningTogether(t *testing.T) {
 
 	first := make(chan guardrail)
 	go func() { first <- r.baseline(ctx) }()
-	<-reading
+	receive(t, reading, "the first pass's read")
 	served := make([]guardrail, 8)
 	var wg sync.WaitGroup
 	for i := range served {
 		wg.Go(func() { served[i] = r.baseline(ctx) })
 	}
-	wg.Wait()
+	waitFor(t, &wg, "the passes beside the read")
 	for i, got := range served {
 		if got != old {
 			t.Errorf("pass %d during the read: baseline %+v, want the value read last", i, got)
@@ -273,11 +313,11 @@ func TestBaselineIsReadOnceByPassesRunningTogether(t *testing.T) {
 		})
 	}
 	close(release)
-	if got := <-first; got != read {
+	if got := receive(t, first, "the reading pass"); got != read {
 		t.Errorf("the reading pass: baseline %+v, want version 2", got)
 	}
 	close(stop)
-	wg.Wait()
+	waitFor(t, &wg, "the passes beside the store")
 	select {
 	case got := <-strays:
 		t.Errorf("a pass beside the store served %+v, neither the old baseline nor the one read", got)
@@ -292,10 +332,78 @@ func TestBaselineIsReadOnceByPassesRunningTogether(t *testing.T) {
 	}
 }
 
+// TestBaselineKeepsAnApplicableGuardrailWhenSSMHoldsNone: once the reconciler
+// holds a baseline a route can carry, a read that finds none keeps it, so no
+// read takes the guardrail off the routes. Each such read is logged and counted
+// as not_applicable. A different applicable baseline still replaces it.
+func TestBaselineKeepsAnApplicableGuardrailWhenSSMHoldsNone(t *testing.T) {
+	for _, tc := range []struct {
+		name, id, version string
+	}{
+		{"the keys not found or empty", "", ""},
+		{"an id with no version", "gr-1", ""},
+		{"a version with no id", "", "3"},
+		{"a version that is not a number", "gr-1", "DRAFT"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			clk := clocktesting.NewFakeClock(baselineStart)
+			src := &baselineSource{id: tc.id, version: tc.version}
+			r := &ModelGatewayReconciler{GuardrailID: "gr-1", GuardrailVersion: "2", ResolveBaseline: src.resolve, Clock: clk}
+			ctx, lines := loggedContext()
+			before := unreadableCounts()
+
+			for range 2 {
+				if got := r.baseline(ctx); got != (guardrail{id: "gr-1", version: "2"}) {
+					t.Fatalf("baseline = %+v, want gr-1 version 2 kept", got)
+				}
+				clk.Step(baselineRereadInterval)
+			}
+			after := unreadableCounts()
+			if after[0] != before[0] || after[1]-before[1] != 2 {
+				t.Errorf("counts (read_failed, not_applicable) went from %v to %v, want two not_applicable", before, after)
+			}
+			want := fmt.Sprintf("error: the cluster's baseline guardrail in SSM is not one a route can carry; routes keep the one read last "+
+				"[foundGuardrailID %s foundGuardrailVersion %s guardrailID gr-1 guardrailVersion 2]", tc.id, tc.version)
+			if len(*lines) != 2 || (*lines)[0] != want || (*lines)[1] != want {
+				t.Errorf("logged %q, want %q twice", *lines, want)
+			}
+
+			src.publish("gr-2", "1")
+			if got := r.baseline(ctx); got != (guardrail{id: "gr-2", version: "1"}) {
+				t.Errorf("an applicable baseline after: baseline %+v, want gr-2 version 1", got)
+			}
+		})
+	}
+}
+
+// TestBaselineBeforeOneIsApplicableTakesWhatSSMHolds: a reconciler that holds
+// no applicable baseline, as one started with none published does, takes
+// whatever a read finds, partial or empty, and counts nothing.
+func TestBaselineBeforeOneIsApplicableTakesWhatSSMHolds(t *testing.T) {
+	clk := clocktesting.NewFakeClock(baselineStart)
+	src := &baselineSource{id: "gr-1"}
+	r := &ModelGatewayReconciler{ResolveBaseline: src.resolve, Clock: clk}
+	before := unreadableCounts()
+
+	for _, step := range []struct {
+		id, version string
+	}{{"gr-1", ""}, {"", ""}, {"gr-1", "DRAFT"}, {"gr-1", "4"}} {
+		src.publish(step.id, step.version)
+		if got := r.baseline(context.Background()); got != (guardrail{id: step.id, version: step.version}) {
+			t.Fatalf("SSM holds (%q, %q): baseline %+v, want it taken", step.id, step.version, got)
+		}
+		clk.Step(baselineRereadInterval)
+	}
+	if got := unreadableCounts(); got != before {
+		t.Errorf("reads before an applicable baseline were counted: %v, then %v", before, got)
+	}
+}
+
 // TestAPassRendersTheBaselineItReads: a version landing-zone publishes after
-// startup reaches the routes on the pass that reads it, and a baseline it
-// withdraws leaves them, each route then reported as one no guardrail resolves
-// for (gapNoGuardrail).
+// startup reaches the routes on the pass that reads it, and a later read that
+// finds the baseline withdrawn leaves the routes carrying it. A reconciler that
+// never held an applicable baseline renders each route without one, and names
+// each as one no guardrail resolves for (gapNoGuardrail).
 func TestAPassRendersTheBaselineItReads(t *testing.T) {
 	s := mgwScheme(t)
 	cl := readyPlatform(t, s)
@@ -307,31 +415,50 @@ func TestAPassRendersTheBaselineItReads(t *testing.T) {
 		ResolveBaseline: src.resolve, Clock: clk,
 	}
 	ctx := context.Background()
+	carried := map[string]string{guardrailIDHeader: "baseline-gr", guardrailVersionHeader: "2"}
 
 	if _, err := r.reconcileSelf(ctx, twoRouteGateway()); err != nil {
 		t.Fatalf("reconcileSelf: %v", err)
 	}
 	rules := renderedRouteRules(t, cl)
 	for _, route := range []string{"chat", "cheap"} {
-		want := map[string]string{guardrailIDHeader: "baseline-gr", guardrailVersionHeader: "2"}
-		if got := backendRefHeaders(t, ruleFor(t, rules, route)); !reflect.DeepEqual(got, want) {
-			t.Errorf("route %s after the read: headers %v, want %v", route, got, want)
+		if got := backendRefHeaders(t, ruleFor(t, rules, route)); !reflect.DeepEqual(got, carried) {
+			t.Errorf("route %s after the read: headers %v, want %v", route, got, carried)
 		}
 	}
 
-	src.publish("", "", nil)
+	src.publish("", "")
 	clk.Step(baselineRereadInterval)
 	res, err := r.reconcileSelf(ctx, twoRouteGateway())
 	if err != nil {
 		t.Fatalf("reconcileSelf: %v", err)
 	}
-	if want := []unguardedRoute{{route: "chat", gap: gapNoGuardrail}, {route: "cheap", gap: gapNoGuardrail}}; !reflect.DeepEqual(res.unguarded, want) {
-		t.Errorf("a withdrawn baseline: unguarded %v, want %v", res.unguarded, want)
+	if len(res.unguarded) != 0 {
+		t.Errorf("a withdrawn baseline after one was applied: unguarded %v, want none", res.unguarded)
 	}
 	rules = renderedRouteRules(t, cl)
 	for _, route := range []string{"chat", "cheap"} {
+		if got := backendRefHeaders(t, ruleFor(t, rules, route)); !reflect.DeepEqual(got, carried) {
+			t.Errorf("route %s after the baseline was withdrawn: headers %v, want %v kept", route, got, carried)
+		}
+	}
+
+	fresh := readyPlatform(t, s)
+	none := &ModelGatewayReconciler{
+		Client: fresh, Scheme: s, Region: "us-west-2",
+		ResolveBaseline: (&baselineSource{}).resolve, Clock: clocktesting.NewFakeClock(baselineStart),
+	}
+	res, err = none.reconcileSelf(ctx, twoRouteGateway())
+	if err != nil {
+		t.Fatalf("reconcileSelf: %v", err)
+	}
+	if want := []unguardedRoute{{route: "chat", gap: gapNoGuardrail}, {route: "cheap", gap: gapNoGuardrail}}; !reflect.DeepEqual(res.unguarded, want) {
+		t.Errorf("no baseline ever published: unguarded %v, want %v", res.unguarded, want)
+	}
+	rules = renderedRouteRules(t, fresh)
+	for _, route := range []string{"chat", "cheap"} {
 		if got := backendRefHeaders(t, ruleFor(t, rules, route)); len(got) != 0 {
-			t.Errorf("route %s after the baseline was withdrawn: headers %v, want none", route, got)
+			t.Errorf("route %s with no baseline ever published: headers %v, want none", route, got)
 		}
 	}
 }

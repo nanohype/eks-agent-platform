@@ -7,12 +7,17 @@ read, and zero is its healthy value.
 
 landing-zone's `agent-iam` published a new version of the environment's guardrail, and ten minutes
 later a gateway's routes still carry the old one. Or `agents_baseline_guardrail_unreadable_total`
-is rising.
+is rising. Or the baseline was withdrawn on purpose, and the routes still carry it.
 
 The operator reads `/eks-agent-platform/<cluster>/agent-iam/guardrail_id` and `guardrail_version`
 at startup, and again on the first gateway pass once five minutes have passed since its last read.
 Each Ready gateway takes what it read on its next pass, so a new version reaches every Ready gateway
 within about nine minutes.
+
+The baseline fails closed. Once the operator holds one a route can carry (an id and a numbered
+version), a read that finds none keeps it: the keys gone or empty, an id with no version, or a
+version that is not a number. No read takes the guardrail off the routes; a restart does, because
+the operator then starts from what SSM holds.
 
 ## Diagnose
 
@@ -32,8 +37,12 @@ kubectl --context <cluster> get aigatewayroutes -A -o yaml | grep -iE -A1 'guard
 ```
 
 Each read that finds a new baseline logs `the cluster's baseline guardrail changed`, with the id and
-version it found and the ones before. A read that fails logs `could not read the cluster's baseline
-guardrail` with its error, and counts on `agents_baseline_guardrail_unreadable_total`.
+version it found and the ones before. A read that keeps the guardrail read last logs one of two
+lines, and counts on `agents_baseline_guardrail_unreadable_total` with the matching reason:
+
+- `could not read the cluster's baseline guardrail`, with its error: reason `read_failed`.
+- `the cluster's baseline guardrail in SSM is not one a route can carry`, with what it found: reason
+  `not_applicable`.
 
 ## Likely causes
 
@@ -44,14 +53,17 @@ guardrail` with its error, and counts on `agents_baseline_guardrail_unreadable_t
 2. **No gateway is reconciling.** The read happens on a gateway's pass, so a ModelGateway controller
    that has stopped reads nothing: see [reconcile-errors.md](./reconcile-errors.md) and
    [operator-down.md](./operator-down.md).
-3. **The version went somewhere the operator does not read.** It reads only its own cluster's
-   prefix. A key that is not published there reads as empty: the routes then carry no baseline, and
-   each gateway's `GuardrailUnenforced` condition names them.
+3. **SSM holds no baseline a route can carry** (reason `not_applicable`). The keys are gone or
+   empty under the cluster's prefix, the version is missing, or it is not a number: a draft is
+   never applied. The operator reads only its own cluster's prefix, so a version published under
+   another reads as missing here. If the baseline was withdrawn on purpose, restart the operator
+   (below): the routes then carry no baseline, and each gateway's `GuardrailUnenforced` condition
+   names them.
 
 ## Mitigate
 
-Fix the cause. The next read takes the new version, with no restart. To read it at once, restart the
-operator:
+Fix the cause. The next read takes the new version, with no restart. To read it at once, or to
+withdraw a baseline on purpose, restart the operator:
 
 ```bash
 kubectl --context <cluster> rollout restart deployment -n eks-agent-platform -l app.kubernetes.io/name=operator

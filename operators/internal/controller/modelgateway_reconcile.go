@@ -347,13 +347,22 @@ const baselineReadTimeout = 30 * time.Second
 // old by then: a replica that waited for the leader lease read it when it
 // started. After that, the first pass to find baselineRereadInterval gone since
 // the last read reads it again, and the passes that run meanwhile serve the
-// value they find. A key that is not published reads as empty, as it does at
-// startup, so a baseline landing-zone withdraws leaves the routes too, and
-// GuardrailUnenforced names each one. A read that fails keeps the value read
-// last instead of failing every gateway's pass on an SSM error. It is logged
-// and counted on agents_baseline_guardrail_unreadable_total, and the next read
-// is an interval later. A read cut short because the pass's own context ended,
-// as it does when the operator stops, is neither.
+// value they find.
+//
+// The baseline fails closed. Once it is one a route can carry (applicable), a
+// read that finds none keeps it: the keys gone or empty, an id with no version,
+// or a version that is not a number. So no read takes an applied guardrail off
+// the routes, and withdrawing it on purpose takes an operator restart, which
+// starts from what SSM holds, as startup does. Before an applicable baseline
+// is held, a read takes what SSM holds, and GuardrailUnenforced names each
+// route that carries none.
+//
+// A read that keeps the value read last is logged and counted on
+// agents_baseline_guardrail_unreadable_total: reason not_applicable when SSM
+// holds no applicable baseline, read_failed when the read itself fails. A
+// failed read does not fail the gateway's pass, and the next read is an
+// interval later. A read cut short because the pass's own context ended, as it
+// does when the operator stops, is neither logged nor counted.
 func (r *ModelGatewayReconciler) baseline(ctx context.Context) guardrail {
 	r.baselineMu.Lock()
 	last := guardrail{id: r.GuardrailID, version: r.GuardrailVersion}
@@ -375,12 +384,19 @@ func (r *ModelGatewayReconciler) baseline(ctx context.Context) guardrail {
 		if ctx.Err() != nil {
 			return last
 		}
-		baselineGuardrailUnreadableTotal.Inc()
+		baselineGuardrailUnreadableTotal.WithLabelValues(baselineReadFailed).Inc()
 		logger.Error(err, "could not read the cluster's baseline guardrail; routes keep the one read last",
 			"guardrailID", last.id, "guardrailVersion", last.version, "retryAfter", baselineRereadInterval)
 		return last
 	}
 	read := guardrail{id: id, version: version}
+	if last.applicable() && !read.applicable() {
+		baselineGuardrailUnreadableTotal.WithLabelValues(baselineNotApplicable).Inc()
+		logger.Error(errBaselineNotApplicable, "the cluster's baseline guardrail in SSM is not one a route can carry; routes keep the one read last",
+			"foundGuardrailID", read.id, "foundGuardrailVersion", read.version,
+			"guardrailID", last.id, "guardrailVersion", last.version)
+		return last
+	}
 	r.baselineMu.Lock()
 	r.GuardrailID, r.GuardrailVersion = read.id, read.version
 	r.baselineMu.Unlock()
@@ -390,6 +406,25 @@ func (r *ModelGatewayReconciler) baseline(ctx context.Context) guardrail {
 			"previousGuardrailID", last.id, "previousGuardrailVersion", last.version)
 	}
 	return read
+}
+
+// The reasons agents_baseline_guardrail_unreadable_total counts a read under.
+const (
+	// baselineReadFailed: the read itself failed.
+	baselineReadFailed = "read_failed"
+	// baselineNotApplicable: SSM answered with no baseline a route can carry,
+	// while the reconciler held one that can.
+	baselineNotApplicable = "not_applicable"
+)
+
+// errBaselineNotApplicable is what a read that kept the baseline because SSM
+// holds none a route can carry logs as its error.
+var errBaselineNotApplicable = errors.New("SSM holds no guardrail id with a numbered version")
+
+// applicable reports whether a route that falls back to g carries it: g has an
+// id and a numbered version. resolveGuardrail applies no other.
+func (g guardrail) applicable() bool {
+	return g.id != "" && numberedVersion.MatchString(g.version)
 }
 
 // now is the current time as Clock reads it.

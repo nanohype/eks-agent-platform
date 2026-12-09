@@ -258,23 +258,36 @@ var baselineGuardrailKeys = []string{"agent-iam/guardrail_id", "agent-iam/guardr
 // version, or a baseline published after the operator started, reaches the
 // gateways without a restart.
 //
-// A key not published reads as empty, as it does in Load: no baseline, which
-// the reconciler reports on every route it leaves unguarded. Any other failure
-// is an error, and says nothing about the guardrail. The two keys are two
-// parameters, read one after the other, so a read that lands between
-// landing-zone's writes of the two pairs one's new value with the other's old
-// one until the next read.
+// Both keys come back from one GetParameters call, so the pair is read in one
+// request rather than two. landing-zone writes them as two parameters, so a
+// read that lands between its two writes can still pair one's new value with
+// the other's old one, until the next read.
+//
+// A key not published reads as empty, as it does in Load; what an empty or
+// partial answer means is the reconciler's to decide. Any other failure is an
+// error, and says nothing about the guardrail.
 func BaselineGuardrail(ctx context.Context, ssmClient awsclients.SSM, clusterName string) (id, version string, err error) {
 	if clusterName == "" {
 		return "", "", fmt.Errorf("operatorconfig: cluster name is required")
 	}
+	prefix := clusterPrefix(clusterName)
+	names := make([]string, len(baselineGuardrailKeys))
+	for i, key := range baselineGuardrailKeys {
+		names[i] = prefix + key
+	}
+	out, err := ssmClient.GetParameters(ctx, &ssm.GetParametersInput{
+		Names:          names,
+		WithDecryption: ptrBool(true),
+	})
+	if err != nil {
+		return "", "", fmt.Errorf("ssm GetParameters %s: %w", strings.Join(names, ", "), err)
+	}
 	cfg := &Config{}
-	for _, key := range baselineGuardrailKeys {
-		value, err := readOptional(ctx, ssmClient, clusterPrefix(clusterName)+key)
-		if err != nil {
-			return "", "", err
+	for _, p := range out.Parameters {
+		if p.Name == nil || p.Value == nil {
+			continue
 		}
-		cfg.assign(key, value)
+		cfg.assign(strings.TrimPrefix(*p.Name, prefix), *p.Value)
 	}
 	return cfg.BaselineGuardrailID, cfg.BaselineGuardrailVersion, nil
 }

@@ -30,11 +30,15 @@ every Ready gateway within about nine minutes, with no restart: five until a rea
 two for a gateway's pass to make it, and up to two for each Ready gateway's next pass to take what
 it read. A restart reads them at once:
 `kubectl --context <cluster> rollout restart deployment -n eks-agent-platform -l app.kubernetes.io/name=operator`.
-A read that fails keeps the version read last; the operator logs it and counts it on
-`agents_baseline_guardrail_unreadable_total`, and
-[baseline-guardrail.md](../docs/runbooks/baseline-guardrail.md) covers it. A baseline withdrawn
-from SSM is withdrawn from the routes too, and each gateway's `GuardrailUnenforced` condition
-names them.
+The baseline fails closed. Once the operator holds one a route can carry, an id and a numbered
+version, a read that finds none keeps it: the keys gone or empty, an id with no version, or a
+version that is not a number. So no read takes the guardrail off the routes, and withdrawing it on
+purpose takes a restart, which starts from what SSM holds. A read that fails keeps the version read
+last too. The operator logs each such read and counts it on
+`agents_baseline_guardrail_unreadable_total`, by reason (`not_applicable` or `read_failed`), and
+[baseline-guardrail.md](../docs/runbooks/baseline-guardrail.md) covers both. An operator that has
+never held an applicable baseline serves the routes without one, and each gateway's
+`GuardrailUnenforced` condition names them.
 
 ## Dependency graph
 

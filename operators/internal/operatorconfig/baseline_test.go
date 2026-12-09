@@ -9,6 +9,7 @@ package operatorconfig
 import (
 	"context"
 	"errors"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -20,17 +21,19 @@ import (
 
 const testCluster = "dev-analytics"
 
-// paramSSM is an in-memory awsclients.SSM for the single-key readers. It
-// serves GetParameter from params, keyed by the name under the cluster prefix,
-// answers ParameterNotFound for a key it does not hold, fails a key in errs,
-// and answers a key in bare with no parameter at all. It records every name
-// asked for. GetParametersByPath is unused by these readers and panics if
-// called, so a new call site is loud.
+// paramSSM is an in-memory awsclients.SSM for the readers that name their
+// keys. It serves GetParameter and GetParameters from params, keyed by the
+// name under the cluster prefix: a key it does not hold is ParameterNotFound to
+// GetParameter and an invalid parameter to GetParameters, a key in errs fails
+// the call, and a key in bare comes back with no value. It records every name
+// asked for, and each GetParameters call's names. GetParametersByPath is
+// unused by these readers and panics if called, so a new call site is loud.
 type paramSSM struct {
 	params map[string]string
 	errs   map[string]error
 	bare   map[string]bool
 	asked  []string
+	calls  [][]string
 }
 
 func (f *paramSSM) GetParameter(_ context.Context, in *ssm.GetParameterInput, _ ...func(*ssm.Options)) (*ssm.GetParameterOutput, error) {
@@ -53,8 +56,34 @@ func (f *paramSSM) GetParameter(_ context.Context, in *ssm.GetParameterInput, _ 
 	return &ssm.GetParameterOutput{Parameter: &ssmtypes.Parameter{Name: in.Name, Value: aws.String(value)}}, nil
 }
 
+func (f *paramSSM) GetParameters(_ context.Context, in *ssm.GetParametersInput, _ ...func(*ssm.Options)) (*ssm.GetParametersOutput, error) {
+	f.calls = append(f.calls, slices.Clone(in.Names))
+	f.asked = append(f.asked, in.Names...)
+	if !aws.ToBool(in.WithDecryption) {
+		return nil, errors.New("read without decryption: a SecureString would come back as ciphertext")
+	}
+	out := &ssm.GetParametersOutput{}
+	for _, name := range in.Names {
+		key := strings.TrimPrefix(name, clusterPrefix(testCluster))
+		if err := f.errs[key]; err != nil {
+			return nil, err
+		}
+		if f.bare[key] {
+			out.Parameters = append(out.Parameters, ssmtypes.Parameter{Name: aws.String(name)})
+			continue
+		}
+		value, ok := f.params[key]
+		if !ok {
+			out.InvalidParameters = append(out.InvalidParameters, name)
+			continue
+		}
+		out.Parameters = append(out.Parameters, ssmtypes.Parameter{Name: aws.String(name), Value: aws.String(value)})
+	}
+	return out, nil
+}
+
 func (f *paramSSM) GetParametersByPath(context.Context, *ssm.GetParametersByPathInput, ...func(*ssm.Options)) (*ssm.GetParametersByPathOutput, error) {
-	panic("GetParametersByPath not used by the single-key readers")
+	panic("GetParametersByPath not used by the readers that name their keys")
 }
 
 func TestBaselineGuardrail_ReadsBothKeysUnderTheClusterPrefix(t *testing.T) {
@@ -70,12 +99,12 @@ func TestBaselineGuardrail_ReadsBothKeysUnderTheClusterPrefix(t *testing.T) {
 	if id != "gr-abc" || version != "4" {
 		t.Errorf("baseline: got (%q, %q), want (gr-abc, 4)", id, version)
 	}
-	want := []string{
+	want := [][]string{{
 		"/eks-agent-platform/dev-analytics/agent-iam/guardrail_id",
 		"/eks-agent-platform/dev-analytics/agent-iam/guardrail_version",
-	}
-	if !slices.Equal(f.asked, want) {
-		t.Errorf("read %v, want exactly %v", f.asked, want)
+	}}
+	if !reflect.DeepEqual(f.calls, want) {
+		t.Errorf("GetParameters calls %v, want exactly one naming %v", f.calls, want[0])
 	}
 }
 
@@ -105,7 +134,8 @@ func TestBaselineGuardrail_AgreesWithLoad(t *testing.T) {
 }
 
 // TestBaselineGuardrail_AKeyWithNoValueReadsEmpty: a parameter SSM answers
-// with no value is read as unpublished, not as an error.
+// with no value is read as unpublished, not as an error, and so is one SSM
+// reports as invalid, the way GetParameters answers a name it does not hold.
 func TestBaselineGuardrail_AKeyWithNoValueReadsEmpty(t *testing.T) {
 	f := &paramSSM{
 		params: map[string]string{"agent-iam/guardrail_id": "gr-abc"},
@@ -115,11 +145,15 @@ func TestBaselineGuardrail_AKeyWithNoValueReadsEmpty(t *testing.T) {
 	if err != nil || id != "gr-abc" || version != "" {
 		t.Errorf("got (%q, %q, %v), want (gr-abc, \"\", nil)", id, version, err)
 	}
+	id, version, err = BaselineGuardrail(context.Background(), &paramSSM{params: map[string]string{"agent-iam/guardrail_version": "4"}}, testCluster)
+	if err != nil || id != "" || version != "4" {
+		t.Errorf("only the version published: got (%q, %q, %v), want (\"\", 4, nil)", id, version, err)
+	}
 }
 
-// TestBaselineGuardrail_AnyOtherErrorFailsTheRead: a failure other than
-// ParameterNotFound says nothing about the guardrail, so the read returns no
-// half of a baseline, and the error names the parameter it could not read.
+// TestBaselineGuardrail_AnyOtherErrorFailsTheRead: a failure of the call says
+// nothing about the guardrail, so the read returns no half of a baseline, and
+// the error names the parameters it could not read.
 func TestBaselineGuardrail_AnyOtherErrorFailsTheRead(t *testing.T) {
 	denied := errors.New("AccessDeniedException")
 	f := &paramSSM{
