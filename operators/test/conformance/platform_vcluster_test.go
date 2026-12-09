@@ -402,6 +402,90 @@ func TestPlatformReconciler_VClusterTier_RequeuesUntilSyncedNoDowngrade(t *testi
 	}
 }
 
+// TestPlatformReconciler_VClusterTier_TeardownReadiesAnEarlierApplication: a
+// vcluster Application as operator 0.8.1 wrote it, in the Platform's project and
+// with no resources finalizer, is deleted with its Platform before any reconcile
+// under this operator. Teardown gives it the finalizer and its own project
+// before deleting it, so Argo CD uninstalls the release, and holds until Argo
+// CD has; deleting it as it stood would have left the release running and the
+// drain gate waiting forever.
+func TestPlatformReconciler_VClusterTier_TeardownReadiesAnEarlierApplication(t *testing.T) {
+	ctx := context.Background()
+	ensureNs(ctx, t)
+	p := &platformv1alpha1.Platform{
+		ObjectMeta: metav1.ObjectMeta{Name: uniqueName(t, "vcold"), Namespace: testNs},
+		Spec: platformv1alpha1.PlatformSpec{
+			Persona: "ops", Tenant: "acme",
+			Budget:    platformv1alpha1.BudgetRef{Name: "x"},
+			Identity:  platformv1alpha1.IdentitySpec{AllowedModelFamilies: []string{"anthropic"}},
+			Isolation: isolationVCluster,
+		},
+	}
+	mustCreate(ctx, t, p)
+	tenantNS := controller.PlatformNamespace(p)
+	t.Cleanup(func() { _ = k8sClient.Delete(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: tenantNS}}) })
+	if err := k8sClient.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: tenantNS}}); err != nil && !apierrors.IsAlreadyExists(err) {
+		t.Fatalf("pre-create tenant namespace: %v", err)
+	}
+	seedVClusterKubeconfig(ctx, t, p)
+	seedSyncedSA(ctx, t, p)
+	r := newVClusterPlatformReconciler(newFakeVCluster())
+	reconcileVCluster(ctx, t, r, p)
+
+	// Put the Application back as operator 0.8.1 wrote it.
+	apps := &unstructured.UnstructuredList{}
+	apps.SetGroupVersionKind(schema.GroupVersionKind{Group: "argoproj.io", Version: "v1alpha1", Kind: "ApplicationList"})
+	if err := k8sClient.List(ctx, apps, client.InNamespace("argocd"), client.MatchingLabels{"agents.nanohype.dev/platform": p.Name}); err != nil || len(apps.Items) != 1 {
+		t.Fatalf("list the vcluster Application: %v, %d found, want 1", err, len(apps.Items))
+	}
+	app := &apps.Items[0]
+	appKey := client.ObjectKeyFromObject(app)
+	ownProject, _, _ := unstructured.NestedString(app.Object, "spec", "project")
+	app.SetFinalizers(nil)
+	if err := unstructured.SetNestedField(app.Object, p.Name, "spec", "project"); err != nil {
+		t.Fatalf("set the earlier project: %v", err)
+	}
+	if err := k8sClient.Update(ctx, app); err != nil {
+		t.Fatalf("write the Application as operator 0.8.1 wrote it: %v", err)
+	}
+
+	if err := k8sClient.Delete(ctx, p); err != nil {
+		t.Fatalf("delete platform: %v", err)
+	}
+	res, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: p.Name, Namespace: p.Namespace}})
+	if err != nil || res.RequeueAfter == 0 {
+		t.Fatalf("the first teardown pass: %v, requeue %v; want it held", err, res.RequeueAfter)
+	}
+	deleting := &unstructured.Unstructured{}
+	deleting.SetGroupVersionKind(app.GroupVersionKind())
+	if err := k8sClient.Get(ctx, appKey, deleting); err != nil {
+		t.Fatalf("the vcluster Application is gone, uninstalled by nothing: %v", err)
+	}
+	if deleting.GetDeletionTimestamp() == nil || !slices.Contains(deleting.GetFinalizers(), argoCDResourcesFinalizer) {
+		t.Errorf("the vcluster Application: deleting %v, finalizers %v; want it deleting, held by %s",
+			deleting.GetDeletionTimestamp() != nil, deleting.GetFinalizers(), argoCDResourcesFinalizer)
+	}
+	if project, _, _ := unstructured.NestedString(deleting.Object, "spec", "project"); project != ownProject {
+		t.Errorf("the vcluster Application uninstalls through project %q, want its own, %q", project, ownProject)
+	}
+
+	// Argo CD finishes: the synced objects are drained and it drops its finalizer.
+	syncedSA := &corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: controller.SyncedHostSAName(tenantNS), Namespace: tenantNS}}
+	if err := k8sClient.Delete(ctx, syncedSA); err != nil && !apierrors.IsNotFound(err) {
+		t.Fatalf("drain synced SA: %v", err)
+	}
+	deleting.SetFinalizers(slices.DeleteFunc(deleting.GetFinalizers(), func(f string) bool { return f == argoCDResourcesFinalizer }))
+	if err := k8sClient.Update(ctx, deleting); err != nil {
+		t.Fatalf("drop the finalizer as Argo CD does: %v", err)
+	}
+	if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: p.Name, Namespace: p.Namespace}}); err != nil {
+		t.Fatalf("the teardown pass once Argo CD is done: %v", err)
+	}
+	if err := k8sClient.Get(ctx, appKey, deleting); !apierrors.IsNotFound(err) {
+		t.Errorf("the vcluster Application after teardown: %v, want it gone", err)
+	}
+}
+
 // TestTerminatingNamespaceRefusalCarriesItsCause: the vcluster teardown does
 // not wait on writing the vcluster Application's identity into a tenant
 // namespace that is being deleted, and tells that refusal by the cause the API

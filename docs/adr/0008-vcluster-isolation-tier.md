@@ -523,11 +523,13 @@ The existing discipline — add the finalizer **before** any provisioning
    (`resources-finalizer.argocd.argoproj.io`), so Argo CD uninstalls the Helm release
    before the Application goes: the control-plane StatefulSet, the syncer, and the
    release's Services and RBAC. It does so through the vcluster Application's project,
-   and once sync impersonation is on as the identity that project names. The operator
-   writes that identity again first, in case a sync or a hand removed its binding,
-   unless the tenant namespace is gone or terminating and takes the release with it.
-   Without the finalizer, Argo CD deletes the Application and leaves the release
-   running. The **synced host objects** (pods, services, the
+   deleting only the objects that project permits, and once sync impersonation is on
+   as the identity that project names. So the operator writes that project and its
+   identity again first, which puts back a binding a sync or a hand removed, unless
+   the tenant namespace is gone or terminating and takes the release with it. An
+   Application an earlier operator wrote, in the Platform's project and with no
+   finalizer, gets both the finalizer and its own project before the delete. Without
+   the finalizer, Argo CD deletes the Application and leaves the release running. The **synced host objects** (pods, services, the
    synced `tenant-runtime` SA) are not the release's: the chart makes the vcluster's
    Service their owner (`experimental.syncSettings.setOwner`, on by default, and the
    operator leaves it on), so the garbage collector removes them along with it.
