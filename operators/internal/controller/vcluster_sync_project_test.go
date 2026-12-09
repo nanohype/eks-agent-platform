@@ -367,7 +367,7 @@ func TestVClusterTeardownWritesTheIdentityBeforeDeletingTheApplication(t *testin
 	}
 
 	t.Run("a removed binding is written again before the Application is deleted", func(t *testing.T) {
-		var boundAtDelete error = errors.New("the Application was never deleted")
+		boundAtDelete := errors.New("the Application was never deleted")
 		cl, r := installed(t, interceptor.Funcs{
 			Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
 				if u, ok := obj.(*unstructured.Unstructured); ok && u.GroupVersionKind() == argoApplicationGVK {
