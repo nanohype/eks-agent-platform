@@ -139,6 +139,7 @@ Six threat categories, evaluated per architecture component.
 | Tenant crafts a malicious `Platform` spec that triggers operator panic / unbounded reconcile   | **D**oS     | CEL rules (`x-kubernetes-validations`) reject malformed specs at admission. Reconciler has explicit error budgets via controller-runtime's backoff. CRD schema enforces enum + min/max constraints. |
 | Tenant adds a label that matches the operator's NetworkPolicy selector → pivot inbound traffic | **E**oP     | Operator NetworkPolicy accepts ingress only on the metrics port, from the namespaces and pod labels `networkPolicy.metricsScrapers` names (by default the `monitoring` namespace). The chart's values set it, not a tenant, so no tenant namespace is admitted unless the platform names one.                                                               |
 | Tenant CR triggers an SSRF in a reconciler (e.g. fetching an unvalidated URL)                  | **E**oP / I | Reconcilers do not fetch external URLs at reconcile time. Eval reports and pricing data are fetched only by explicitly-named bucket/path; new reconcilers must hold this line.                      |
+| Tenant ships its own `NetworkPolicy` or `CiliumNetworkPolicy` → widens the operator's          | **E**oP / T | Network policies are additive allow-lists, so a tenant's policy allowing every egress destination would let a model call skip the tenant's gateway, and with it the guardrail and attribution, and lift the sandbox pods' exclusion of the instance metadata endpoint. The Platform's `AppProject` denies `NetworkPolicy` and the whole `cilium.io` group beside the gateway groups (`tenantDeniedNamespacedKinds`), so no tenant Application creates one, whichever destination it syncs to. A write made directly through the API is not an Application's; an admission policy refusing those kinds from anyone but the operator closes it (Planned hardening below). |
 
 ### External attacks platform
 
@@ -203,6 +204,7 @@ Planned hardening:
 - [ ] CEL `x-kubernetes-validations` cross-field rules on `BudgetPolicy` + `ModelGateway` (CRD schema is the floor; `Platform` + `EvalSuite` already enforce theirs)
 - [ ] A component tag published through `release.yaml`, so GHCR holds each image as a Sigstore bundle signature and SPDX attestation on its digest
 - [ ] eks-gitops `verify-images` ImageValidatingPolicy on the Kyverno 3.9.2 chart, landing together with the bundle-format signing in `release.yaml`: release-workflow signer and SPDX attestation required, Deny on staging and production, Audit on development
+- [ ] An eks-gitops admission policy refusing `NetworkPolicy` and the `cilium.io` kinds in a tenant namespace from anyone but the operator, so a write made directly through the API is held as an Application's is
 - [ ] Drop from agent-iam the actions no interface in `operators/internal/awsclients/` declares —
       `iam:UntagRole`, `iam:UpdateRole` and `eks:UpdatePodIdentityAssociation` — which takes away
       the operator's path to lifting a suspension

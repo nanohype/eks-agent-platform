@@ -8,6 +8,7 @@ package controller
 
 import (
 	"context"
+	"slices"
 	"testing"
 	"time"
 
@@ -257,36 +258,36 @@ func TestEnsureAppProjectScopesTheTenant(t *testing.T) {
 	}
 	// namespaceResourceBlacklist — the deny half. The whitelist above stays
 	// {*,*} because a tenant deploys arbitrary application resources; what it
-	// must not deploy is the gateway data plane. Without this a tenant's
-	// Application can create a route kind in its own namespace naming another
-	// tenant's Gateway as parentRef, which the destination scoping does not stop
-	// because the object never leaves the tenant's namespace.
+	// must not deploy is the gateway data plane or a network policy of its own.
+	// Without the gateway groups a tenant's Application can create a route kind
+	// in its own namespace naming another tenant's Gateway as parentRef, which
+	// the destination scoping does not stop because the object never leaves the
+	// tenant's namespace. Without the network policy kinds it can ship a policy
+	// that widens the operator's, since policies are additive allow-lists.
 	//
-	// Asserted by group, matching how the deny is written: these groups are
-	// entirely operator-owned, so a new route type in Gateway API is covered
-	// without editing anything.
+	// Asserted as the deny is written: the operator-owned groups whole, so a new
+	// kind in any of them is covered without editing anything, and
+	// networking.k8s.io by its one kind, so the Ingress a tenant's application
+	// ships stays creatable.
 	denied, _, _ := unstructured.NestedSlice(ap.Object, "spec", "namespaceResourceBlacklist")
-	deniedGroups := map[string]string{}
+	deniedKinds := map[string][]string{}
 	for _, raw := range denied {
 		e, _ := raw.(map[string]interface{})
 		g, _ := e["group"].(string)
 		k, _ := e["kind"].(string)
-		deniedGroups[g] = k
+		deniedKinds[g] = append(deniedKinds[g], k)
 	}
-	for _, g := range []string{
-		"gateway.networking.k8s.io",
-		"aigateway.envoyproxy.io",
-		"gateway.envoyproxy.io",
+	routes := "a tenant Application could create a route there naming another tenant's Gateway as parentRef"
+	for _, want := range []struct{ group, kind, why string }{
+		{"gateway.networking.k8s.io", "*", routes},
+		{"aigateway.envoyproxy.io", "*", routes},
+		{"gateway.envoyproxy.io", "*", "a tenant Application could restyle its Gateway's proxy or rewrite a rate limit"},
+		{"networking.k8s.io", "NetworkPolicy", "a tenant Application could widen the operator's network policies, " +
+			"and denying the group would refuse the Ingress it may ship"},
+		{"cilium.io", "*", "a tenant Application could widen the operator's network policies with a CiliumNetworkPolicy"},
 	} {
-		kind, ok := deniedGroups[g]
-		if !ok {
-			t.Errorf("namespaceResourceBlacklist does not deny %s — a tenant Application could create a "+
-				"route there naming another tenant's Gateway as parentRef", g)
-			continue
-		}
-		if kind != "*" {
-			t.Errorf("blacklist for %s denies kind %q, want * — denying single kinds leaves the rest of "+
-				"an operator-owned group creatable", g, kind)
+		if got := deniedKinds[want.group]; !slices.Equal(got, []string{want.kind}) {
+			t.Errorf("namespaceResourceBlacklist denies %q in %s, want %q alone: %s", got, want.group, want.kind, want.why)
 		}
 	}
 
