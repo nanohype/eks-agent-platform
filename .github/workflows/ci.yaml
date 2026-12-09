@@ -66,6 +66,28 @@ jobs:
       - run: ./scripts/check-version-pins.py --self-test
       - run: ./scripts/check-version-pins.py --list
 
+  # The SDK packages publish from release.yaml on a tag, after the merge, and
+  # the registry refuses a provenance statement from a package whose repository
+  # field names another repository or none. Nothing else before the tag
+  # notices: the build, the tests and the changeset rehearsal pass either way.
+  # pnpm lists the workspace members the publish reads, which needs node and no
+  # install.
+  npm-packages:
+    name: every public package names this repository and the npm registry
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version-file: package.json
+          package-manager-cache: false
+      - run: ./scripts/check-npm-packages.py --self-test
+      - run: ./scripts/check-npm-packages.py --list
+
   # The contract lists three per-env deltas among the tenant chart's required
   # artifacts and says empty is still required. Three files that always exist
   # mean a deploy path can name one unconditionally; a file that exists only
@@ -193,8 +215,8 @@ jobs:
       # This job runs EVERY gate for real, so it needs every binary any gate
       # asserts a precondition on — not only the ones its own name suggests.
       # check-vcluster-chart resolves the operator constants with go, and
-      # check-image-scope reads the workspace graph with pnpm, which needs node
-      # and no install.
+      # check-image-scope and check-npm-packages read the workspace graph with
+      # pnpm, which needs node and no install.
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
           go-version-file: operators/go.mod
@@ -1285,6 +1307,7 @@ jobs:
         model-tiers,
         tenant-chart-artifacts,
         version-pins,
+        npm-packages,
         route-api-parity,
         workflow-triggers,
         leaf-input-parity,

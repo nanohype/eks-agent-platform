@@ -348,6 +348,44 @@ CONTROLS = [
         "types, which is the one difference between the rule that splits the lockfile and the one "
         "that does not",
     ),
+    Control(
+        gate="check-npm-packages.py",
+        path="packages/pricing/package.json",
+        before='  "repository": {',
+        after='  "repositoryRemovedByControl": {',
+        catches="a public package that names no repository, which the registry refuses to publish "
+        "with provenance. The rename leaves the object in place and takes away only the key the "
+        "registry reads",
+        expect_output="@eks-agent/pricing (packages/pricing)\n    repository is None",
+    ),
+    Control(
+        gate="check-npm-packages.py",
+        path="packages/client/package.json",
+        before='"registry": "https://registry.npmjs.org/"',
+        after='"registry": "https://npm.pkg.github.com/"',
+        catches="a public package that publishes to a registry other than npm's, where neither "
+        "trusted publishing nor its provenance applies",
+        expect_output="publishConfig.registry is 'https://npm.pkg.github.com/'",
+    ),
+    Control(
+        gate="check-npm-packages.py",
+        path="packages/core/package.json",
+        before='"url": "https://github.com/nanohype/eks-agent-platform.git"',
+        after='"url": "https://github.com/nanohype/another-repository.git"',
+        catches="a public package naming a repository other than this one, whose provenance the "
+        "registry refuses because the statement names the repository the workflow ran in",
+        expect_output="repository.url is 'https://github.com/nanohype/another-repository.git'",
+    ),
+    Control(
+        gate="check-npm-packages.py",
+        path="examples/blank-tenant/package.json",
+        before='"private": true',
+        after='"private": false',
+        catches="a workspace member outside packages/ made public. pnpm and changeset publish read "
+        "every glob in pnpm-workspace.yaml, so an example published by mistake is held to the same "
+        "fields as the SDK packages",
+        expect_output="@eks-agent-example/blank-tenant (examples/blank-tenant)\n    repository is None",
+    ),
     # The scope gate's verdict is its exit status, as with `git diff --quiet`:
     # 1 means a changed path is an image input and the image has to be built. It
     # reads the working tree against HEAD by default, so the mutation IS the

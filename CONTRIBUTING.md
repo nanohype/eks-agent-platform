@@ -55,6 +55,7 @@ The operator's own eval-runtime rides inside `charts/operator` behind the `evalR
 1. `mkdir packages/<name>` with `package.json` (scope `@eks-agent/`), `tsconfig.json`, `src/index.ts`.
 2. Add to `pnpm-workspace.yaml` packages list if it's outside the existing globs.
 3. Resolve all dep versions via `pnpm view`, never hand-pin.
+4. A package published to npm needs `repository` with this repository's `url` and the package's `directory`, and `publishConfig` with `access: public` and `registry: https://registry.npmjs.org/`, as `packages/core/package.json` has. `scripts/check-npm-packages.py` checks both on every pull request. A package that stays in the workspace sets `"private": true` instead.
 
 ## Releases
 
