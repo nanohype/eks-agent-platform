@@ -954,6 +954,28 @@ CONTROLS = [
         expect_output="kill-switch/state_machine_arn",
         expect_reject=False,
     ),
+    Control(
+        gate="check-ssm-contract.py",
+        path="contracts/landing-zone-ssm.json",
+        before='"/eks-agent-platform/{cluster}/agent-iam/guardrail_id"',
+        after='"/eks-agent-platform/{cluster}/agent-iam/zzsynthetic_renamed"',
+        catches="the list landing-zone's CI checks drifting from the keys this tree reads, so "
+        "landing-zone looks for a key nothing reads and never for the one the operator does",
+        expect_output="is not the list this tree's readers make",
+    ),
+    Control(
+        gate="check-ssm-contract.py",
+        path="terraform/components/kill-switch/main.tf",
+        # The claim becomes a plain comment rather than vanishing, so the edit
+        # adds text the file did not hold and the harness can see it landed.
+        before="# ssm-producer: landing-zone's agent-iam component.\n"
+               'data "aws_ssm_parameter" "tenant_iam_path" {',
+        after="# The IAM path the operator mints tenant roles under.\n"
+              'data "aws_ssm_parameter" "tenant_iam_path" {',
+        catches="a Terraform read of a key no component here writes that names no producer, "
+        "which keeps the key off the list landing-zone's CI checks",
+        expect_output="data.aws_ssm_parameter.tenant_iam_path",
+    ),
     # Per FEATURE, not per spelling: -n is the same absence as -A, and the table
     # listed only -A.
     Control(

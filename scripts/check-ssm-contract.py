@@ -94,7 +94,22 @@ a claim, like its ssm-consumer counterpart, and it is meant to be: it costs one
 line and it puts the claim next to the reader, where the reviewer who doubts it
 is standing.
 
-Usage: scripts/check-ssm-contract.py [--verbose]
+THE LIST LANDING-ZONE CHECKS
+
+The comparison above runs in this repository only, so a producer it names in
+another repository is a claim this repository cannot check. The other half
+runs in landing-zone. Every key read here whose producer claim names
+landing-zone is listed in contracts/landing-zone-ssm.json, with the shape of its
+path and the code that reads it. landing-zone's CI reads that file and fails on
+any key its own aws_ssm_parameter resources do not publish.
+
+The file is written by --manifest, and every run compares it with what the code
+reads now, so it cannot fall behind a reader added or dropped. For the list to
+be complete, a Terraform read of a key no component here writes has to name its
+producer, as a `# ssm-producer:` line above the data block, just as the
+operator's readers do.
+
+Usage: scripts/check-ssm-contract.py [--verbose | --manifest]
 """
 
 from __future__ import annotations
@@ -106,6 +121,8 @@ _sys.path.insert(0, str(_Path(__file__).resolve().parent))
 from _source_text import strip_comments
 
 import argparse
+import difflib
+import json
 
 import re
 import pathlib
@@ -165,6 +182,28 @@ CONSUMER = re.compile(r"#\s*ssm-consumer:\s*(?P<who>.+?)\s*$", re.M)
 # The reader-side counterpart, written as a Go comment above the ParamPath
 # builder: `// ssm-producer: landing-zone's agent-iam component`.
 PRODUCER = re.compile(r"//\s*ssm-producer:\s*(?P<who>.+?)\s*$", re.M)
+# The same claim on a Terraform read, as a hash comment above the data block.
+TF_PRODUCER = re.compile(r"#\s*ssm-producer:\s*(?P<who>.+?)\s*$", re.M)
+# A claim opens with the repository that publishes the key, and names the
+# component when one does: "landing-zone's agent-iam component, …", or
+# "landing-zone owns SES identities …" where none publishes it yet.
+CLAIM = re.compile(r"^(?P<repo>[a-z][a-z0-9-]*)(?:'s\s+(?P<component>[a-z0-9-]+)\s+component\b)?")
+
+# The list landing-zone's CI checks (see THE LIST LANDING-ZONE CHECKS above).
+MANIFEST = REPO / "contracts" / "landing-zone-ssm.json"
+MANIFEST_REPO = "landing-zone"
+
+# What each slot in a listed path stands for. Another repository reads the
+# file, so a slot this vocabulary does not name fails the run rather than
+# reaching it unexplained. Terraform spells the cluster <var.cluster_name>; the
+# Go builders spell each slot as the argument their format string takes.
+PLACEHOLDERS = {
+    "cluster": "the EKS cluster's name",
+    "platform": "a Platform's name, which tenant-substrate keys its paths by as the tenant",
+    "datastore": "the name of a datastore the Platform declares (spec.datastores[].name)",
+}
+SLOTS = {"<var.cluster_name>": "cluster", "clusterName": "cluster", "platform": "platform", "datastore": "datastore"}
+SPRINTF_ARGS = re.compile(r'Sprintf\(\s*"[^"\n]*"\s*,(?P<args>[^)]*)\)', re.S)
 # A ParamPath builder returns the parameter name. Captured with its fmt template
 # so the path can be compared against what terraform publishes.
 PARAM_PATH_FN = re.compile(
@@ -242,6 +281,16 @@ def leading_comments(src: str, start: int) -> str:
     return "\n".join(reversed(lines))
 
 
+class Read:
+    """A Terraform `data "aws_ssm_parameter"` read, with the producer it names."""
+
+    def __init__(self, path: Path, label: str, name: str, producer: str | None):
+        self.file = path
+        self.label = label
+        self.name = name
+        self.producer = producer
+
+
 class Param:
     def __init__(self, component: str, path: Path, label: str, name: str, consumer: str | None):
         self.component = component
@@ -254,9 +303,9 @@ class Param:
         return f"{self.component}:{self.label}"
 
 
-def collect() -> tuple[list[Param], set[str]]:
+def collect() -> tuple[list[Param], list[Read]]:
     written: list[Param] = []
-    read: set[str] = set()
+    reads: list[Read] = []
 
     for component_dir in sorted(p for p in COMPONENTS.iterdir() if p.is_dir()):
         files = sorted(component_dir.glob("*.tf"))
@@ -296,7 +345,11 @@ def collect() -> tuple[list[Param], set[str]]:
                 resolved = normalize(name_match.group("value"), locals_map)
 
                 if m.group("kind") == "data":
-                    read.add(resolved)
+                    # RAW for the claim, as for ssm-consumer below.
+                    claim = TF_PRODUCER.search(leading_comments(raw, m.start()))
+                    reads.append(
+                        Read(tf.relative_to(REPO), m.group("label"), resolved, claim.group("who") if claim else None)
+                    )
                     continue
 
                 # RAW: the annotation IS a comment, and it is what says another
@@ -314,15 +367,17 @@ def collect() -> tuple[list[Param], set[str]]:
                     )
                 )
 
-    return written, read
+    return written, reads
 
 
 class ConsumedPath:
-    def __init__(self, fn: str, file: Path, path: str, producer: str | None):
+    def __init__(self, fn: str, file: Path, path: str, producer: str | None, args: list[str]):
         self.fn = fn
         self.file = file
         self.path = path
         self.producer = producer
+        # The format string's arguments, in order: what each %s stands for.
+        self.args = args
 
     def __repr__(self) -> str:
         return f"{self.fn}"
@@ -363,12 +418,14 @@ def collect_consumed() -> list[ConsumedPath]:
                 )
                 sys.exit(EXIT_CANNOT_EVALUATE)
             declared = PRODUCER.search(m.group(1) or "")
+            call = SPRINTF_ARGS.search(m.group("body"))
             found.append(
                 ConsumedPath(
                     m.group("fn"),
                     path.relative_to(REPO),
                     lit.group("path"),
                     declared.group("who") if declared else None,
+                    [a.strip() for a in call.group("args").split(",")] if call else [],
                 )
             )
     if not found:
@@ -382,23 +439,24 @@ def collect_consumed() -> list[ConsumedPath]:
     return found
 
 
-def operator_producers() -> set[str]:
-    """Keys whose case arm names another repo as the publisher.
+def operator_producers() -> dict[str, str]:
+    """{key: the producer it names} for each case arm naming another repo.
 
     Read from the RAW source: the annotation IS a comment, and the stripped view
     this gate uses for code erases it. Same view-per-check split the terraform
     walk makes, for the same reason.
     """
     raw = OPERATOR_CONFIG.read_text()
-    out: set[str] = set()
+    out: dict[str, str] = {}
     lines = raw.split("\n")
     for i, line in enumerate(lines):
         m = re.match(r'\s*case\s+"([^"]+)":', line)
         if not m:
             continue
         for prev in reversed(lines[max(0, i - 4) : i]):
-            if "ssm-producer:" in prev:
-                out.add(m.group(1))
+            claim = PRODUCER.search(prev)
+            if claim:
+                out[m.group(1)] = claim.group("who")
                 break
             if not prev.strip().startswith("//"):
                 break
@@ -448,13 +506,119 @@ def live_fields() -> set[str]:
     return live
 
 
+def render(path: str, args: list[str] | None = None) -> str:
+    """A path's display form, every slot named from PLACEHOLDERS.
+
+    Terraform slots arrive as <var.x>; a Go builder's %s slots take the names of
+    its format string's arguments, in order. A slot the vocabulary does not name
+    is an error: the file is read by another repository.
+    """
+    out = path
+    if args is not None:
+        if out.count("%s") != len(args):
+            raise ValueError(f"{path}: {out.count('%s')} slots and {len(args)} format arguments")
+        for arg in args:
+            out = out.replace("%s", "<" + arg + ">", 1)
+
+    def slot(m: re.Match[str]) -> str:
+        key = m.group(0) if m.group(0) in SLOTS else m.group(1)
+        if key not in SLOTS:
+            raise ValueError(f"{path}: no placeholder for {m.group(0)}")
+        return "{" + SLOTS[key] + "}"
+
+    return re.sub(r"<([\w.]+)>", slot, out)
+
+
+def landing_zone_manifest(
+    reads: list[Read], written_names: set[str], consumed_paths: list[ConsumedPath], arms: dict[str, str]
+) -> str:
+    """contracts/landing-zone-ssm.json, as this tree's readers make it.
+
+    One entry per path shape. Each names the component its readers' claims name
+    (null where the claim names none, the read nothing publishes yet) and every
+    reader, so a key landing-zone stops publishing points at what breaks.
+    """
+    entries: dict[str, dict] = {}
+
+    def add(raw_path: str, display: str, claim: str, reader: str) -> None:
+        m = CLAIM.match(claim)
+        if not m or m.group("repo") != MANIFEST_REPO:
+            return
+        shape = wildcard(raw_path)
+        entry = entries.setdefault(
+            shape, {"path": display, "shape": shape, "component": m.group("component"), "readers": []}
+        )
+        if entry["component"] != m.group("component"):
+            raise ValueError(
+                f"{shape}: one reader names landing-zone's {entry['component']} component and "
+                f"another its {m.group('component')}"
+            )
+        if reader not in entry["readers"]:
+            entry["readers"].append(reader)
+
+    for key, claim in arms.items():
+        add(CLUSTER_ROOT + key, render(CLUSTER_ROOT + key), claim, f"{OPERATOR_CONFIG.relative_to(REPO)} (Config.assign)")
+    for c in consumed_paths:
+        if c.producer:
+            add(c.path, render(c.path, c.args), c.producer, f"{c.file} ({c.fn})")
+    for r in reads:
+        if r.producer and r.name not in written_names:
+            add(r.name, render(r.name), r.producer, f"{r.file} (data.aws_ssm_parameter.{r.label})")
+
+    keys = sorted(entries.values(), key=lambda e: e["path"])
+    for e in keys:
+        e["readers"].sort()
+    doc = {
+        "description": (
+            "The SSM parameters nanohype/eks-agent-platform reads and names landing-zone as "
+            "publishing. landing-zone's CI checks that it publishes each one. Written by "
+            "scripts/check-ssm-contract.py --manifest; contracts/README.md describes the format."
+        ),
+        "placeholders": {"{" + k + "}": v for k, v in PLACEHOLDERS.items()},
+        "keys": keys,
+    }
+    return json.dumps(doc, indent=2) + "\n"
+
+
 def main() -> int:
     verbose = "--verbose" in sys.argv
+    emit = "--manifest" in sys.argv
 
-    written, read = collect()
+    written, reads = collect()
+    read = {r.name for r in reads}
     keys = operator_keys()
     live = live_fields()
     consumed_paths = collect_consumed()
+
+    # A Terraform read of a key no component here writes, with no claim naming
+    # who does. It is the same broken contract the builders below are held to,
+    # and without the claim the key cannot reach the list landing-zone checks.
+    written_names = {p.name for p in written}
+    unclaimed = [r for r in reads if r.name not in written_names and not r.producer]
+    if unclaimed:
+        # To stderr under --manifest, whose stdout is redirected into the file.
+        out = sys.stderr if emit else sys.stdout
+        print("These keys are read by Terraform, nothing in this repo writes them, and no", file=out)
+        print("line above the read names who does:", file=out)
+        print(file=out)
+        for r in unclaimed:
+            print(f"  {r.name}", file=out)
+            print(f"      read by {r.file}  (data.aws_ssm_parameter.{r.label})", file=out)
+        print(file=out)
+        print("Name the producer above the data block, as the operator's readers do:", file=out)
+        print(file=out)
+        print("      # ssm-producer: landing-zone's agent-iam component.", file=out)
+        print('      data "aws_ssm_parameter" "operator_role_arn" {', file=out)
+        return 1
+
+    try:
+        manifest = landing_zone_manifest(reads, written_names, consumed_paths, operator_producers())
+    except ValueError as e:
+        print(f"ERROR: {e}", file=sys.stderr)
+        return EXIT_CANNOT_EVALUATE
+    if emit:
+        sys.stdout.write(manifest)
+        return 0
 
     # The set comparison. Published shapes come from what terraform writes;
     # consumed shapes from what the operator reads by name. Both are collapsed
@@ -596,6 +760,26 @@ def main() -> int:
         print("A parameter with no reader and no such line is a contract with one side.")
         return 1
 
+    committed = MANIFEST.read_text() if MANIFEST.exists() else ""
+    if committed != manifest:
+        print()
+        print(f"{MANIFEST.relative_to(REPO)} is not the list this tree's readers make:")
+        print()
+        sys.stdout.writelines(
+            difflib.unified_diff(
+                committed.splitlines(keepends=True),
+                manifest.splitlines(keepends=True),
+                f"{MANIFEST.relative_to(REPO)} (committed)",
+                "what the readers make",
+            )
+        )
+        print()
+        print("landing-zone's CI checks the committed file, so a reader added here is a key it")
+        print("never looks for. Write it again and commit it:")
+        print()
+        print(f"      scripts/check-ssm-contract.py --manifest > {MANIFEST.relative_to(REPO)}")
+        return 1
+
     if dead_fields:
         return 1
     return 0
@@ -608,7 +792,9 @@ def main() -> int:
 # gate here.
 def _parse_args() -> argparse.Namespace:
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument('--verbose', action='store_true', help='print every parameter compared, not only the mismatches')
+    mode = ap.add_mutually_exclusive_group()
+    mode.add_argument('--verbose', action='store_true', help='print every parameter compared, not only the mismatches')
+    mode.add_argument('--manifest', action='store_true', help=f'print {MANIFEST.relative_to(REPO)} as the readers make it, and exit')
     return ap.parse_args()
 
 

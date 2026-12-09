@@ -25,10 +25,12 @@
 # breaches — it is bus-scoped, not rule-scoped.
 ################################################################################
 
+# ssm-producer: landing-zone's observability component.
 data "aws_ssm_parameter" "alerts_critical_topic_arn" {
   name = "/eks-agent-platform/${var.cluster_name}/observability/alerts_critical_topic_arn"
 }
 
+# ssm-producer: landing-zone's observability component.
 data "aws_ssm_parameter" "alerts_warning_topic_arn" {
   name = "/eks-agent-platform/${var.cluster_name}/observability/alerts_warning_topic_arn"
 }

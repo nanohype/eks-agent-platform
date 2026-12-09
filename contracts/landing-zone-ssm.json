@@ -1,0 +1,150 @@
+{
+  "description": "The SSM parameters nanohype/eks-agent-platform reads and names landing-zone as publishing. landing-zone's CI checks that it publishes each one. Written by scripts/check-ssm-contract.py --manifest; contracts/README.md describes the format.",
+  "placeholders": {
+    "{cluster}": "the EKS cluster's name",
+    "{platform}": "a Platform's name, which tenant-substrate keys its paths by as the tenant",
+    "{datastore}": "the name of a datastore the Platform declares (spec.datastores[].name)"
+  },
+  "keys": [
+    {
+      "path": "/eks-agent-platform/{cluster}/agent-iam/guardrail_id",
+      "shape": "/eks-agent-platform/*/agent-iam/guardrail_id",
+      "component": "agent-iam",
+      "readers": [
+        "operators/internal/operatorconfig/config.go (Config.assign)"
+      ]
+    },
+    {
+      "path": "/eks-agent-platform/{cluster}/agent-iam/guardrail_version",
+      "shape": "/eks-agent-platform/*/agent-iam/guardrail_version",
+      "component": "agent-iam",
+      "readers": [
+        "operators/internal/operatorconfig/config.go (Config.assign)"
+      ]
+    },
+    {
+      "path": "/eks-agent-platform/{cluster}/agent-iam/operator_role_arn",
+      "shape": "/eks-agent-platform/*/agent-iam/operator_role_arn",
+      "component": "agent-iam",
+      "readers": [
+        "operators/internal/operatorconfig/config.go (Config.assign)",
+        "terraform/components/kill-switch/main.tf (data.aws_ssm_parameter.operator_role_arn)"
+      ]
+    },
+    {
+      "path": "/eks-agent-platform/{cluster}/agent-iam/operator_role_name",
+      "shape": "/eks-agent-platform/*/agent-iam/operator_role_name",
+      "component": "agent-iam",
+      "readers": [
+        "terraform/components/cost-access/main.tf (data.aws_ssm_parameter.operator_role_name)"
+      ]
+    },
+    {
+      "path": "/eks-agent-platform/{cluster}/agent-iam/tenant_baseline_policy_arn",
+      "shape": "/eks-agent-platform/*/agent-iam/tenant_baseline_policy_arn",
+      "component": "agent-iam",
+      "readers": [
+        "operators/internal/operatorconfig/config.go (Config.assign)",
+        "terraform/components/kill-switch/main.tf (data.aws_ssm_parameter.tenant_baseline_policy_arn)"
+      ]
+    },
+    {
+      "path": "/eks-agent-platform/{cluster}/agent-iam/tenant_iam_path",
+      "shape": "/eks-agent-platform/*/agent-iam/tenant_iam_path",
+      "component": "agent-iam",
+      "readers": [
+        "operators/internal/operatorconfig/config.go (Config.assign)",
+        "terraform/components/cost-access/main.tf (data.aws_ssm_parameter.cluster_tenant_iam_path)",
+        "terraform/components/kill-switch/main.tf (data.aws_ssm_parameter.tenant_iam_path)"
+      ]
+    },
+    {
+      "path": "/eks-agent-platform/{cluster}/agent-iam/tenant_permissions_boundary_arn",
+      "shape": "/eks-agent-platform/*/agent-iam/tenant_permissions_boundary_arn",
+      "component": "agent-iam",
+      "readers": [
+        "operators/internal/operatorconfig/config.go (Config.assign)"
+      ]
+    },
+    {
+      "path": "/eks-agent-platform/{cluster}/model-artifacts/bucket_name",
+      "shape": "/eks-agent-platform/*/model-artifacts/bucket_name",
+      "component": "agent-iam",
+      "readers": [
+        "operators/internal/operatorconfig/config.go (Config.assign)"
+      ]
+    },
+    {
+      "path": "/eks-agent-platform/{cluster}/model-artifacts/eval_reports_bucket_name",
+      "shape": "/eks-agent-platform/*/model-artifacts/eval_reports_bucket_name",
+      "component": "agent-iam",
+      "readers": [
+        "terraform/components/eval-runtime/main.tf (data.aws_ssm_parameter.eval_reports_bucket_name)"
+      ]
+    },
+    {
+      "path": "/eks-agent-platform/{cluster}/observability/alerts_critical_topic_arn",
+      "shape": "/eks-agent-platform/*/observability/alerts_critical_topic_arn",
+      "component": "observability",
+      "readers": [
+        "terraform/components/kill-switch/burn-rate.tf (data.aws_ssm_parameter.alerts_critical_topic_arn)"
+      ]
+    },
+    {
+      "path": "/eks-agent-platform/{cluster}/observability/alerts_warning_topic_arn",
+      "shape": "/eks-agent-platform/*/observability/alerts_warning_topic_arn",
+      "component": "observability",
+      "readers": [
+        "terraform/components/kill-switch/burn-rate.tf (data.aws_ssm_parameter.alerts_warning_topic_arn)"
+      ]
+    },
+    {
+      "path": "/eks-agent-platform/{cluster}/tenant-substrate/{platform}/kms_key_arn",
+      "shape": "/eks-agent-platform/*/tenant-substrate/*/kms_key_arn",
+      "component": "tenant-substrate",
+      "readers": [
+        "operators/internal/controller/platform_tenant_key_policy.go (tenantKeyParamPath)"
+      ]
+    },
+    {
+      "path": "/eks-agent-platform/{cluster}/tenant-substrate/{platform}/{datastore}/master_secret_arn",
+      "shape": "/eks-agent-platform/*/tenant-substrate/*/*/master_secret_arn",
+      "component": "tenant-substrate",
+      "readers": [
+        "operators/internal/controller/platform_datastore_policy.go (masterSecretParamPath)"
+      ]
+    },
+    {
+      "path": "/eks-agent-platform/{cluster}/{platform}/ses/domain",
+      "shape": "/eks-agent-platform/*/*/ses/domain",
+      "component": null,
+      "readers": [
+        "operators/internal/controller/platform_capability_policy.go (sesDomainParamPath)"
+      ]
+    },
+    {
+      "path": "/platform/org/cost/cur-export-bucket",
+      "shape": "/platform/org/cost/cur-export-bucket",
+      "component": "org-cost",
+      "readers": [
+        "terraform/components/cost-pipeline/main.tf (data.aws_ssm_parameter.cur_export_bucket)"
+      ]
+    },
+    {
+      "path": "/platform/org/cost/cur-export-name",
+      "shape": "/platform/org/cost/cur-export-name",
+      "component": "org-cost",
+      "readers": [
+        "terraform/components/cost-pipeline/main.tf (data.aws_ssm_parameter.cur_export_name)"
+      ]
+    },
+    {
+      "path": "/platform/org/cost/cur-export-prefix",
+      "shape": "/platform/org/cost/cur-export-prefix",
+      "component": "org-cost",
+      "readers": [
+        "terraform/components/cost-pipeline/main.tf (data.aws_ssm_parameter.cur_export_prefix)"
+      ]
+    }
+  ]
+}
