@@ -60,7 +60,7 @@ import (
 var problemNamedConditions = map[string]string{
 	"BurnRateBreach":       "Unknown/SignalUnavailable when the burn rate could not be read",
 	"RolloutHeld":          "Unknown/PlatformNotFound when the platformRef does not resolve, and Unknown/AppProjectAbsent when the hold's effect is unverifiable",
-	"GuardrailUnenforced":  "Unknown/RoutesNotEvaluated on every path that returns before the routes are walked",
+	"GuardrailUnenforced":  "Unknown/RoutesNotEvaluated on every path that returns before the routes are walked, and Unknown/ResourceRefused when the API server refused a rendered resource",
 	"Suspended":            "Unknown/SuspensionUnreadable when no IAM client is wired, so the role's tag was not read",
 	"TenantBudgetExceeded": "Unknown/SpendIncomplete when a platform's spend leg could not be read; a declared absence of a cap is False/NoAggregateCap, which is an answer",
 	"KillSwitchUnrouted":   alwaysEvaluated,
@@ -159,6 +159,14 @@ func TestTheGuardrailConditionSeparatesUnevaluatedFromClean(t *testing.T) {
 			result: gatewayReconcileResult{phase: phasePending},
 			status: metav1.ConditionUnknown,
 			reason: "RoutesNotEvaluated",
+		},
+		{
+			// The routes were walked, but the API server refused a resource
+			// they were rendered into, so the data plane is not serving them.
+			name:   "a pass the API server refused a resource on says so",
+			result: gatewayReconcileResult{phase: phaseFailed, refused: "ensure AIGatewayRoute acme-gateway: refused"},
+			status: metav1.ConditionUnknown,
+			reason: reasonResourceRefused,
 		},
 		{
 			name:   "routes walked and all guarded is a finding, not a default",

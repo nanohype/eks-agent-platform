@@ -86,7 +86,7 @@ func TestModelGatewayDraftBaselineIsNotApplied(t *testing.T) {
 			t.Errorf("route %s must not carry the draft, got guardrail headers %v", route, got)
 		}
 	}
-	cond := guardrailCondition(mg, res.routesRendered(), res.unguarded)
+	cond := guardrailCondition(mg, res)
 	if cond.Status != metav1.ConditionTrue || !strings.HasPrefix(cond.Message, "served without a guardrail on every call: chat, cheap (its guardrail names no numbered version") {
 		t.Errorf("condition: got %s %q", cond.Status, cond.Message)
 	}
@@ -171,7 +171,7 @@ func TestModelGatewayGuardrailGaps(t *testing.T) {
 		}
 	}
 
-	cond := guardrailCondition(mg, res.routesRendered(), res.unguarded)
+	cond := guardrailCondition(mg, res)
 	if cond.Type != guardrailConditionType || cond.Status != metav1.ConditionTrue || cond.Reason != "RoutesUnguarded" {
 		t.Fatalf("condition: got %s=%s/%s want %s=True/RoutesUnguarded", cond.Type, cond.Status, cond.Reason, guardrailConditionType)
 	}
@@ -270,7 +270,7 @@ func TestModelGatewayGuardedRoutesReportNone(t *testing.T) {
 	if len(res.unguarded) != 0 {
 		t.Fatalf("every route carries the gateway default, got unguarded %v", res.unguarded)
 	}
-	cond := guardrailCondition(mg, res.routesRendered(), res.unguarded)
+	cond := guardrailCondition(mg, res)
 	if cond.Status != metav1.ConditionFalse || cond.Reason != "AllRoutesGuarded" {
 		t.Errorf("condition: got %s/%s want False/AllRoutesGuarded", cond.Status, cond.Reason)
 	}

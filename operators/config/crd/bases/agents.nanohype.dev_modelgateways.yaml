@@ -253,7 +253,9 @@ spec:
                   are written:\n\n\tRoutesReconciled                  the routes were
                   emitted (False while\n\t                                  waiting
                   on the Platform, its gateway\n\t                                  identity
-                  binding or the Gateway-API\n\t                                  CRDs)\n\tDataPlaneProgrammed
+                  binding or the Gateway-API\n\t                                  CRDs;
+                  False/ResourceRefused names a\n\t                                  resource
+                  the API server refused, and\n\t                                  why)\n\tDataPlaneProgrammed
                   \              whether Envoy Gateway reports the\n\t                                  rendered
                   Gateway Programmed, its Envoy\n\t                                  Service
                   addressed and Deployment\n\t                                  available,
@@ -272,8 +274,10 @@ spec:
                   a request yet, Unknown/\n\t                                  EnvoyPodsUnreadable
                   means the Envoy pods\n\t                                  could
                   not be read, Unknown/NotRendered\n\t                                  means
-                  no Gateway was applied\n\tGuardrailUnenforced               whether
-                  any route is served without a\n\t                                  guardrail
+                  no Gateway was applied, and\n\t                                  Unknown/ResourceRefused
+                  means the pass\n\t                                  stopped at a
+                  refused resource\n\tGuardrailUnenforced               whether any
+                  route is served without a\n\t                                  guardrail
                   on every call: an imported\n\t                                  route,
                   an embeddings route, a route no\n\t                                  guardrail
                   resolves for, or a route whose\n\t                                  guardrail
@@ -282,9 +286,11 @@ spec:
                   and the three are three different sentences.\nTrue names the routes
                   and why each is unguarded. False says the routes\nwere walked and
                   none of them is. Unknown says the walk did not happen —\nwhich is
-                  every pass that returns before the routes are reached — so a\nreader
-                  deciding whether to point sensitive traffic at a route must treat\nUnknown
-                  as an unanswered question rather than as an absence of findings."
+                  every pass that returns before the routes are reached — or, as\nUnknown/ResourceRefused,
+                  that the API server refused a resource the walk\nrendered, so what
+                  the data plane serves is not what was walked. A reader\ndeciding
+                  whether to point sensitive traffic at a route must treat Unknown\nas
+                  an unanswered question rather than as an absence of findings."
                 items:
                   description: Condition contains details for one aspect of the current
                     state of this API Resource.
@@ -365,7 +371,14 @@ spec:
                   routes then could sign a request for Bedrock. A Ready gateway is
                   re-checked every two minutes and returns to Provisioning when the Gateway
                   stops being Programmed or a Ready Envoy pod without a ready extproc
-                  appears.
+                  appears. Failed means the API server refused one of the gateway's
+                  resources as rendered, and RoutesReconciled names the resource and the
+                  refusal. A field its CRD does not define means the Envoy Gateway, Envoy AI
+                  Gateway or Gateway API installed is not the release the operator renders
+                  for. A value its schema does not admit is the ModelGateway asking for more
+                  than that release holds, such as more routes than one AIGatewayRoute
+                  takes. A Failed gateway is retried, and moves on once the API server takes
+                  every resource.
                 type: string
               routes:
                 description: |-

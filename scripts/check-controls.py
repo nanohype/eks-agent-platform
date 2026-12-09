@@ -600,6 +600,18 @@ CONTROLS = [
         expect_output="4319",
     ),
     Control(
+        gate="check-doc-contracts.sh",
+        path="operators/Makefile",
+        # Derived: Renovate moves this pin, so a literal would expire on its
+        # schedule. v0.0.0 is a release no prose names, so every sentence that
+        # names one has to be reported against it.
+        anchor=r"(?m)^AI_GATEWAY_VERSION \?= v\S+$",
+        rewrite=lambda m: "AI_GATEWAY_VERSION ?= v0.0.0",
+        catches="the Envoy AI Gateway pin moved while the security notes and runbooks still send a "
+        "cluster to the release it left, which no test installs any more",
+        expect_output="other than v0.0.0",
+    ),
+    Control(
         gate="check-project-resources.py",
         path="operators/PROJECT",
         before="    kind: Tenant",

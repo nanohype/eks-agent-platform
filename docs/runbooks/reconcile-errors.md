@@ -26,12 +26,14 @@ aws cloudtrail lookup-events \
 2. **AWS service outage** — IAM / KMS / SSM / Athena / EventBridge regional outage. Check the AWS status page for `us-west-2` (or your region).
 3. **CRD schema drift** — a recent operator upgrade has a new CRD schema and an existing CR fails validation. Check `kubectl get events -A | grep ValidationFailed`.
 4. **Tenant role concurrency** — IAM rate-limit per-account on `CreateRole` (default 100/sec). Unlikely unless a tenant onboarding loop is running.
+5. **A gateway resource the API server refuses** — a ModelGateway is `Failed`, and its `RoutesReconciled` condition names the resource and the field or value refused. `kubectl get modelgateways -A` lists each gateway's phase. A field the CRD does not define means the installed Envoy Gateway, Envoy AI Gateway or Gateway API is not the release the operator renders for. A value it does not admit is a ModelGateway asking for more than that release holds, such as more than 15 routes against Envoy AI Gateway v1.3.0.
 
 ## Mitigate
 
 1. If cause #1 (IAM regression): `terragrunt apply -auto-approve` the previous good `agent-iam` state (or restore the previous role policy via the AWS console).
 2. If cause #2 (AWS outage): nothing the operator can do. Notify tenants via #incidents that platform mutations are paused; mutations resume automatically when AWS recovers.
 3. If cause #3 (CRD drift): identify the failing CR via the operator logs and downgrade the operator deployment image to the prior version.
+4. If cause #5 (a refused gateway resource): move the data plane to the release the operator is built against, which the deploy runbook's B1 checks for, or bring the ModelGateway within what the installed release holds. Do not downgrade the operator for this one. An operator without strict gateway writes stores the resource without the field it refuses here. Its ModelGateway then reports every route guarded while a Converse chat route serves without its guardrail.
 
 ## Recover
 

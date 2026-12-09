@@ -902,16 +902,28 @@ func (r *ModelGatewayReconciler) ensureRateLimitPolicy(ctx context.Context, n ga
 	})
 }
 
-// ensureUnstructured creates or updates one generated resource. A NoKindMatch
-// means the data-plane CRDs are not installed on this cluster, which is a
-// Pending state rather than a failure — so it is mapped to a sentinel the
-// caller can recognise.
+// ensureUnstructured creates or updates one generated resource.
+//
+// The write is strict. These resources are Envoy Gateway, Envoy AI Gateway and
+// Gateway API kinds, built as unstructured, so nothing in Go holds a field to
+// the CRD that stores it. By default the API server drops a field its CRD does
+// not define, stores the rest and answers with only a warning: on an AI Gateway
+// whose AIGatewayRoute had no bodyMutation, a Converse chat route would serve
+// without its guardrail while GuardrailUnenforced read False. Strict, the API
+// server refuses the write and names the field, and reconcileSelf reports the
+// refusal as Failed. The gatewaycontract suite applies every rendered resource
+// to the CRDs of the data-plane versions the operator is built against.
+//
+// A NoKindMatch means the data-plane CRDs are not installed on this cluster,
+// which is a Pending state rather than a failure — so it is mapped to a
+// sentinel the caller can recognise.
 func (r *ModelGatewayReconciler) ensureUnstructured(ctx context.Context, gv schema.GroupVersion, kind, namespace, name string, labels map[string]string, spec map[string]any) error {
 	o := &unstructured.Unstructured{}
 	o.SetGroupVersionKind(gv.WithKind(kind))
 	o.SetName(name)
 	o.SetNamespace(namespace)
-	_, err := controllerutil.CreateOrUpdate(ctx, r.Client, o, func() error {
+	strict := client.WithFieldValidation(r.Client, metav1.FieldValidationStrict)
+	_, err := controllerutil.CreateOrUpdate(ctx, strict, o, func() error {
 		o.SetLabels(labels)
 		return unstructured.SetNestedField(o.Object, spec, "spec")
 	})
@@ -1027,9 +1039,22 @@ type gatewayReconcileResult struct {
 	// waitingOn says what a Pending pass is waiting for, for the
 	// RoutesReconciled message. Empty on every other phase.
 	waitingOn string
+	// refused is the API server's refusal of a rendered resource, for a Failed
+	// pass's RoutesReconciled message. Empty on every other phase.
+	refused string
 	// dataPlane is what Envoy Gateway reported about the rendered Gateway. Its
 	// zero value — no status — is a pass that never rendered one.
 	dataPlane dataPlaneState
+}
+
+// refusedByAPIServer reports whether a write failed because the API server
+// refused the object itself. Strict field validation answers a field the CRD
+// does not define with BadRequest. Schema validation answers a value, a list
+// longer than its maxItems or a broken CEL rule with Invalid. An admission
+// webhook's denial is BadRequest unless the webhook names another status.
+// Sending the same object again changes none of those answers.
+func refusedByAPIServer(err error) bool {
+	return apierrors.IsBadRequest(err) || apierrors.IsInvalid(err)
 }
 
 // routesRendered reports whether this pass walked the routes and applied the
@@ -1062,6 +1087,10 @@ const (
 	reasonAwaitingGatewayStatus = "AwaitingGatewayStatus"
 	reasonDataPlaneNotRendered  = "NotRendered"
 
+	// reasonResourceRefused is the reason each of the three conditions carries
+	// on a Failed pass, one the API server refused a rendered resource on.
+	reasonResourceRefused = "ResourceRefused"
+
 	// gatewayProgrammedCondition is the Gateway API condition type read off the
 	// rendered Gateway.
 	gatewayProgrammedCondition = "Programmed"
@@ -1073,6 +1102,7 @@ const (
 	gatewayIdentityWaitMessage   = "waiting on the Platform to bind the gateway's ServiceAccount to the tenant role (status.gatewayPodIdentity)"
 	tenantSAReleaseMessage       = "released tenant-runtime from Envoy Gateway, which an earlier operator release let adopt it; the gateway renders once a pass finds it still released"
 	dataPlaneNotRenderedMessage  = "no Gateway was rendered this pass, so whether its data plane is serving is unknown"
+	dataPlaneRefusedMessage      = "the API server refused one of the gateway's resources this pass, as RoutesReconciled says, so whether its data plane is serving is unknown"
 	dataPlaneTroubleshootingHint = "Envoy Gateway's controller log names the cause — for example a proxy ServiceAccount, Deployment or Service it refuses to adopt because it does not own it"
 )
 
@@ -1196,6 +1226,16 @@ func (r *ModelGatewayReconciler) reconcileSelf(ctx context.Context, mg *agentsv1
 		if errors.Is(err, errGatewayCRDsNotInstalled) {
 			return gatewayReconcileResult{phase: phasePending, waitingOn: gatewayPrerequisitesMessage}, nil
 		}
+		// The API server refused a resource as rendered: a field its CRD does
+		// not define, or a value its schema does not admit. The data plane
+		// installed is not the one the operator renders for, and a retry sends
+		// the same object, so the pass reports Failed and names the refusal
+		// rather than leave the last pass's status standing, Ready and every
+		// route guarded among it. The error still goes back for the retry and
+		// the reconcile-error count.
+		if refusedByAPIServer(err) {
+			return gatewayReconcileResult{phase: phaseFailed, refused: err.Error()}, err
+		}
 		return gatewayReconcileResult{}, err
 	}
 	dataPlane, err := r.dataPlaneProgrammed(ctx, namesFor(platform))
@@ -1244,24 +1284,30 @@ const guardrailConditionType = "GuardrailUnenforced"
 //
 // The three statuses are three different sentences. True names the routes and
 // why each is unguarded. False says the routes were walked and none of them
-// is. Unknown says the walk did not happen, which is every path that returns
-// before ensureGatewayResources: a reader who cannot tell that from False is
-// reading a safety claim the operator never made.
-func guardrailCondition(mg *agentsv1alpha1.ModelGateway, routesRendered bool, unguarded []unguardedRoute) metav1.Condition {
+// is. Unknown says either that the walk did not happen, which is every path
+// that returns before ensureGatewayResources, or that the API server refused a
+// resource it rendered, so what the data plane serves is not what was walked.
+// A reader who cannot tell either from False is reading a safety claim the
+// operator never made.
+func guardrailCondition(mg *agentsv1alpha1.ModelGateway, res gatewayReconcileResult) metav1.Condition {
 	cond := metav1.Condition{
 		Type:               guardrailConditionType,
 		LastTransitionTime: metav1.Now(),
 		ObservedGeneration: mg.Generation,
 	}
 	switch {
-	case !routesRendered:
+	case res.phase == phaseFailed:
+		cond.Status = metav1.ConditionUnknown
+		cond.Reason = reasonResourceRefused
+		cond.Message = "the API server refused one of the gateway's resources this tick, as RoutesReconciled says, so whether any route is served without a guardrail is unknown"
+	case !res.routesRendered():
 		cond.Status = metav1.ConditionUnknown
 		cond.Reason = "RoutesNotEvaluated"
 		cond.Message = "the gateway's routes were not reached this tick, so whether any route is served without a guardrail is unknown"
-	case len(unguarded) > 0:
+	case len(res.unguarded) > 0:
 		cond.Status = metav1.ConditionTrue
 		cond.Reason = "RoutesUnguarded"
-		cond.Message = unguardedMessage(unguarded)
+		cond.Message = unguardedMessage(res.unguarded)
 	default:
 		cond.Status = metav1.ConditionFalse
 		cond.Reason = "AllRoutesGuarded"
@@ -1307,7 +1353,12 @@ func (r *ModelGatewayReconciler) modelGatewayApplyStatus(ctx context.Context, mg
 		LastTransitionTime: metav1.Now(),
 		ObservedGeneration: mg.Generation,
 	}
-	if !res.routesRendered() {
+	switch {
+	case res.phase == phaseFailed:
+		cond.Status = metav1.ConditionFalse
+		cond.Reason = reasonResourceRefused
+		cond.Message = res.refused
+	case !res.routesRendered():
 		cond.Status = metav1.ConditionFalse
 		cond.Reason = phasePending
 		cond.Message = res.waitingOn
@@ -1335,19 +1386,24 @@ func (r *ModelGatewayReconciler) modelGatewayApplyStatus(ctx context.Context, mg
 	// the routes are walked leaves behind: no Platform, a Platform not yet
 	// Ready, the Gateway-API CRDs absent. Reporting False there would answer a
 	// question about guardrails from a reconcile that never reached one, which
-	// is the same wrong answer whether the routes are safe or not.
+	// is the same wrong answer whether the routes are safe or not. A pass the
+	// API server refused a resource on walked the routes, but what the data
+	// plane serves is not what it walked, so False there is the same wrong
+	// answer.
 	//
 	// Unknown is what separates them, in the shape burnRateCondition uses for an
 	// absent signal: it is not a claim about the routes, it is the absence of
 	// one.
-	upsertCondition(&mg.Status.Conditions, guardrailCondition(mg, res.routesRendered(), res.unguarded))
+	upsertCondition(&mg.Status.Conditions, guardrailCondition(mg, res))
 
 	return r.Status().Update(ctx, mg)
 }
 
 // dataPlaneCondition is the DataPlaneProgrammed condition for one pass. A pass
 // that rendered no Gateway has nothing to report on, and says so as Unknown
-// rather than as a False that would read as Envoy Gateway refusing it.
+// rather than as a False that would read as Envoy Gateway refusing it. Nor has
+// a pass that stopped at a resource the API server refused: it may have applied
+// the Gateway, but it never read it back.
 func dataPlaneCondition(mg *agentsv1alpha1.ModelGateway, res gatewayReconcileResult) metav1.Condition {
 	cond := metav1.Condition{
 		Type:               dataPlaneConditionType,
@@ -1357,7 +1413,12 @@ func dataPlaneCondition(mg *agentsv1alpha1.ModelGateway, res gatewayReconcileRes
 		LastTransitionTime: metav1.Now(),
 		ObservedGeneration: mg.Generation,
 	}
-	if !res.routesRendered() || cond.Status == "" {
+	switch {
+	case res.phase == phaseFailed:
+		cond.Status = metav1.ConditionUnknown
+		cond.Reason = reasonResourceRefused
+		cond.Message = dataPlaneRefusedMessage
+	case !res.routesRendered() || cond.Status == "":
 		cond.Status = metav1.ConditionUnknown
 		cond.Reason = reasonDataPlaneNotRendered
 		cond.Message = dataPlaneNotRenderedMessage
