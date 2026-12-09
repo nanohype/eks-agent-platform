@@ -38,7 +38,14 @@ WHAT IT DOES
        calls buildVClusterValues rather than restating it;
     3. renders the chart against them, failing on a non-zero helm exit;
     4. diffs the rendered (apiVersion, kind, name) set against
-       scripts/vcluster-render-inventory.txt.
+       scripts/vcluster-render-inventory.txt;
+    5. holds the vcluster tier's Argo CD sync identity to the render. Once Argo
+       CD's sync impersonation is on, the Platform's vcluster Application syncs
+       as that identity, and Kubernetes refuses the chart's host Role unless the
+       identity already holds every grant in it. So every grant the rendered Role
+       carries must be in the operator chart's
+       eks-agent-platform-tenant-sync-vcluster, as its aggregation selects it,
+       and the ClusterRoles the operator binds must be the ones the chart ships.
 
 Refresh the inventory with --write after reviewing the diff.
 """
@@ -61,9 +68,12 @@ except ImportError:
     sys.exit("PyYAML required: pip install pyyaml")
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
-CHART_VALUES = REPO_ROOT / "charts" / "operator" / "values.yaml"
+OPERATOR_CHART = REPO_ROOT / "charts" / "operator"
+CHART_VALUES = OPERATOR_CHART / "values.yaml"
+SYNC_TEMPLATE = "templates/tenant-sync-rbac.yaml"
 INVENTORY = REPO_ROOT / "scripts" / "vcluster-render-inventory.txt"
 OPERATORS = REPO_ROOT / "operators"
+SYNC_IDENTITY_GO = OPERATORS / "internal" / "controller" / "platform_sync_identity.go"
 
 # The release name and namespace the operator installs under. Both appear in
 # rendered object names, so they are part of what the inventory pins.
@@ -102,8 +112,9 @@ def export_values(dest: pathlib.Path) -> None:
                  "is gone or was skipped")
 
 
-def render(repo: str, version: str, values: pathlib.Path) -> list[str]:
-    """helm template the pinned chart; exit non-zero if it rejects the values."""
+def render(repo: str, version: str, values: pathlib.Path) -> tuple[list[str], list[dict]]:
+    """helm template the pinned chart; exit non-zero if it rejects the values.
+    Returns the (apiVersion, kind, name) lines and the rendered objects."""
     proc = subprocess.run(
         ["helm", "template", RELEASE, "vcluster", "--repo", repo,
          "--version", version, "-n", NAMESPACE, "-f", str(values)],
@@ -117,12 +128,51 @@ def render(repo: str, version: str, values: pathlib.Path) -> list[str]:
         print(proc.stderr.strip())
         sys.exit(1)
 
-    objects = []
-    for doc in yaml.safe_load_all(proc.stdout):
-        if isinstance(doc, dict) and doc.get("kind"):
-            objects.append(f"{doc['apiVersion']} {doc['kind']} "
-                           f"{doc['metadata']['name']}")
-    return sorted(objects)
+    docs = [d for d in yaml.safe_load_all(proc.stdout)
+            if isinstance(d, dict) and d.get("kind")]
+    objects = [f"{d['apiVersion']} {d['kind']} {d['metadata']['name']}" for d in docs]
+    return sorted(objects), docs
+
+
+def go_constant(name: str) -> str:
+    """The value of a string constant in platform_sync_identity.go."""
+    import re
+    m = re.search(rf'^\s*{name}\s*=\s*"([^"]+)"', SYNC_IDENTITY_GO.read_text(), re.M)
+    if not m:
+        sys.exit(f"FAIL  {SYNC_IDENTITY_GO.relative_to(REPO_ROOT)} declares no {name}; "
+                 "this gate cannot tell which ClusterRole the operator binds")
+    return m.group(1)
+
+
+def grants(rules: list[dict]) -> set[tuple[str, str, str]]:
+    """Each (apiGroup, resource, verb) a rule list grants."""
+    return {(g, r, v) for rule in rules or []
+            for g in rule.get("apiGroups", []) for r in rule.get("resources", [])
+            for v in rule.get("verbs", [])}
+
+
+def sync_identity_grants() -> tuple[set[tuple[str, str, str]], list[str]]:
+    """The grants the vcluster tier's sync identity holds, as the operator chart
+    ships them: every ClusterRole its aggregated ClusterRole selects. Also returns
+    the ClusterRole names the operator binds that the chart does not ship."""
+    proc = subprocess.run(
+        ["helm", "template", "eks-agent-platform", str(OPERATOR_CHART), "-s", SYNC_TEMPLATE],
+        capture_output=True, text=True,
+    )
+    if proc.returncode != 0:
+        sys.exit(f"FAIL  the operator chart's {SYNC_TEMPLATE} does not render:\n{proc.stderr}")
+    roles = {d["metadata"]["name"]: d for d in yaml.safe_load_all(proc.stdout)
+             if isinstance(d, dict) and d.get("kind") == "ClusterRole"}
+    bound = [go_constant("tenantSyncClusterRole"), go_constant("tenantSyncVClusterClusterRole")]
+    unshipped = [n for n in bound if n not in roles]
+    selectors = [s.get("matchLabels", {}) for s in
+                 (roles.get(bound[1], {}).get("aggregationRule") or {}).get("clusterRoleSelectors", [])]
+    held: set[tuple[str, str, str]] = set()
+    for role in roles.values():
+        labels = role["metadata"].get("labels") or {}
+        if any(sel and all(labels.get(k) == v for k, v in sel.items()) for sel in selectors):
+            held |= grants(role.get("rules"))
+    return held, unshipped
 
 
 def main() -> int:
@@ -143,10 +193,34 @@ def main() -> int:
     with tempfile.TemporaryDirectory() as tmp:
         values = pathlib.Path(tmp) / "values.yaml"
         export_values(values)
-        rendered = render(repo, version, values)
+        rendered, docs = render(repo, version, values)
 
     print(f"  ok    chart {version} accepts the operator's values "
           f"({len(rendered)} objects)")
+
+    held, unshipped = sync_identity_grants()
+    host_roles = [d for d in docs if d["kind"] == "Role"]
+    needed = set().union(*(grants(d.get("rules")) for d in host_roles)) if host_roles else set()
+    missing = sorted(needed - held)
+    sync_failed = bool(unshipped or missing or not host_roles)
+    if not host_roles:
+        print("  FAIL  the render carries no host Role, so the sync identity's "
+              "grants cannot be held to it")
+    for name in unshipped:
+        print(f"  FAIL  the operator binds ClusterRole {name}, which the chart's "
+              f"{SYNC_TEMPLATE} does not ship")
+    if missing:
+        print("  FAIL  the vcluster tier's sync identity lacks grants the chart's "
+              "host Role carries:")
+        for group, resource, verb in missing:
+            print(f"          {group or 'core'} {resource} {verb}")
+        print("        With Argo CD's sync impersonation on, Kubernetes refuses that "
+              "Role, and the vcluster")
+        print(f"        never installs. Add them to {SYNC_TEMPLATE}'s vcluster-syncer "
+              "ClusterRole.")
+    if not sync_failed:
+        print(f"  ok    the vcluster tier's sync identity holds all {len(needed)} "
+              "grants of the chart's host Role")
 
     if args.write:
         # Preserve the review record; only the object list is regenerated.
@@ -154,7 +228,7 @@ def main() -> int:
                   if ln.lstrip().startswith("#")] if INVENTORY.exists() else []
         INVENTORY.write_text("\n".join(header + rendered) + "\n")
         print(f"  wrote {INVENTORY.relative_to(REPO_ROOT)}")
-        return 0
+        return 1 if sync_failed else 0
 
     if not INVENTORY.exists():
         sys.exit(f"FAIL  {INVENTORY.relative_to(REPO_ROOT)} is missing — run "
@@ -169,6 +243,9 @@ def main() -> int:
     added = [o for o in rendered if o not in expected]
     if not dropped and not added:
         print("  ok    rendered object set matches the committed inventory")
+        if sync_failed:
+            print("\nvcluster chart gate FAILED.")
+            return 1
         print("\nvcluster chart gate PASSED.")
         return 0
 

@@ -12,6 +12,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -227,6 +228,26 @@ func TestPlatformReconciler_VClusterTier_ObservablyChangesReconciliation(t *test
 		t.Error("tenant-runtime SA must NOT be created directly on the host in the vcluster tier (it syncs from the vcluster under a translated name)")
 	} else if !apierrors.IsNotFound(err) {
 		t.Fatalf("unexpected error getting host tenant-runtime SA: %v", err)
+	}
+
+	// 2b. The Argo CD sync identity: on the host, bound to what the vcluster
+	//     tier's Applications may write there, the vcluster syncer's rights among
+	//     them; inside the vcluster, a ServiceAccount holding its cluster-admin.
+	var syncBinding rbacv1.RoleBinding
+	if err := k8sClient.Get(ctx, types.NamespacedName{Name: "argocd-sync", Namespace: tenantNS}, &syncBinding); err != nil {
+		t.Errorf("the host sync RoleBinding was not written: %v", err)
+	} else if syncBinding.RoleRef.Name != "eks-agent-platform-tenant-sync-vcluster" {
+		t.Errorf("the host sync RoleBinding binds %q, want eks-agent-platform-tenant-sync-vcluster", syncBinding.RoleRef.Name)
+	}
+	var vcSyncSA corev1.ServiceAccount
+	if err := vc.Get(ctx, types.NamespacedName{Name: "argocd-sync", Namespace: "kube-system"}, &vcSyncSA); err != nil {
+		t.Errorf("the sync ServiceAccount was not written inside the vcluster: %v", err)
+	}
+	var vcSyncBinding rbacv1.ClusterRoleBinding
+	if err := vc.Get(ctx, types.NamespacedName{Name: "eks-agent-platform-argocd-sync"}, &vcSyncBinding); err != nil {
+		t.Errorf("the sync ClusterRoleBinding was not written inside the vcluster: %v", err)
+	} else if vcSyncBinding.RoleRef.Name != "cluster-admin" {
+		t.Errorf("the vcluster's sync binding binds %q, want cluster-admin", vcSyncBinding.RoleRef.Name)
 	}
 
 	// 3. Host containment primitives still exist on the host (unchanged, and now

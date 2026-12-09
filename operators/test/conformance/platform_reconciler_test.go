@@ -12,6 +12,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -172,6 +173,41 @@ func TestPlatformReconciler_InstallsNetworkPolicy(t *testing.T) {
 	}
 	if !hasCreds {
 		t.Error("tenant-egress must allow egress to the Pod Identity creds endpoint 169.254.170.23/32")
+	}
+}
+
+// TestPlatformReconciler_WritesTheSyncIdentity: a namespace-tier Platform's
+// reconcile writes the ServiceAccount its AppProject names for Argo CD's syncs,
+// bound in its namespace to what a tenant's Applications may write, so turning
+// sync impersonation on leaves its syncs an identity to run as.
+func TestPlatformReconciler_WritesTheSyncIdentity(t *testing.T) {
+	ctx := context.Background()
+	ensureNs(ctx, t)
+
+	p := &platformv1alpha1.Platform{
+		ObjectMeta: metav1.ObjectMeta{Name: uniqueName(t, "p"), Namespace: testNs},
+		Spec: platformv1alpha1.PlatformSpec{
+			Persona: "eng", Tenant: "acme",
+			Budget:   platformv1alpha1.BudgetRef{Name: "x"},
+			Identity: platformv1alpha1.IdentitySpec{AllowedModelFamilies: []string{"anthropic"}},
+		},
+	}
+	mustCreate(ctx, t, p)
+	tenantNS := controller.PlatformNamespace(p)
+	t.Cleanup(func() { _ = k8sClient.Delete(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: tenantNS}}) })
+
+	reconcileOnce(ctx, t, p)
+
+	var sa corev1.ServiceAccount
+	if err := k8sClient.Get(ctx, types.NamespacedName{Name: "argocd-sync", Namespace: tenantNS}, &sa); err != nil {
+		t.Fatalf("the sync ServiceAccount was not written: %v", err)
+	}
+	var rb rbacv1.RoleBinding
+	if err := k8sClient.Get(ctx, types.NamespacedName{Name: "argocd-sync", Namespace: tenantNS}, &rb); err != nil {
+		t.Fatalf("the sync RoleBinding was not written: %v", err)
+	}
+	if rb.RoleRef.Kind != "ClusterRole" || rb.RoleRef.Name != "eks-agent-platform-tenant-sync" {
+		t.Errorf("the sync RoleBinding binds %+v, want ClusterRole eks-agent-platform-tenant-sync", rb.RoleRef)
 	}
 }
 

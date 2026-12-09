@@ -125,8 +125,16 @@ rules:
     resources: ["users"]
     verbs: ["impersonate"]
   - apiGroups: ["rbac.authorization.k8s.io"]
-    resources: ["clusterroles", "clusterrolebindings"]
+    resources: ["clusterroles", "clusterrolebindings", "rolebindings"]
     verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  # Each Platform's Argo CD sync identity is a RoleBinding in its namespace to
+  # one of the two tenant-sync ClusterRoles (tenant-sync-rbac.yaml). Binding a
+  # role needs its grants or bind on it, and the operator holds bind on those
+  # two alone.
+  - apiGroups: ["rbac.authorization.k8s.io"]
+    resources: ["clusterroles"]
+    resourceNames: ["eks-agent-platform-tenant-sync", "eks-agent-platform-tenant-sync-vcluster"]
+    verbs: ["bind"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding

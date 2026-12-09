@@ -664,11 +664,11 @@ CONTROLS = [
     Control(
         gate="check-chart-rbac.py",
         path="charts/operator/templates/rbac.yaml",
-        before='    resources: ["clusterroles", "clusterrolebindings"]\n'
-        '    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]\n'
+        before='    resourceNames: ["eks-agent-platform-tenant-sync", "eks-agent-platform-tenant-sync-vcluster"]\n'
+        '    verbs: ["bind"]\n'
         "---\n",
-        after='    resources: ["clusterroles", "clusterrolebindings"]\n'
-        '    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]\n'
+        after='    resourceNames: ["eks-agent-platform-tenant-sync", "eks-agent-platform-tenant-sync-vcluster"]\n'
+        '    verbs: ["bind"]\n'
         "---\n"
         "apiVersion: rbac.authorization.k8s.io/v1\n"
         "kind: ClusterRole\n"
@@ -1091,6 +1091,16 @@ CONTROLS = [
         catches="the recorded vcluster render inventory drifting from what the pinned chart actually "
         "renders for the values the operator emits",
         expect_output='vcluster',
+    ),
+    Control(
+        gate="check-vcluster-chart.py",
+        path="charts/operator/templates/tenant-sync-rbac.yaml",
+        before='"pods/portforward", "pods/exec", "persistentvolumeclaims"]',
+        after='"pods/portforward", "persistentvolumeclaims"]',
+        catches="the vcluster tier's Argo CD sync identity losing a grant the vcluster chart's host Role "
+        "carries. Once sync impersonation is on, Kubernetes refuses a Role that grants more than its "
+        "writer holds, so the Platform's vcluster Application would never install",
+        expect_output="pods/exec",
     ),
     Control(
         gate="check-chart-version-bump.py",

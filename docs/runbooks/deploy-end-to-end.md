@@ -181,6 +181,37 @@ helm upgrade --install eks-agent-platform eks-agent-platform/charts/operator \
   --set networkPolicy.engine=cilium --wait
 ```
 
+### B2b. Argo CD sync impersonation, after the operator that renders it
+
+From the operator release that carries it, every Platform's AppProject names an Argo
+CD sync ServiceAccount for each destination it allows (`destinationServiceAccounts`),
+and the operator writes and binds it ("Tenant sync identity" in
+`charts/operator/README.md`). Argo CD ignores them until its sync impersonation is on,
+and turning it on is what holds a tenant's Applications to what they may write. Once
+it is on, Argo CD fails a sync whose destination matches no ServiceAccount, so the
+order matters:
+
+1. Upgrade the operator chart to a release that renders the sync identity. The chart
+   carries the tenant-sync ClusterRoles and the operator's right to bind them. Let the
+   operator reconcile every Platform.
+2. Check that every Platform's AppProject names one. This prints nothing when every
+   Platform is ready:
+
+   ```bash
+   kubectl --context <cluster> get appprojects.argoproj.io -n argocd \
+     -l app.kubernetes.io/managed-by=eks-agent-platform -o json \
+     | jq -r '.items[] | select((.spec.destinationServiceAccounts // []) | length == 0) | .metadata.name'
+   ```
+
+3. In landing-zone's `cluster-bootstrap`, set Argo CD's
+   `configs.cm."application.sync.impersonation.enabled"` to `"true"` and apply it.
+4. Sync a tenant Application and confirm it succeeds. One that writes a kind outside
+   its tier's tenant-sync ClusterRole now fails with a forbidden error naming the kind.
+   Widen the role with a ClusterRole carrying its aggregation label, as the chart's
+   README describes.
+
+To back out, set it to `"false"`, and Argo CD syncs with its controller's rights again.
+
 ### B3. Deploy tenants through the portal
 
 **Prereq:** the `eks-pod-identity-agent` EKS addon must be installed. The

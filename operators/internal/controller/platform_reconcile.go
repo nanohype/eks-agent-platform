@@ -39,6 +39,11 @@ const (
 	// Platform is created here. Hardcoded to match the eks-gitops
 	// convention rather than threading another config knob.
 	argoCDNamespace = "argocd"
+
+	// hostClusterServer is how Argo CD names the cluster it runs in: an
+	// Application's destination, a project's destination and its
+	// destinationServiceAccounts all match on it.
+	hostClusterServer = "https://kubernetes.default.svc"
 )
 
 // PlatformNamespace returns the tenant workload namespace for a Platform.
@@ -525,7 +530,7 @@ func (r *PlatformReconciler) ensureAppProject(ctx context.Context, p *platformv1
 		destinations := []interface{}{
 			map[string]interface{}{
 				"namespace": PlatformNamespace(p),
-				"server":    "https://kubernetes.default.svc",
+				"server":    hostClusterServer,
 			},
 		}
 		// The namespace tier grants no cluster-scoped resource rights — tenant apps
@@ -535,7 +540,8 @@ func (r *PlatformReconciler) ensureAppProject(ctx context.Context, p *platformv1
 		// upstream vcluster chart, so its repo must be allow-listed here; and the
 		// tenant's own app targets the registered vcluster destination, scoped so
 		// this AppProject can deploy only into its own virtual cluster.
-		if p.Spec.Isolation == isolationVCluster && r.VClusterCfg.ChartRepoURL != "" {
+		vclusterDestination := p.Spec.Isolation == isolationVCluster && r.VClusterCfg.ChartRepoURL != ""
+		if vclusterDestination {
 			sourceRepos = append(sourceRepos, r.VClusterCfg.ChartRepoURL)
 			destinations = append(destinations, map[string]interface{}{
 				"namespace": "*",
@@ -558,6 +564,9 @@ func (r *PlatformReconciler) ensureAppProject(ctx context.Context, p *platformv1
 			"clusterResourceWhitelist":   clusterResourceWhitelist,
 			"namespaceResourceWhitelist": []interface{}{map[string]interface{}{"group": "*", "kind": "*"}},
 			"namespaceResourceBlacklist": tenantDeniedNamespacedKinds(),
+			// The identity each destination's syncs run as once Argo CD's sync
+			// impersonation is on; see platform_sync_identity.go.
+			"destinationServiceAccounts": tenantDestinationServiceAccounts(p, vclusterDestination),
 		}
 		// Rollout holds. This write replaces the whole spec — SetNestedField
 		// assigns wholesale at the leaf — so any syncWindow written here by a

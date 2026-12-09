@@ -375,6 +375,14 @@ app chart must land in the **virtual** cluster. Two ways were weighed:
   (operator for vcluster-tier apps, ArgoCD for everyone else) and break the "every app
   is an ApplicationSet entry" contract.
 
+Once Argo CD's sync impersonation is on, a sync into the vcluster runs as
+`kube-system:argocd-sync` inside it, which the operator writes and binds to the
+vcluster's `cluster-admin`: what a sync held through the vcluster's kubeconfig. The
+host side narrows instead. The vcluster Application syncs into `tenants-<platform>` as
+the Platform's host sync identity, bound to `eks-agent-platform-tenant-sync-vcluster`,
+which carries the vcluster chart's host Role so that Kubernetes admits it;
+`scripts/check-vcluster-chart.py` holds the two together.
+
 Note the deliberate split, which mirrors the host tier exactly:
 
 - **operator-owned workload objects** (agent `Deployment`s, KEDA

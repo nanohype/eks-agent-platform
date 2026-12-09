@@ -1,0 +1,126 @@
+{{- /*
+The grants each Platform's Argo CD sync identity holds in its tenant namespace,
+once Argo CD's sync impersonation is on (operators/internal/controller/
+platform_sync_identity.go). Kubernetes' escalation check holds every Role and
+RoleBinding a sync writes within them, so they are what a tenant's Applications
+may write, and what a tenant's own Roles may grant.
+
+The operator binds one of the first two by name: eks-agent-platform-tenant-sync
+on the namespace tier, eks-agent-platform-tenant-sync-vcluster on the vcluster
+tier. Both are aggregated, so a platform whose tenants ship another kind (Argo
+Rollouts, cert-manager) widens them with a ClusterRole of its own carrying the
+label, with no operator release.
+*/ -}}
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: eks-agent-platform-tenant-sync
+  labels: {{- include "operator.labels" . | nindent 4 }}
+aggregationRule:
+  clusterRoleSelectors:
+    - matchLabels:
+        agents.nanohype.dev/aggregate-to-tenant-sync: "true"
+rules: []
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: eks-agent-platform-tenant-sync-vcluster
+  labels: {{- include "operator.labels" . | nindent 4 }}
+aggregationRule:
+  clusterRoleSelectors:
+    - matchLabels:
+        agents.nanohype.dev/aggregate-to-tenant-sync: "true"
+    - matchLabels:
+        agents.nanohype.dev/aggregate-to-tenant-sync-vcluster: "true"
+rules: []
+---
+# What a tenant chart may write in its namespace. Left out on purpose:
+#   - pods/exec, attach, port-forward and ephemeral containers, so no tenant
+#     Role reaches into another pod, the gateway's among them;
+#   - DaemonSets, which would place a tenant pod on every node;
+#   - ResourceQuota and LimitRange, which the operator owns;
+#   - the gateway and Cilium groups, which the AppProject denies outright.
+# A NetworkPolicy is granted because the tenant chart ships its own ingress
+# policy; one that declares egress is admission control's to refuse.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: eks-agent-platform-tenant-sync-base
+  labels:
+    {{- include "operator.labels" . | nindent 4 }}
+    agents.nanohype.dev/aggregate-to-tenant-sync: "true"
+rules:
+  - apiGroups: [""]
+    resources: ["configmaps", "secrets", "services", "serviceaccounts", "persistentvolumeclaims", "pods"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: ["", "events.k8s.io"]
+    resources: ["events"]
+    verbs: ["get", "list", "watch", "create", "patch"]
+  - apiGroups: ["apps"]
+    resources: ["deployments", "statefulsets"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: ["batch"]
+    resources: ["jobs", "cronjobs"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: ["autoscaling"]
+    resources: ["horizontalpodautoscalers"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: ["policy"]
+    resources: ["poddisruptionbudgets"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: ["networking.k8s.io"]
+    resources: ["ingresses", "networkpolicies"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: ["rbac.authorization.k8s.io"]
+    resources: ["roles", "rolebindings"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: ["keda.sh"]
+    resources: ["scaledobjects", "scaledjobs", "triggerauthentications"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: ["monitoring.coreos.com"]
+    resources: ["servicemonitors", "podmonitors", "prometheusrules"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: ["external-secrets.io"]
+    resources: ["externalsecrets"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+---
+# What the vcluster chart's host Role grants its syncer, for the vcluster tier:
+# the Platform's vcluster Application writes that Role through the same project,
+# and Kubernetes refuses a Role granting more than its writer holds.
+# scripts/check-vcluster-chart.py holds these rules to the pinned chart's render.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: eks-agent-platform-tenant-sync-vcluster-syncer
+  labels:
+    {{- include "operator.labels" . | nindent 4 }}
+    agents.nanohype.dev/aggregate-to-tenant-sync-vcluster: "true"
+rules:
+  - apiGroups: [""]
+    resources: ["configmaps", "secrets", "services", "pods", "pods/attach", "pods/portforward", "pods/exec", "persistentvolumeclaims"]
+    verbs: ["create", "delete", "patch", "update", "get", "list", "watch"]
+  - apiGroups: [""]
+    resources: ["pods/status", "pods/ephemeralcontainers", "pods/resize"]
+    verbs: ["patch", "update"]
+  - apiGroups: ["apps"]
+    resources: ["statefulsets", "replicasets", "deployments"]
+    verbs: ["get", "list", "watch", "patch", "update"]
+  - apiGroups: [""]
+    resources: ["endpoints", "pods/log"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["", "events.k8s.io"]
+    resources: ["events"]
+    verbs: ["create", "get", "list", "watch"]
+  - apiGroups: [""]
+    resources: ["endpoints"]
+    verbs: ["create", "delete", "patch", "update"]
+  - apiGroups: ["discovery.k8s.io"]
+    resources: ["endpointslices"]
+    verbs: ["create", "list", "get", "delete", "patch", "update", "watch"]
+  - apiGroups: [""]
+    resources: ["serviceaccounts"]
+    verbs: ["create", "delete", "patch", "update", "get", "list", "watch"]
