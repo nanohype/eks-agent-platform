@@ -26,6 +26,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 
+	governancev1alpha1 "github.com/nanohype/eks-agent-platform/operators/api/governance/v1alpha1"
 	platformv1alpha1 "github.com/nanohype/eks-agent-platform/operators/api/platform/v1alpha1"
 )
 
@@ -125,6 +126,64 @@ func TestVClusterSyncProjectAdmitsTheChartAlone(t *testing.T) {
 	if want := (rbacv1.Subject{Kind: rbacv1.ServiceAccountKind, Name: vclusterSyncServiceAccount, Namespace: ns}); len(rb.Subjects) != 1 || rb.Subjects[0] != want {
 		t.Errorf("the vcluster Application's sync RoleBinding's subjects are %+v, want %+v alone", rb.Subjects, want)
 	}
+}
+
+// TestVClusterSyncProjectCarriesTheSLOHold: an engaged burn-rate hold puts the
+// same deny window on the vcluster Application's project as on the Platform's,
+// from the same SLOPolicy state, and releasing it takes the window off both.
+// With no hold the project carries no syncWindows key, and a refused read of
+// the SLOPolicies fails the write rather than dropping a hold.
+func TestVClusterSyncProjectCarriesTheSLOHold(t *testing.T) {
+	ctx := context.Background()
+	s := vclusterProjectScheme(t)
+	p := syncIdentityPlatform(isolationVCluster)
+	sp := sloPolicyWithHold("acme-slo", p.Name, true)
+	cl := fake.NewClientBuilder().WithScheme(s).WithObjects(p, sp).
+		WithStatusSubresource(&governancev1alpha1.SLOPolicy{}).Build()
+	r := &PlatformReconciler{Client: cl, Scheme: s}
+	both := func() {
+		t.Helper()
+		if err := r.ensureAppProject(ctx, p); err != nil {
+			t.Fatalf("ensureAppProject: %v", err)
+		}
+		if err := r.ensureVClusterSyncProject(ctx, p, testVClusterCfg); err != nil {
+			t.Fatalf("ensureVClusterSyncProject: %v", err)
+		}
+	}
+	both()
+	held := readSyncWindows(t, r, vclusterProjectName(p))
+	if len(held) != 1 || !isSLOHoldWindow(held[0].(map[string]interface{})) {
+		t.Fatalf("the vcluster project's windows with an engaged hold are %v, want one deny window", held)
+	}
+	if platform := readSyncWindows(t, r, p.Name); !reflect.DeepEqual(held, platform) {
+		t.Errorf("the vcluster project's windows %v differ from the Platform project's %v", held, platform)
+	}
+
+	sp.Status.HoldEngagedAt = nil
+	if err := cl.Status().Update(ctx, sp); err != nil {
+		t.Fatalf("release the hold: %v", err)
+	}
+	both()
+	ap := getVClusterProject(ctx, t, cl, p)
+	if windows, found, _ := unstructured.NestedSlice(ap.Object, "spec", "syncWindows"); found {
+		t.Errorf("the vcluster project still carries %v once the hold is released, want no syncWindows key", windows)
+	}
+
+	t.Run("a refused read of the SLOPolicies fails the write", func(t *testing.T) {
+		refused := errors.New("refused")
+		cl := fake.NewClientBuilder().WithScheme(s).WithObjects(p).WithInterceptorFuncs(interceptor.Funcs{
+			List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+				if _, ok := list.(*governancev1alpha1.SLOPolicyList); ok {
+					return refused
+				}
+				return c.List(ctx, list, opts...)
+			},
+		}).Build()
+		r := &PlatformReconciler{Client: cl, Scheme: s}
+		if err := r.ensureVClusterSyncProject(ctx, p, testVClusterCfg); !errors.Is(err, refused) || !strings.Contains(err.Error(), "ensure vcluster AppProject") {
+			t.Errorf("ensureVClusterSyncProject: %v, want the refused read, wrapped as the project's", err)
+		}
+	})
 }
 
 // TestVClusterSyncProjectRepairsItsBinding: a sync that widens the vcluster
