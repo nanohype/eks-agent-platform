@@ -11,7 +11,6 @@ import (
 	"fmt"
 
 	corev1 "k8s.io/api/core/v1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
@@ -59,6 +58,9 @@ func (r *PlatformReconciler) ensureVClusterSyncProject(ctx context.Context, p *p
 	ap.SetName(vclusterProjectName(p))
 	ap.SetNamespace(argoCDNamespace)
 	if _, err := controllerutil.CreateOrUpdate(ctx, r.Client, ap, func() error {
+		if err := projectHeldByAnother(ap, p); err != nil {
+			return err
+		}
 		ap.SetLabels(r.labelsForPlatform(p))
 		destination := map[string]interface{}{"server": hostClusterServer, "namespace": ns}
 		spec := map[string]interface{}{
@@ -80,16 +82,12 @@ func (r *PlatformReconciler) ensureVClusterSyncProject(ctx context.Context, p *p
 	return nil
 }
 
-// deleteVClusterProject removes the vcluster Application's project. It runs once
-// the vcluster's host objects are gone: Argo CD uninstalls the release through
-// that project's sync identity, so the project outlives the uninstall. The
-// identity itself goes with the tenant namespace.
+// deleteVClusterProject removes the vcluster Application's project, if the
+// operator wrote it for this Platform. Teardown runs it last, once the drain gate
+// finds no host object the vcluster synced. The project's identity goes with the
+// tenant namespace.
 func (r *PlatformReconciler) deleteVClusterProject(ctx context.Context, p *platformv1alpha1.Platform) error {
-	ap := &unstructured.Unstructured{}
-	ap.SetGroupVersionKind(appProjectGVK)
-	ap.SetName(vclusterProjectName(p))
-	ap.SetNamespace(argoCDNamespace)
-	if err := r.Delete(ctx, ap); err != nil && !apierrors.IsNotFound(err) && !isNoKindMatch(err) {
+	if err := r.deleteOwnedProject(ctx, p, vclusterProjectName(p)); err != nil {
 		return fmt.Errorf("delete vcluster AppProject: %w", err)
 	}
 	return nil

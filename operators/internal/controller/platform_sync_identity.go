@@ -88,10 +88,10 @@ func tenantDestinationServiceAccounts(p *platformv1alpha1.Platform, vcluster boo
 }
 
 // ensureTenantSyncIdentity writes the Platform's sync ServiceAccount and binds it
-// to tenantSyncClusterRole in the tenant namespace, on either tier. The binding is read past the
-// manager's cache (directReads), so the operator holds no informer over every
-// RoleBinding in the cluster, and a binding ensureSyncBinding has just deleted is
-// never read back from it.
+// to tenantSyncClusterRole in the tenant namespace, on either tier. The binding
+// is read past the manager's cache (directReads), so the operator holds no
+// informer over every RoleBinding in the cluster, and a binding ensureSyncBinding
+// has just deleted is never read back from it.
 func (r *PlatformReconciler) ensureTenantSyncIdentity(ctx context.Context, p *platformv1alpha1.Platform) error {
 	ns := PlatformNamespace(p)
 	sa := &corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: tenantSyncServiceAccount, Namespace: ns}}

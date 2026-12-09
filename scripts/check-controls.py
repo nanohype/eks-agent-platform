@@ -1188,6 +1188,29 @@ CONTROLS = [
         expect_output="pods/resize",
     ),
     Control(
+        gate="check-vcluster-chart.py",
+        path="charts/operator/templates/tenant-sync-rbac.yaml",
+        before="  # The chart's objects, each written, read for the diff, and pruned.\n"
+        '  - apiGroups: ["apps"]\n    resources: ["statefulsets"]\n'
+        '    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]',
+        after="  # The chart's objects, each written, read for the diff, and pruned.\n"
+        '  - apiGroups: ["apps"]\n    resources: ["statefulsets"]\n'
+        '    verbs: ["get", "list", "watch", "update", "patch"]',
+        catches="the vcluster Application's sync identity unable to create or prune the chart's "
+        "StatefulSet. The host Role it also holds grants StatefulSets every verb but those two, so a "
+        "check of the host Role's grants alone passes while the vcluster never installs",
+        expect_output="statefulsets create",
+    ),
+    Control(
+        gate="check-vcluster-chart.py",
+        path="scripts/check-vcluster-chart.py",
+        before='    "StatefulSet": "statefulsets",\n',
+        after="",
+        catches="a kind the vcluster chart renders that the gate cannot name the resource of. The gate "
+        "would otherwise leave that kind out of the verbs the installing identity must hold, and pass",
+        expect_output="renders a StatefulSet",
+    ),
+    Control(
         gate="check-chart-version-bump.py",
         path="charts/operator/Chart.yaml",
         # Derived, and this is the control that taught the distinction: it

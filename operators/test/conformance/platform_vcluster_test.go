@@ -9,6 +9,7 @@ package conformance
 import (
 	"context"
 	"reflect"
+	"slices"
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
@@ -230,8 +231,8 @@ func TestPlatformReconciler_VClusterTier_ObservablyChangesReconciliation(t *test
 			t.Errorf("the vcluster Application's project %s was not written: %v", projectName, err)
 		} else {
 			repos, _, _ := unstructured.NestedStringSlice(project.Object, "spec", "sourceRepos")
-			if len(repos) != 1 {
-				t.Errorf("the vcluster project admits repositories %v, want the vcluster chart's alone", repos)
+			if want := []string{r.VClusterCfg.ChartRepoURL}; !slices.Equal(repos, want) {
+				t.Errorf("the vcluster project admits repositories %v, want the vcluster chart's alone, %v", repos, want)
 			}
 			accounts, _, _ := unstructured.NestedSlice(project.Object, "spec", "destinationServiceAccounts")
 			want := []interface{}{map[string]interface{}{

@@ -28,9 +28,15 @@ import (
 
 var testVClusterCfg = VClusterConfig{ChartRepoURL: "https://charts.loft.sh", ChartVersion: "0.36.1"}
 
-// noArgoCD answers every write of an Argo CD kind as the API server does when
-// Argo CD's CRDs are not installed.
+// noArgoCD answers every read and write of an Argo CD kind as the API server
+// does when Argo CD's CRDs are not installed.
 var noArgoCD = interceptor.Funcs{
+	Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+		if u, ok := obj.(*unstructured.Unstructured); ok && u.GroupVersionKind().Group == appProjectGVK.Group {
+			return &apimeta.NoKindMatchError{GroupKind: u.GroupVersionKind().GroupKind(), SearchedVersions: []string{"v1alpha1"}}
+		}
+		return c.Get(ctx, key, obj, opts...)
+	},
 	Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
 		if u, ok := obj.(*unstructured.Unstructured); ok && u.GroupVersionKind().Group == appProjectGVK.Group {
 			return &apimeta.NoKindMatchError{GroupKind: u.GroupVersionKind().GroupKind(), SearchedVersions: []string{"v1alpha1"}}
@@ -201,6 +207,7 @@ func TestDeleteVClusterProject(t *testing.T) {
 	project.SetGroupVersionKind(appProjectGVK)
 	project.SetName(vclusterProjectName(p))
 	project.SetNamespace(argoCDNamespace)
+	project.SetLabels(map[string]string{LabelPlatform: p.Name})
 
 	cl := fake.NewClientBuilder().WithScheme(s).WithObjects(project).Build()
 	r := &PlatformReconciler{Client: cl, Scheme: s}
@@ -221,7 +228,7 @@ func TestDeleteVClusterProject(t *testing.T) {
 	}
 
 	refused := errors.New("refused")
-	r = &PlatformReconciler{Client: fake.NewClientBuilder().WithScheme(s).WithInterceptorFuncs(interceptor.Funcs{
+	r = &PlatformReconciler{Client: fake.NewClientBuilder().WithScheme(s).WithObjects(project.DeepCopy()).WithInterceptorFuncs(interceptor.Funcs{
 		Delete: func(context.Context, client.WithWatch, client.Object, ...client.DeleteOption) error { return refused },
 	}).Build(), Scheme: s}
 	if err := r.deleteVClusterProject(ctx, p); !errors.Is(err, refused) || !strings.Contains(err.Error(), "delete vcluster AppProject") {

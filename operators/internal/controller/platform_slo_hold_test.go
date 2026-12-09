@@ -288,7 +288,10 @@ func TestEnsureAppProjectScopesTheTenant(t *testing.T) {
 // TestEnsureAppProjectDeniesTheSameKindsOnTheVClusterTier: the deny list is the
 // project's, so it binds an Application whichever destination it syncs to,
 // the vcluster tier's virtual cluster among them. A vcluster Platform's
-// project carries the same list as a namespace one.
+// project carries the same list as a namespace one. It admits no cluster-scoped
+// kind, which Argo CD would let an Application write on the host as well as in
+// the vcluster, and not the vcluster chart's repository, which syncs through a
+// project of its own.
 func TestEnsureAppProjectDeniesTheSameKindsOnTheVClusterTier(t *testing.T) {
 	p := newHoldPlatform()
 	p.Spec.Isolation = isolationVCluster
@@ -313,6 +316,13 @@ func TestEnsureAppProjectDeniesTheSameKindsOnTheVClusterTier(t *testing.T) {
 		t.Fatalf("the vcluster tier's project has no destination for its virtual cluster, %s: %v", vclusterInClusterServer(p), servers)
 	}
 	assertTenantDenyList(t, ap)
+	if crw, _, _ := unstructured.NestedSlice(ap.Object, "spec", "clusterResourceWhitelist"); len(crw) != 0 {
+		t.Errorf("the vcluster tier's project admits cluster-scoped kinds %v, want none", crw)
+	}
+	repos, _, _ := unstructured.NestedStringSlice(ap.Object, "spec", "sourceRepos")
+	if slices.Contains(repos, r.VClusterCfg.ChartRepoURL) {
+		t.Errorf("the vcluster tier's project admits the vcluster chart's repository %s: %v", r.VClusterCfg.ChartRepoURL, repos)
+	}
 }
 
 // assertTenantDenyList holds a Platform AppProject's namespaceResourceBlacklist

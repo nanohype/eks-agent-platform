@@ -18,12 +18,15 @@ import (
 	"testing"
 	"text/template"
 
+	appsv1 "k8s.io/api/apps/v1"
 	authorizationv1 "k8s.io/api/authorization/v1"
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	utilyaml "k8s.io/apimachinery/pkg/util/yaml"
 	"k8s.io/client-go/rest"
@@ -344,7 +347,7 @@ func TestSyncIdentity_UnderTheAPIServersAuthorization(t *testing.T) {
 		}
 	})
 
-	t.Run("the vcluster Application's identity writes the chart's host Role, which the tenant's cannot", func(t *testing.T) {
+	t.Run("the vcluster Application's identity installs and prunes the chart's kinds, the host Role among them, which the tenant's cannot", func(t *testing.T) {
 		// Bound here as the operator binds it on the vcluster tier, in a
 		// namespace whose tenant identity is refused the same Role above.
 		mustCreate(ctx, t, &corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: "argocd-vcluster-sync", Namespace: tenantNS}})
@@ -362,6 +365,150 @@ func TestSyncIdentity_UnderTheAPIServersAuthorization(t *testing.T) {
 			}},
 		}); err != nil {
 			t.Errorf("the vcluster Application's identity was refused the chart's host Role: %v", err)
+		}
+
+		// One object of each other kind the chart renders, written and then
+		// pruned, as an install and an uninstall take them.
+		labels := map[string]string{"app": "vcluster"}
+		objects := []client.Object{
+			&corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: "vc-chart-sa", Namespace: tenantNS}},
+			&corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "vc-chart-secret", Namespace: tenantNS}},
+			&corev1.Service{
+				ObjectMeta: metav1.ObjectMeta{Name: "vc-chart-svc", Namespace: tenantNS},
+				Spec:       corev1.ServiceSpec{Selector: labels, Ports: []corev1.ServicePort{{Port: 443}}},
+			},
+			&rbacv1.RoleBinding{
+				ObjectMeta: metav1.ObjectMeta{Name: "vc-chart-binding", Namespace: tenantNS},
+				RoleRef:    rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "Role", Name: "vc-vcluster"},
+				Subjects:   []rbacv1.Subject{{Kind: rbacv1.ServiceAccountKind, Name: "vc-chart-sa", Namespace: tenantNS}},
+			},
+			&appsv1.StatefulSet{
+				ObjectMeta: metav1.ObjectMeta{Name: "vc-chart-sts", Namespace: tenantNS},
+				Spec: appsv1.StatefulSetSpec{
+					Selector: &metav1.LabelSelector{MatchLabels: labels},
+					Template: corev1.PodTemplateSpec{
+						ObjectMeta: metav1.ObjectMeta{Labels: labels},
+						Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "syncer", Image: "ghcr.io/loft-sh/vcluster:0.36.1"}}},
+					},
+				},
+			},
+		}
+		for _, obj := range objects {
+			if err := vclusterSync.Create(ctx, obj); err != nil {
+				t.Errorf("the vcluster Application's identity was refused creating %T %s: %v", obj, obj.GetName(), err)
+			}
+		}
+		for i := len(objects) - 1; i >= 0; i-- {
+			if err := vclusterSync.Delete(ctx, objects[i]); err != nil {
+				t.Errorf("the vcluster Application's identity was refused pruning %T %s: %v", objects[i], objects[i].GetName(), err)
+			}
+		}
+	})
+}
+
+// vclusterAuthorizationPlatform writes a vcluster-tier Platform, with its tenant
+// namespace and what the suite's fake vcluster needs: the published kubeconfig
+// and the synced tenant ServiceAccount.
+func vclusterAuthorizationPlatform(ctx context.Context, t *testing.T, suffix string) *platformv1alpha1.Platform {
+	t.Helper()
+	p := &platformv1alpha1.Platform{
+		ObjectMeta: metav1.ObjectMeta{Name: uniqueName(t, suffix), Namespace: testNs},
+		Spec: platformv1alpha1.PlatformSpec{
+			Persona: "eng", Tenant: "acme",
+			Budget:    platformv1alpha1.BudgetRef{Name: "x"},
+			Identity:  platformv1alpha1.IdentitySpec{AllowedModelFamilies: []string{"anthropic"}},
+			Isolation: isolationVCluster,
+		},
+	}
+	mustCreate(ctx, t, p)
+	t.Cleanup(func() {
+		_ = k8sClient.Delete(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: controller.PlatformNamespace(p)}})
+	})
+	if err := k8sClient.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: controller.PlatformNamespace(p)}}); err != nil && !apierrors.IsAlreadyExists(err) {
+		t.Fatalf("pre-create the tenant namespace: %v", err)
+	}
+	seedVClusterKubeconfig(ctx, t, p)
+	seedSyncedSA(ctx, t, p)
+	return p
+}
+
+// TestSyncIdentity_VClusterTierUnderTheAPIServersAuthorization: on the vcluster
+// tier, the operator, holding only the role its markers generate, binds the
+// vcluster Application's sync identity to eks-agent-platform-vcluster-sync by
+// its bind on that name, writes the project that names it, and binds the
+// tenant's to the base grants. Without that bind, Kubernetes refuses the
+// binding, since the operator does not hold the role's grants.
+func TestSyncIdentity_VClusterTierUnderTheAPIServersAuthorization(t *testing.T) {
+	ctx := context.Background()
+	ensureNs(ctx, t)
+	for _, role := range tenantSyncRoles(t) {
+		if err := k8sClient.Create(ctx, role.DeepCopy()); err != nil && !apierrors.IsAlreadyExists(err) {
+			t.Fatalf("install ClusterRole %s: %v", role.Name, err)
+		}
+	}
+	operatorRules := generatedOperatorRules(t)
+	reconciler := func(c client.Client) *controller.PlatformReconciler {
+		r := newVClusterPlatformReconciler(newFakeVCluster())
+		r.Client = c
+		return r
+	}
+
+	p := vclusterAuthorizationPlatform(ctx, t, "vcp")
+	tenantNS := controller.PlatformNamespace(p)
+	operator := actingAs(t, boundServiceAccount(ctx, t, uniqueName(t, "vcoperator"), operatorRules))
+	reconcileVCluster(ctx, t, reconciler(operator), p)
+
+	for name, role := range map[string]string{
+		"argocd-vcluster-sync": "eks-agent-platform-vcluster-sync",
+		"argocd-sync":          "eks-agent-platform-tenant-sync",
+	} {
+		var rb rbacv1.RoleBinding
+		if err := k8sClient.Get(ctx, types.NamespacedName{Name: name, Namespace: tenantNS}, &rb); err != nil {
+			t.Fatalf("the operator did not write the %s RoleBinding: %v", name, err)
+		}
+		want := []rbacv1.Subject{{Kind: rbacv1.ServiceAccountKind, Name: name, Namespace: tenantNS}}
+		if rb.RoleRef.Name != role || !slices.Equal(rb.Subjects, want) {
+			t.Errorf("the %s RoleBinding binds %+v to %+v, want ClusterRole %s to %+v", name, rb.Subjects, rb.RoleRef, role, want)
+		}
+	}
+	projects := &unstructured.UnstructuredList{}
+	projects.SetGroupVersionKind(schema.GroupVersionKind{Group: "argoproj.io", Version: "v1alpha1", Kind: "AppProjectList"})
+	if err := k8sClient.List(ctx, projects, client.InNamespace("argocd"), client.MatchingLabels{"agents.nanohype.dev/platform": p.Name}); err != nil {
+		t.Fatalf("list the Platform's projects: %v", err)
+	}
+	named := 0
+	for _, ap := range projects.Items {
+		accounts, _, _ := unstructured.NestedSlice(ap.Object, "spec", "destinationServiceAccounts")
+		for _, raw := range accounts {
+			if a, _ := raw.(map[string]interface{}); a["defaultServiceAccount"] == "argocd-vcluster-sync" {
+				named++
+			}
+		}
+	}
+	if len(projects.Items) != 2 || named != 1 {
+		t.Errorf("the operator wrote %d projects for the Platform, %d of them naming argocd-vcluster-sync; want its own and the vcluster Application's, one naming it", len(projects.Items), named)
+	}
+
+	t.Run("without its bind on the vcluster role, the operator is refused that binding", func(t *testing.T) {
+		withoutVClusterBind := slices.Clone(operatorRules)
+		for i, rule := range withoutVClusterBind {
+			if slices.Contains(rule.Verbs, "bind") {
+				rule = *rule.DeepCopy()
+				rule.ResourceNames = slices.DeleteFunc(rule.ResourceNames, func(n string) bool { return n == "eks-agent-platform-vcluster-sync" })
+				withoutVClusterBind[i] = rule
+			}
+		}
+		q := vclusterAuthorizationPlatform(ctx, t, "vcq")
+		r := reconciler(actingAs(t, boundServiceAccount(ctx, t, uniqueName(t, "vcnobind"), withoutVClusterBind)))
+		var err error
+		for range 6 {
+			var res ctrl.Result
+			if res, err = r.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: q.Name, Namespace: q.Namespace}}); err != nil || res.RequeueAfter == 0 {
+				break
+			}
+		}
+		if !apierrors.IsForbidden(err) || !strings.Contains(err.Error(), "vcluster sync RoleBinding") {
+			t.Errorf("reconcile without bind on the vcluster role: %v, want the vcluster sync RoleBinding refused as forbidden", err)
 		}
 	})
 }
