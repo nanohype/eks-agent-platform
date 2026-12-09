@@ -436,8 +436,11 @@ func TestSyncIdentity_UnderTheAPIServersAuthorization(t *testing.T) {
 			t.Errorf("the vcluster Application's identity was refused the chart's host Role: %v", err)
 		}
 
-		// One object of each other kind the chart renders, written and then
-		// pruned, as an install and an uninstall take them.
+		// One object of each other kind the chart renders, taken through the
+		// requests a sync sends: kubectl's apply reads it, creates it, and
+		// patches it, after the server-side diff's dry-run patch; auth reconcile
+		// updates a Role or RoleBinding; a prune deletes it. Nothing lists or
+		// watches: Argo CD diffs against its own cache.
 		labels := map[string]string{"app": "vcluster"}
 		objects := []client.Object{
 			&corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: "vc-chart-sa", Namespace: tenantNS}},
@@ -462,9 +465,24 @@ func TestSyncIdentity_UnderTheAPIServersAuthorization(t *testing.T) {
 				},
 			},
 		}
+		applied := client.RawPatch(types.MergePatchType, []byte(`{"metadata":{"labels":{"app.kubernetes.io/instance":"vcluster"}}}`))
 		for _, obj := range objects {
+			read := obj.DeepCopyObject().(client.Object)
+			if err := vclusterSync.Get(ctx, client.ObjectKeyFromObject(obj), read); !apierrors.IsNotFound(err) {
+				t.Errorf("reading %T %s before it exists: %v, want NotFound, not a refusal", obj, obj.GetName(), err)
+			}
 			if err := vclusterSync.Create(ctx, obj); err != nil {
 				t.Errorf("the vcluster Application's identity was refused creating %T %s: %v", obj, obj.GetName(), err)
+				continue
+			}
+			if err := vclusterSync.Patch(ctx, obj.DeepCopyObject().(client.Object), applied, client.DryRunAll); err != nil {
+				t.Errorf("the vcluster Application's identity was refused the dry-run patch of %T %s: %v", obj, obj.GetName(), err)
+			}
+			if err := vclusterSync.Patch(ctx, obj, applied); err != nil {
+				t.Errorf("the vcluster Application's identity was refused patching %T %s: %v", obj, obj.GetName(), err)
+			}
+			if err := vclusterSync.Update(ctx, obj); err != nil {
+				t.Errorf("the vcluster Application's identity was refused updating %T %s: %v", obj, obj.GetName(), err)
 			}
 		}
 		for i := len(objects) - 1; i >= 0; i-- {

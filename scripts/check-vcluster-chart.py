@@ -49,8 +49,10 @@ WHAT IT DOES
        identity, which must write every rendered object, and Kubernetes refuses
        the chart's host Role unless the identity already holds every grant in it.
        So the operator chart's eks-agent-platform-vcluster-sync must hold each
-       grant of the rendered Role, and every verb on each rendered object's kind,
-       and nothing else, so it holds no more than the chart it installs needs.
+       grant of the rendered Role, and the verbs a sync sends on each rendered
+       object's kind, and nothing else, so it holds no more than the chart it
+       installs needs. It must not be aggregated, since the API server would
+       replace its rules with those of every ClusterRole its selector matches.
        The ClusterRoles the operator binds must be the ones the chart ships.
 
 Refresh the inventory with --write after reviewing the diff.
@@ -206,11 +208,14 @@ KIND_RESOURCES = {
     "ServiceAccount": "serviceaccounts",
     "StatefulSet": "statefulsets",
 }
-INSTALL_VERBS = ("get", "list", "watch", "create", "update", "patch", "delete")
+# What a sync sends for each object it writes or prunes: kubectl's apply reads it
+# with get and writes it with create, patch or update, and a prune deletes it.
+# Argo CD diffs against its own cache, and its server-side dry run is a patch.
+INSTALL_VERBS = ("get", "create", "update", "patch", "delete")
 
 
 def install_grants(docs: list[dict]) -> tuple[set[tuple[str, str, str]], list[str]]:
-    """Every verb on every rendered object's kind: what writing, diffing and
+    """The verbs a sync sends on every rendered object's kind: what writing and
     pruning the chart's objects takes. Also returns the kinds it cannot name."""
     needed: set[tuple[str, str, str]] = set()
     unknown: list[str] = []
@@ -224,10 +229,12 @@ def install_grants(docs: list[dict]) -> tuple[set[tuple[str, str, str]], list[st
     return needed, sorted(set(unknown))
 
 
-def sync_identity_grants() -> tuple[set[tuple[str, str, str]], list[str]]:
+def sync_identity_grants() -> tuple[set[tuple[str, str, str]], list[str], bool]:
     """The grants the vcluster Application's sync identity holds, as the operator
-    chart ships them, and the ClusterRole names the operator binds that the
-    chart does not ship."""
+    chart ships them, the ClusterRole names the operator binds that the chart
+    does not ship, and whether the identity's role is aggregated. An aggregated
+    role's rules are whatever the API server collects from the ClusterRoles it
+    selects, so its template's rules would hold nothing."""
     proc = subprocess.run(
         ["helm", "template", "eks-agent-platform", str(OPERATOR_CHART), "-s", SYNC_TEMPLATE],
         capture_output=True, text=True,
@@ -238,7 +245,8 @@ def sync_identity_grants() -> tuple[set[tuple[str, str, str]], list[str]]:
              if isinstance(d, dict) and d.get("kind") == "ClusterRole"}
     bound = [go_constant("tenantSyncClusterRole"), go_constant("vclusterSyncClusterRole")]
     unshipped = [n for n in bound if n not in roles]
-    return grants(roles.get(bound[1], {}).get("rules")), unshipped
+    role = roles.get(bound[1], {})
+    return grants(role.get("rules")), unshipped, "aggregationRule" in role
 
 
 def main() -> int:
@@ -265,13 +273,17 @@ def main() -> int:
     print(f"  ok    chart {version} accepts the operator's values "
           f"({len(rendered)} objects)")
 
-    held, unshipped = sync_identity_grants()
+    held, unshipped, aggregated = sync_identity_grants()
     host_roles = [d for d in docs if d["kind"] == "Role"]
     installed, unknown = install_grants(docs)
     needed = installed.union(*(grants(d.get("rules")) for d in host_roles))
     missing = sorted(needed - held)
     extra = sorted(held - needed)
-    sync_failed = bool(unshipped or missing or extra or unknown or not host_roles)
+    sync_failed = bool(unshipped or missing or extra or unknown or aggregated or not host_roles)
+    if aggregated:
+        print(f"  FAIL  {SYNC_TEMPLATE}'s vcluster sync ClusterRole has an aggregationRule. The API server")
+        print("        replaces an aggregated role's rules with those of every ClusterRole it selects,")
+        print("        so its rules here would hold the vcluster Application's identity to nothing.")
     if not host_roles:
         print("  FAIL  the render carries no host Role, so the sync identity's "
               "grants cannot be held to it")

@@ -316,7 +316,7 @@ def denied_groups():
     return groups
 
 
-def tier_grants(roles, name):
+def role_grants(roles, name):
     """What the ClusterRole `name` holds: its own rules, or for an aggregated one
     the rules of every rendered ClusterRole its aggregationRule selects. None
     when the render lacks it."""
@@ -364,7 +364,7 @@ def tenant_sync_violations(docs):
     for role, constant, tenant in (("the tenant sync role", "tenantSyncClusterRole", True),
                                    ("the vcluster sync role", "vclusterSyncClusterRole", False)):
         name = go_constant(constant)
-        held = tier_grants(roles, name)
+        held = role_grants(roles, name)
         if not held:
             found.append(f"{role}, {name}, is not rendered, or holds no rules")
             continue

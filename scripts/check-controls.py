@@ -1220,16 +1220,28 @@ CONTROLS = [
     Control(
         gate="check-vcluster-chart.py",
         path="charts/operator/templates/tenant-sync-rbac.yaml",
-        before="  # The chart's objects, each written, read for the diff, and pruned.\n"
-        '  - apiGroups: ["apps"]\n    resources: ["statefulsets"]\n'
-        '    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]',
-        after="  # The chart's objects, each written, read for the diff, and pruned.\n"
-        '  - apiGroups: ["apps"]\n    resources: ["statefulsets"]\n'
-        '    verbs: ["get", "list", "watch", "update", "patch"]',
+        before='  - apiGroups: ["apps"]\n    resources: ["statefulsets"]\n'
+        '    verbs: ["get", "create", "update", "patch", "delete"]',
+        after='  - apiGroups: ["apps"]\n    resources: ["statefulsets"]\n'
+        '    verbs: ["get", "update", "patch"]',
         catches="the vcluster Application's sync identity unable to create or prune the chart's "
         "StatefulSet. The host Role it also holds grants StatefulSets every verb but those two, so a "
         "check of the host Role's grants alone passes while the vcluster never installs",
         expect_output="statefulsets create",
+    ),
+    Control(
+        gate="check-vcluster-chart.py",
+        path="charts/operator/templates/tenant-sync-rbac.yaml",
+        before="  name: eks-agent-platform-vcluster-sync\n"
+        '  labels: {{- include "operator.labels" . | nindent 4 }}\n',
+        after="  name: eks-agent-platform-vcluster-sync\n"
+        '  labels: {{- include "operator.labels" . | nindent 4 }}\n'
+        "aggregationRule:\n  clusterRoleSelectors:\n"
+        '    - matchLabels:\n        agents.nanohype.dev/aggregate-to-vcluster-sync: "true"\n',
+        catches="the vcluster Application's sync role made aggregated. The API server then replaces its "
+        "rules with those of every ClusterRole the selector matches, so a check of the template's rules "
+        "passes while any chart that labels a ClusterRole widens the identity",
+        expect_output="aggregationRule",
     ),
     Control(
         gate="check-vcluster-chart.py",

@@ -12,7 +12,9 @@ The operator binds two of these by name:
     tenant's own Roles may grant.
   - eks-agent-platform-vcluster-sync, on the vcluster tier, to the identity the
     operator's vcluster Application syncs as, through a project of its own
-    (vcluster_sync_project.go). No tenant Application syncs as it.
+    (vcluster_sync_project.go). No tenant Application syncs as it, though a
+    tenant pod can run as it until eks-gitops' admission policy refuses that
+    (ADR 0003).
 */ -}}
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
@@ -48,7 +50,8 @@ rules: []
 #     controllers, and on the vcluster tier its syncer and the vcluster
 #     Application's identity, which installs it. Pods are granted, so without
 #     the policy a tenant pod runs as argocd-sync, as the gateway's
-#     <platform>-gateway, or on the vcluster tier as vc-vcluster;
+#     <platform>-gateway, or on the vcluster tier as vc-vcluster or
+#     argocd-vcluster-sync;
 #   - a Secret of type kubernetes.io/service-account-token, which would hand a
 #     tenant pod a long-lived token for any ServiceAccount in the namespace;
 #   - a RoleBinding whose subjects reach outside the namespace: a User, a Group
@@ -111,7 +114,8 @@ rules:
 # What the operator's vcluster Application writes into the tenant namespace: the
 # vcluster chart's objects, and every grant of the chart's host Role among them,
 # since Kubernetes refuses a Role that grants more than its writer holds. It is
-# not aggregated: nothing widens it but the chart it installs.
+# not aggregated, and scripts/check-vcluster-chart.py fails if it becomes so:
+# nothing widens it but the chart it installs.
 # scripts/check-vcluster-chart.py holds it to exactly the pinned chart's render,
 # and scripts/check-chart-rbac.py holds it out of the tenant role.
 apiVersion: rbac.authorization.k8s.io/v1
@@ -120,16 +124,19 @@ metadata:
   name: eks-agent-platform-vcluster-sync
   labels: {{- include "operator.labels" . | nindent 4 }}
 rules:
-  # The chart's objects, each written, read for the diff, and pruned.
+  # The chart's objects: what a sync sends for each. kubectl's apply reads one
+  # with get and writes it with create, patch or update, and a prune deletes it.
+  # The diff reads Argo CD's cache, and its server-side dry run is a patch, so
+  # neither lists nor watches.
   - apiGroups: ["apps"]
     resources: ["statefulsets"]
-    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+    verbs: ["get", "create", "update", "patch", "delete"]
   - apiGroups: ["rbac.authorization.k8s.io"]
     resources: ["roles", "rolebindings"]
-    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+    verbs: ["get", "create", "update", "patch", "delete"]
   - apiGroups: [""]
     resources: ["secrets", "services", "serviceaccounts"]
-    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+    verbs: ["get", "create", "update", "patch", "delete"]
   # The chart's host Role, grant for grant.
   - apiGroups: [""]
     resources: ["configmaps", "secrets", "services", "pods", "pods/attach", "pods/portforward", "pods/exec", "persistentvolumeclaims"]
