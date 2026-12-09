@@ -296,14 +296,15 @@ type IdentitySpec struct {
 	// "grafana/oncall-webhook-hmac"). The controller grants
 	// secretsmanager:GetSecretValue/DescribeSecret on exactly those secrets in
 	// the tenant-secrets inline policy — no prefix wildcard. This is how a
-	// tenant's pods read its own application secrets: its Applications may
-	// write no External Secrets kind, since each reaches Secrets Manager with
-	// the External Secrets controller's own identity. Leaving this empty
-	// means the tenant role holds no grant on any *application* secret. It is
-	// not the whole Secrets Manager story: a relational datastore
-	// separately grants read on the one RDS-managed master secret its own Aurora
-	// cluster owns, resolved from the ARN the tenant-substrate component publishes
-	// — never a prefix, since every Aurora master secret in the account shares one.
+	// tenant's pods read its own application secrets: from operator 0.8.2 its
+	// Applications may write no External Secrets kind, since each reaches
+	// Secrets Manager with the External Secrets controller's own identity.
+	// Leaving this empty means the tenant role holds no grant on any
+	// *application* secret. It is not the whole Secrets Manager story: a
+	// relational datastore separately grants read on the one RDS-managed master
+	// secret its own Aurora cluster owns, resolved from the ARN the
+	// tenant-substrate component publishes — never a prefix, since every Aurora
+	// master secret in the account shares one.
 	// +kubebuilder:validation:MaxItems=16
 	// +kubebuilder:validation:items:MaxLength=256
 	// +kubebuilder:validation:items:Pattern=`^[A-Za-z0-9][A-Za-z0-9/_+=.@-]*$`
