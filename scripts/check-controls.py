@@ -1010,6 +1010,15 @@ CONTROLS = [
     Control(
         gate="check-ssm-contract.py",
         path="operators/internal/controller/platform_datastore_policy.go",
+        before="r.readSSMParameter(ctx, masterSecretParamPath(clusterName, p.Name, d.Name))",
+        after="r.readSSMParameter(ctx, masterSecretParamPath(clusterName, p.Name, d.Name)+\"/zzsynthetic\")",
+        catches="a *ParamPath builder's result with more appended before a known reader reads it. "
+        "The builder names one key and the reader reads another, which reaches no list",
+        expect_output="which is not a *ParamPath builder's result alone",
+    ),
+    Control(
+        gate="check-ssm-contract.py",
+        path="operators/internal/controller/platform_datastore_policy.go",
         before="func (r *PlatformReconciler) readSSMParameter(",
         after="func (r *PlatformReconciler) zzSyntheticSSMReader() any {\n"
         "\treturn r.readSSMParameter\n"
