@@ -254,3 +254,19 @@ func TestAwait_ReportsPersistenceAndNamesNoCause(t *testing.T) {
 		t.Fatalf("only %d report(s); the wait continued so the state was still true", len(reports))
 	}
 }
+
+// TestProducerOf names the component behind each key: its own prefix, except
+// model-artifacts, whose buckets landing-zone's agent-iam owns and publishes.
+func TestProducerOf(t *testing.T) {
+	for key, want := range map[string]string{
+		"agent-iam/tenant_iam_path":       "agent-iam",
+		"model-artifacts/bucket_name":     "agent-iam",
+		"kill-switch/event_bus_name":      "kill-switch",
+		"managed-monitoring/amp_endpoint": "managed-monitoring",
+		"unprefixed":                      "unprefixed",
+	} {
+		if got := producerOf(key); got != want {
+			t.Errorf("producerOf(%q) = %q, want %q", key, got, want)
+		}
+	}
+}

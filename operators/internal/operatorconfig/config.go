@@ -149,6 +149,7 @@ func (c *Config) assign(suffix, value string) {
 		c.BaselineGuardrailVersion = value
 	case "kill-switch/event_bus_name":
 		c.KillSwitchEventBusName = value
+	// ssm-producer: landing-zone's managed-monitoring component, where managed monitoring is on.
 	case ampEndpointKey:
 		c.AMPEndpoint = value
 	case "cost-pipeline/athena_workgroup":
