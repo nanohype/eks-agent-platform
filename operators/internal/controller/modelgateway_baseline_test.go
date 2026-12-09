@@ -207,6 +207,37 @@ func TestBaselineKeepsTheLastValueWhenAReadFails(t *testing.T) {
 	}
 }
 
+// TestEveryReasonBaselineCountsIsOneTheCounterStartsWith: driven through a
+// failed read and a read that finds no guardrail a route can carry, the
+// registered counter exports no reason baselineUnreadableReasons leaves out,
+// so every reason baseline() counts is exported at zero before its first
+// event. A reason counted and not listed would be the gap the list closes.
+func TestEveryReasonBaselineCountsIsOneTheCounterStartsWith(t *testing.T) {
+	clk := clocktesting.NewFakeClock(baselineStart)
+	src := &baselineSource{err: errors.New("ThrottlingException")}
+	r := &ModelGatewayReconciler{GuardrailID: "gr-1", GuardrailVersion: "3", ResolveBaseline: src.resolve, Clock: clk}
+	ctx, _ := loggedContext()
+	before := unreadableCounts()
+
+	r.baseline(ctx)
+	src.publish("", "")
+	clk.Step(baselineRereadInterval)
+	r.baseline(ctx)
+
+	if got := unreadableCounts(); got[0] != before[0]+1 || got[1] != before[1]+1 {
+		t.Fatalf("counts went from %v to %v, want one more of each reason", before, got)
+	}
+	listed := map[string]bool{}
+	for _, reason := range baselineUnreadableReasons {
+		listed[reason] = true
+	}
+	for reason := range exportedReasons(t, baselineGuardrailUnreadableTotal) {
+		if !listed[reason] {
+			t.Errorf("baseline() counts reason %q, which baselineUnreadableReasons does not list, so it is not exported until its first event", reason)
+		}
+	}
+}
+
 // TestBaselineReadCutShortByShutdownIsNotAFailure: a read that fails because
 // the pass's own context ended, as it does when the operator stops, serves the
 // value read last and is neither logged nor counted. Nothing about SSM failed.

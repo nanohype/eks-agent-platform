@@ -19,8 +19,24 @@ import (
 // the series it reads, and the package's other tests count reads on the
 // registered one.
 func TestBaselineGuardrailUnreadableTotalExportsEveryReasonAtZero(t *testing.T) {
+	exported := exportedReasons(t, newBaselineGuardrailUnreadableTotal())
+	if len(exported) != len(baselineUnreadableReasons) {
+		t.Errorf("the counter exports reasons %v before any read, want each of %v", exported, baselineUnreadableReasons)
+	}
+	for _, reason := range baselineUnreadableReasons {
+		if value, ok := exported[reason]; !ok || value != 0 {
+			t.Errorf("reason %q exports %v (present: %v) before any read, want 0", reason, value, ok)
+		}
+	}
+}
+
+// exportedReasons is each reason a counter exports, with its value, read
+// through a registry of its own rather than WithLabelValues, which would create
+// the series it reads.
+func exportedReasons(t *testing.T, vec *prometheus.CounterVec) map[string]float64 {
+	t.Helper()
 	reg := prometheus.NewPedanticRegistry()
-	reg.MustRegister(newBaselineGuardrailUnreadableTotal())
+	reg.MustRegister(vec)
 	families, err := reg.Gather()
 	if err != nil {
 		t.Fatalf("gather: %v", err)
@@ -35,14 +51,7 @@ func TestBaselineGuardrailUnreadableTotalExportsEveryReasonAtZero(t *testing.T) 
 			}
 		}
 	}
-	if len(exported) != len(baselineUnreadableReasons) {
-		t.Errorf("the counter exports reasons %v before any read, want each of %v", exported, baselineUnreadableReasons)
-	}
-	for _, reason := range baselineUnreadableReasons {
-		if value, ok := exported[reason]; !ok || value != 0 {
-			t.Errorf("reason %q exports %v (present: %v) before any read, want 0", reason, value, ok)
-		}
-	}
+	return exported
 }
 
 // TestForgetPlatformSeries: a deleted Platform leaves none of its series
