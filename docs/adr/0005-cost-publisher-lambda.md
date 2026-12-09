@@ -37,7 +37,7 @@ Acceptable in dev where budgets are small ($1500/mo for the example tenants); un
 
 ## Where the Lambda's pricing table comes from
 
-The pricing table inside the Lambda is generated from `packages/pricing/src/data/bedrock-pricing.json` by `scripts/gen-lambda-pricing.mjs` — the same file the TypeScript `@eks-agent/pricing` package imports — with a CI drift gate (`gen-lambda-pricing.mjs --check`) holding the two in lockstep. Change a price in the JSON and regenerate; never hand-edit `pricing_data.py`. Two properties follow:
+The pricing table inside the Lambda is generated from `packages/pricing/src/data/bedrock-pricing.json` by `scripts/gen-lambda-pricing.mjs` — the same file the TypeScript `@nanohype/eks-agent-pricing` package imports — with a CI drift gate (`gen-lambda-pricing.mjs --check`) holding the two in lockstep. Change a price in the JSON and regenerate; never hand-edit `pricing_data.py`. Two properties follow:
 
 1. The metric is for alerting, not invoicing. CUR remains authoritative for the actual bill, and the estimate exists to close the ~24h partition lag rather than to reproduce it.
 2. A model with no row in the table is not priced against a borrowed rate — that would silently undercount spend on a new or mistyped model id. It is published as an explicit `UnpricedInvocations` count dimensioned by PlatformId + ModelId, so unpriced traffic is observable and the table can be extended before the next billing cycle.

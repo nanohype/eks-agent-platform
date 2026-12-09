@@ -81,12 +81,12 @@ importers:
 
   packages/client:
     dependencies:
-      '@eks-agent/core':
-        specifier: workspace:*
-        version: link:../core
       '@kubernetes/client-node':
         specifier: ^1.4.0
         version: 1.4.0(bare-buffer@3.7.4)
+      '@nanohype/eks-agent-core':
+        specifier: workspace:*
+        version: link:../core
     devDependencies:
       typescript:
         specifier: ^6.0.3
@@ -110,10 +110,10 @@ importers:
 
   packages/eval-runner:
     dependencies:
-      '@eks-agent/core':
+      '@nanohype/eks-agent-core':
         specifier: workspace:*
         version: link:../core
-      '@eks-agent/pricing':
+      '@nanohype/eks-agent-pricing':
         specifier: workspace:*
         version: link:../pricing
       zod:
@@ -148,7 +148,7 @@ importers:
 
   packages/pricing:
     dependencies:
-      '@eks-agent/core':
+      '@nanohype/eks-agent-core':
         specifier: workspace:*
         version: link:../core
     devDependencies:

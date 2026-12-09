@@ -5,8 +5,8 @@ import type { CaseResult, StopReason } from './types.js';
 /**
  * Every {@link StopReason}, keyed by itself. The mapped type requires each
  * member and the object literal admits no other key, so a member added to the
- * union in `@eks-agent/core` fails the build here instead of failing `score` on
- * the first result that carries it.
+ * union in `@nanohype/eks-agent-core` fails the build here instead of failing
+ * `score` on the first result that carries it.
  */
 const STOP_REASONS = {
   end_turn: 'end_turn',
