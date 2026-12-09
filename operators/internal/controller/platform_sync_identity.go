@@ -109,10 +109,13 @@ func (r *PlatformReconciler) ensureTenantSyncIdentity(ctx context.Context, p *pl
 }
 
 // ensureHostSyncBinding binds the ServiceAccount sa in the Platform's tenant
-// namespace to the ClusterRole role, under the ServiceAccount's own name.
+// namespace to the ClusterRole role, under the ServiceAccount's own name. The
+// operator is the binding's only writer, so a binding it had to write again was
+// changed by someone else, most likely a sync. The write undoes it; the event is
+// what lets anyone see that it happened.
 func (r *PlatformReconciler) ensureHostSyncBinding(ctx context.Context, p *platformv1alpha1.Platform, sa, role string) error {
 	ns := PlatformNamespace(p)
-	return ensureSyncBinding(ctx, r.directReads(),
+	rewritten, err := ensureSyncBinding(ctx, r.directReads(),
 		func() *rbacv1.RoleBinding {
 			return &rbacv1.RoleBinding{ObjectMeta: metav1.ObjectMeta{Name: sa, Namespace: ns}}
 		},
@@ -123,6 +126,14 @@ func (r *PlatformReconciler) ensureHostSyncBinding(ctx context.Context, p *platf
 			b.Subjects = []rbacv1.Subject{{Kind: rbacv1.ServiceAccountKind, Name: sa, Namespace: ns}}
 		},
 	)
+	if err != nil {
+		return err
+	}
+	if rewritten {
+		r.recordWarning(p, "SyncBindingRewritten", "RewriteSyncBinding",
+			"the %s RoleBinding in %s differed from what the operator writes, and was written again", sa, ns)
+	}
+	return nil
 }
 
 // ensureVClusterSyncIdentity writes, inside the virtual cluster, the identity
@@ -140,7 +151,7 @@ func (r *PlatformReconciler) ensureVClusterSyncIdentity(ctx context.Context, vc 
 		return fmt.Errorf("ensure vcluster-internal sync ServiceAccount: %w", err)
 	}
 	ref := rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: "cluster-admin"}
-	if err := ensureSyncBinding(ctx, vc,
+	if _, err := ensureSyncBinding(ctx, vc,
 		func() *rbacv1.ClusterRoleBinding {
 			return &rbacv1.ClusterRoleBinding{ObjectMeta: metav1.ObjectMeta{Name: vclusterSyncBindingName}}
 		},
@@ -163,32 +174,39 @@ func (r *PlatformReconciler) ensureVClusterSyncIdentity(ctx context.Context, vc 
 // and written again. Without that, one rewrite would fail this step on every
 // pass, and every reconcile step after it. The replaced binding loses its
 // finalizers first, so its delete completes before the write. c must read past
-// any cache, or the write could find the deleted binding still there.
-func ensureSyncBinding[B client.Object](ctx context.Context, c client.Client, newBinding func() B, roleRef func(B) *rbacv1.RoleRef, ref rbacv1.RoleRef, fill func(B)) error {
+// any cache, or the write could find the deleted binding still there. It reports
+// whether it rewrote a binding that was there, replaced or updated; writing one
+// that was missing is not a rewrite.
+func ensureSyncBinding[B client.Object](ctx context.Context, c client.Client, newBinding func() B, roleRef func(B) *rbacv1.RoleRef, ref rbacv1.RoleRef, fill func(B)) (bool, error) {
 	live := newBinding()
+	replaced := false
 	switch err := c.Get(ctx, client.ObjectKeyFromObject(live), live); {
 	case apierrors.IsNotFound(err):
 	case err != nil:
-		return fmt.Errorf("read it: %w", err)
+		return false, fmt.Errorf("read it: %w", err)
 	case *roleRef(live) != ref:
 		bound := *roleRef(live)
 		if len(live.GetFinalizers()) > 0 {
 			live.SetFinalizers(nil)
 			if err := c.Update(ctx, live); client.IgnoreNotFound(err) != nil {
-				return fmt.Errorf("clear the finalizers of the one bound to %s %s: %w", bound.Kind, bound.Name, err)
+				return false, fmt.Errorf("clear the finalizers of the one bound to %s %s: %w", bound.Kind, bound.Name, err)
 			}
 		}
 		if err := c.Delete(ctx, live); client.IgnoreNotFound(err) != nil {
-			return fmt.Errorf("delete the one bound to %s %s: %w", bound.Kind, bound.Name, err)
+			return false, fmt.Errorf("delete the one bound to %s %s: %w", bound.Kind, bound.Name, err)
 		}
+		replaced = true
 	}
 	want := newBinding()
-	_, err := controllerutil.CreateOrUpdate(ctx, c, want, func() error {
+	result, err := controllerutil.CreateOrUpdate(ctx, c, want, func() error {
 		*roleRef(want) = ref
 		fill(want)
 		return nil
 	})
-	return err
+	if err != nil {
+		return false, err
+	}
+	return replaced || result == controllerutil.OperationResultUpdated, nil
 }
 
 // directReads is Client with its Get read through APIReader, past the manager's

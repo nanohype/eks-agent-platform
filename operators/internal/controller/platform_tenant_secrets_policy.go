@@ -23,8 +23,9 @@ import (
 // reads past the tenant's own secrets. This policy covers the secrets a pod reads
 // itself via the AWS SDK (rotation-sensitive values cached by VersionId, or
 // config bulk-loaded at startup). Each declared name scopes to the tenant's own
-// <platform>/<env>/<name> secret, so a tenant can never read another tenant's
-// secrets, and a tenant that declares none holds no Secrets Manager grant at all.
+// <platform>/<env>/<name> secret, so this policy never reaches another tenant's
+// secrets, and a tenant that declares none holds no grant from it. A relational
+// datastore grants read on its own master secret separately (ensureDatastorePolicy).
 const tenantSecretsPolicyName = "tenant-secrets"
 
 var tenantSecretsActions = []string{"secretsmanager:GetSecretValue", "secretsmanager:DescribeSecret"}
@@ -59,7 +60,7 @@ func tenantSecretsPolicyDoc(p *platformv1alpha1.Platform, env string, scope arnS
 
 // ensureTenantSecretsPolicy reconciles the tenant-secrets inline policy on a
 // tenant role from spec.identity.directSecretReads. Removed when none are
-// declared, so a tenant that declares none holds no secretsmanager grant.
+// declared, so a tenant that declares none holds no grant from it.
 // Idempotent (read/diff/write via reconcileInlinePolicy). Callers MUST NOT invoke
 // this on a suspended role — ensureIamRole's suspension short-circuit returns
 // first, keeping the operator observe-only under the kill-switch.

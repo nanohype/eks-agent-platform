@@ -42,10 +42,13 @@ rules: []
 # What these grants cannot hold, because RBAC grants a kind and a verb and not
 # what an object says, eks-gitops' admission policy refuses in a tenant
 # namespace (ADR 0003, Planned hardening):
-#   - a Pod, or a workload's pod template, naming a ServiceAccount the operator
-#     or Envoy Gateway owns: argocd-sync, or the gateway's <platform>-gateway
-#     outside Envoy Gateway's own chain. Pods are granted, so without the
-#     policy a tenant pod runs as either;
+#   - a Pod, or a workload's pod template, naming any ServiceAccount but the
+#     namespace's tenant runtime account, unless the platform's own writers
+#     wrote it: the operator, Envoy Gateway for its proxy, Kubernetes' workload
+#     controllers, and on the vcluster tier its syncer and the vcluster
+#     Application's identity, which installs it. Pods are granted, so without
+#     the policy a tenant pod runs as argocd-sync, as the gateway's
+#     <platform>-gateway, or on the vcluster tier as vc-vcluster;
 #   - a Secret of type kubernetes.io/service-account-token, which would hand a
 #     tenant pod a long-lived token for any ServiceAccount in the namespace;
 #   - a RoleBinding whose subjects reach outside the namespace: a User, a Group

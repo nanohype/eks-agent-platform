@@ -13,6 +13,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -21,6 +22,7 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	authorizationv1 "k8s.io/api/authorization/v1"
 	corev1 "k8s.io/api/core/v1"
+	networkingv1 "k8s.io/api/networking/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -275,17 +277,19 @@ func TestSyncIdentity_UnderTheAPIServersAuthorization(t *testing.T) {
 		// controller's own role. The API server answers for the rendered grants
 		// without the kind's CRD installed.
 		for _, resource := range []string{"externalsecrets", "secretstores", "pushsecrets"} {
-			review := &authorizationv1.SubjectAccessReview{Spec: authorizationv1.SubjectAccessReviewSpec{
-				User: "system:serviceaccount:" + tenantNS + ":argocd-sync",
-				ResourceAttributes: &authorizationv1.ResourceAttributes{
-					Namespace: tenantNS, Verb: "create", Group: "external-secrets.io", Resource: resource,
-				},
-			}}
-			if err := k8sClient.Create(ctx, review); err != nil {
-				t.Fatalf("review create %s: %v", resource, err)
-			}
-			if review.Status.Allowed {
-				t.Errorf("the sync identity may create external-secrets.io %s, want it refused", resource)
+			for _, verb := range []string{"get", "list", "watch", "create", "update", "patch", "delete"} {
+				review := &authorizationv1.SubjectAccessReview{Spec: authorizationv1.SubjectAccessReviewSpec{
+					User: "system:serviceaccount:" + tenantNS + ":argocd-sync",
+					ResourceAttributes: &authorizationv1.ResourceAttributes{
+						Namespace: tenantNS, Verb: verb, Group: "external-secrets.io", Resource: resource,
+					},
+				}}
+				if err := k8sClient.Create(ctx, review); err != nil {
+					t.Fatalf("review %s %s: %v", verb, resource, err)
+				}
+				if review.Status.Allowed {
+					t.Errorf("the sync identity may %s external-secrets.io %s, want it refused", verb, resource)
+				}
 			}
 		}
 
@@ -344,6 +348,71 @@ func TestSyncIdentity_UnderTheAPIServersAuthorization(t *testing.T) {
 		}
 		if !slices.Equal(live.Subjects, want) {
 			t.Errorf("after the operator's pass the binding's subjects are %+v, want %+v", live.Subjects, want)
+		}
+	})
+
+	t.Run("a policy a sync deletes or widens is put back on the operator's next pass", func(t *testing.T) {
+		sync := actingAs(t, "system:serviceaccount:"+tenantNS+":argocd-sync")
+		var egress, ingress networkingv1.NetworkPolicy
+		egressKey := types.NamespacedName{Name: "tenant-egress", Namespace: tenantNS}
+		ingressKey := types.NamespacedName{Name: "tenant-ingress", Namespace: tenantNS}
+		if err := k8sClient.Get(ctx, egressKey, &egress); err != nil {
+			t.Fatalf("read tenant-egress: %v", err)
+		}
+		if err := k8sClient.Get(ctx, ingressKey, &ingress); err != nil {
+			t.Fatalf("read tenant-ingress: %v", err)
+		}
+		wantEgress, wantIngress := egress.Spec, ingress.Spec
+		if err := sync.Delete(ctx, &ingress); err != nil {
+			t.Fatalf("the sync identity deleting tenant-ingress: %v; this test shows the operator puts it back, so it needs the delete to land", err)
+		}
+		widened := egress.DeepCopy()
+		widened.Spec.Egress = append(widened.Spec.Egress, networkingv1.NetworkPolicyEgressRule{})
+		if err := sync.Patch(ctx, widened, client.MergeFrom(&egress)); err != nil {
+			t.Fatalf("the sync identity widening tenant-egress: %v; this test shows the operator puts it back, so it needs the patch to land", err)
+		}
+		if err := reconcileAs(ctx, operator, p); err != nil {
+			t.Fatalf("the operator's next pass: %v", err)
+		}
+		if err := k8sClient.Get(ctx, ingressKey, &ingress); err != nil {
+			t.Errorf("tenant-ingress after the operator's pass: %v, want it written again", err)
+		} else if !reflect.DeepEqual(ingress.Spec, wantIngress) {
+			t.Errorf("tenant-ingress after the operator's pass is %+v, want %+v", ingress.Spec, wantIngress)
+		}
+		if err := k8sClient.Get(ctx, egressKey, &egress); err != nil {
+			t.Fatalf("read tenant-egress back: %v", err)
+		}
+		if !reflect.DeepEqual(egress.Spec, wantEgress) {
+			t.Errorf("tenant-egress after the operator's pass carries %d egress rules, want the operator's %d", len(egress.Spec.Egress), len(wantEgress.Egress))
+		}
+	})
+
+	t.Run("a binding rebound elsewhere and held by a finalizer is replaced with the operator's scoped verbs", func(t *testing.T) {
+		// The replace path reads, clears, deletes and writes the binding, and
+		// the operator holds the first three on argocd-sync alone.
+		key := types.NamespacedName{Name: "argocd-sync", Namespace: tenantNS}
+		var live rbacv1.RoleBinding
+		if err := k8sClient.Get(ctx, key, &live); err != nil {
+			t.Fatalf("read the binding: %v", err)
+		}
+		if err := k8sClient.Delete(ctx, &live); err != nil {
+			t.Fatalf("delete the binding: %v", err)
+		}
+		mustCreate(ctx, t, &rbacv1.RoleBinding{
+			ObjectMeta: metav1.ObjectMeta{Name: "argocd-sync", Namespace: tenantNS, Finalizers: []string{"tenant.example/hold"}},
+			RoleRef:    rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: "view"},
+			Subjects:   []rbacv1.Subject{{Kind: rbacv1.ServiceAccountKind, Name: "default", Namespace: tenantNS}},
+		})
+		if err := reconcileAs(ctx, operator, p); err != nil {
+			t.Fatalf("the operator's pass over the rebound binding: %v", err)
+		}
+		if err := k8sClient.Get(ctx, key, &live); err != nil {
+			t.Fatalf("read the binding back: %v", err)
+		}
+		want := rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: "eks-agent-platform-tenant-sync"}
+		if live.RoleRef != want || len(live.Finalizers) != 0 || live.DeletionTimestamp != nil {
+			t.Errorf("after the operator's pass the binding binds %+v with finalizers %v (deleting %v), want %+v and a live binding",
+				live.RoleRef, live.Finalizers, live.DeletionTimestamp, want)
 		}
 	})
 

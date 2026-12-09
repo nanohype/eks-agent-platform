@@ -736,6 +736,20 @@ CONTROLS = [
     Control(
         gate="check-chart-rbac.py",
         path="charts/operator/templates/tenant-sync-rbac.yaml",
+        before='    resources: ["servicemonitors", "podmonitors", "prometheusrules"]\n'
+        '    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]\n',
+        after='    resources: ["servicemonitors", "podmonitors", "prometheusrules"]\n'
+        '    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]\n'
+        '  - apiGroups: ["generators.external-secrets.io"]\n    resources: ["ecrauthorizationtokens"]\n'
+        '    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]\n',
+        catches="the tenant sync role granting an External Secrets generator, which sits in a group of "
+        "its own under the same domain. A check of the one group would pass it, and a generator asks "
+        "the External Secrets controller's identity for a credential",
+        expect_output="generators.external-secrets.io",
+    ),
+    Control(
+        gate="check-chart-rbac.py",
+        path="charts/operator/templates/tenant-sync-rbac.yaml",
         before='  name: eks-agent-platform-vcluster-sync\n  labels: {{- include "operator.labels" . | nindent 4 }}\n',
         after='  name: eks-agent-platform-vcluster-sync\n  labels:\n'
         '    {{- include "operator.labels" . | nindent 4 }}\n'
@@ -1176,12 +1190,14 @@ CONTROLS = [
     ),
     Control(
         gate="check-vcluster-chart.py",
-        path="packages/eval-runner/Dockerfile",
-        # Derived: Renovate moves the patch release on this line, and the
-        # planted minor sits below 1.35, where the chart's host Role stops
-        # granting pods/resize, whatever minor the cluster target is on.
-        anchor=r"(?m)^ARG KUBECTL_VERSION=v\d+\.\d+\.\d+$",
-        rewrite=lambda m: "ARG KUBECTL_VERSION=v1.34.0",
+        path="renovate.json",
+        # Derived: the range moves with the cluster version target. 1.34
+        # renders the pinned chart's host Role without pods/resize, which it
+        # grants from 1.35, so the planted range is a defect while the target
+        # is 1.35 or later. Below that the gate would pass it, and the harness
+        # would report this control as failing open.
+        anchor=r'"allowedVersions": "/\^v\d+\\\\\.\d+\\\\\./"',
+        rewrite=lambda m: '"allowedVersions": "/^v1\\\\.34\\\\./"',
         catches="the vcluster chart rendered for a Kubernetes other than the cluster version target. "
         "Its host Role differs by minor, so a render at helm's own default could hold the vcluster "
         "tier's sync identity to grants the cluster's chart never asks for, or miss ones it does",
