@@ -351,8 +351,9 @@ func (r *PlatformReconciler) ensureNetworkPolicy(ctx context.Context, p *platfor
 //     pod SEND to its own Envoy, but a deny-all ingress on the Envoy refuses the
 //     delivery, and the failure surfaces as model calls timing out against a
 //     Gateway that reports healthy.
-//   - The metrics scrapers TenantMetricsScrapers names, on any port, since a tenant's
-//     metrics port is its own chart's business. A metrics scrape is ingress;
+//   - The metrics scrapers TenantMetricsScrapers names, on the ports each lists
+//     or, listing none, on any port, since a tenant's metrics port is its own
+//     chart's business. A metrics scrape is ingress;
 //     without it the tenant's own series stop arriving, which reads as a quiet
 //     workload rather than as a blocked one. The list is a chart value, not the
 //     collector's namespace: the collector that receives OTLP is not always
@@ -383,11 +384,8 @@ func (r *PlatformReconciler) ensureTenantIngressPolicy(ctx context.Context, p *p
 			{Protocol: &tcp, Port: &gatewayPort},
 		},
 	}}
-	// Metrics scrapes, from the pods TenantMetricsScrapers names. No scrapers, no
-	// rule: a rule with no source admits every source.
-	if peers := scraperPeers(r.TenantMetricsScrapers); len(peers) > 0 {
-		ingress = append(ingress, networkingv1.NetworkPolicyIngressRule{From: peers})
-	}
+	// Metrics scrapes, from the pods TenantMetricsScrapers names.
+	ingress = append(ingress, scraperRules(r.TenantMetricsScrapers)...)
 	_, err := controllerutil.CreateOrUpdate(ctx, r.Client, np, func() error {
 		np.Labels = r.labelsForPlatform(p)
 		np.Spec = networkingv1.NetworkPolicySpec{
