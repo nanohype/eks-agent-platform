@@ -65,6 +65,10 @@ func (s singleKeySSM) GetParameter(context.Context, *ssm.GetParameterInput, ...f
 	panic("GetParameter is not on the startup path")
 }
 
+func (s singleKeySSM) GetParameters(context.Context, *ssm.GetParametersInput, ...func(*ssm.Options)) (*ssm.GetParametersOutput, error) {
+	panic("GetParameters is not on the startup path")
+}
+
 func (s singleKeySSM) GetParametersByPath(_ context.Context, in *ssm.GetParametersByPathInput, _ ...func(*ssm.Options)) (*ssm.GetParametersByPathOutput, error) {
 	prefix := aws.ToString(in.Path)
 	out := &ssm.GetParametersByPathOutput{}

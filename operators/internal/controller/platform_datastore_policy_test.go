@@ -612,6 +612,10 @@ func (s *stubSSM) GetParametersByPath(context.Context, *ssm.GetParametersByPathI
 	panic("GetParametersByPath not used by the master-secret lookup")
 }
 
+func (s *stubSSM) GetParameters(context.Context, *ssm.GetParametersInput, ...func(*ssm.Options)) (*ssm.GetParametersOutput, error) {
+	panic("GetParameters not used by the master-secret lookup")
+}
+
 // TestResolveRelationalSecretARNs covers every way the lookup can land. The
 // distinction that matters throughout: "resolved" is the only state that yields a
 // grant, and every other state — absent, blank, no client, no cluster name — must

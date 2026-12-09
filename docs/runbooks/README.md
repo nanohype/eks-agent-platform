@@ -27,6 +27,7 @@ The catalog routes on severity alone: a `page` or a `ticket`. A rule marked plan
 | [iam-compromise.md](./iam-compromise.md)                     | Suspected operator-role compromise; revoke and audit.                                                                                               |
 | [cluster-failover.md](./cluster-failover.md)                 | Primary EKS cluster unreachable; promote standby.                                                                                                   |
 | [cross-region-fallback.md](./cross-region-fallback.md)       | A Bedrock region degrades or quotas exhaust.                                                                                                        |
+| [baseline-guardrail.md](./baseline-guardrail.md)             | A new version of the environment's guardrail has not reached the gateways, or `agents_baseline_guardrail_unreadable_total` rises.                   |
 | [deploy-end-to-end.md](./deploy-end-to-end.md)               | Stand up the platform from scratch (local kx or real EKS); or tear it down.                                                                         |
 | [import-open-weight-model.md](./import-open-weight-model.md) | Bring an open-weight model onto the platform via Bedrock Custom Model Import and route a tenant to it.                                              |
 
