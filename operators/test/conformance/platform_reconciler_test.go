@@ -8,6 +8,7 @@ package conformance
 
 import (
 	"context"
+	"reflect"
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
@@ -15,6 +16,8 @@ import (
 	rbacv1 "k8s.io/api/rbac/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 
@@ -208,6 +211,24 @@ func TestPlatformReconciler_WritesTheSyncIdentity(t *testing.T) {
 	}
 	if rb.RoleRef.Kind != "ClusterRole" || rb.RoleRef.Name != "eks-agent-platform-tenant-sync" {
 		t.Errorf("the sync RoleBinding binds %+v, want ClusterRole eks-agent-platform-tenant-sync", rb.RoleRef)
+	}
+
+	// The project names that ServiceAccount under Argo CD's own schema, which
+	// prunes a field it does not define, so a misnamed field reads back empty.
+	ap := &unstructured.Unstructured{}
+	ap.SetGroupVersionKind(schema.GroupVersionKind{Group: "argoproj.io", Version: "v1alpha1", Kind: "AppProject"})
+	if err := k8sClient.Get(ctx, types.NamespacedName{Name: p.Name, Namespace: "argocd"}, ap); err != nil {
+		t.Fatalf("the Platform's AppProject was not written: %v", err)
+	}
+	got, _, err := unstructured.NestedSlice(ap.Object, "spec", "destinationServiceAccounts")
+	if err != nil {
+		t.Fatalf("read the AppProject's destinationServiceAccounts: %v", err)
+	}
+	want := []interface{}{map[string]interface{}{
+		"server": "https://kubernetes.default.svc", "namespace": tenantNS, "defaultServiceAccount": "argocd-sync",
+	}}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("the AppProject's destinationServiceAccounts read back as %v, want %v", got, want)
 	}
 }
 

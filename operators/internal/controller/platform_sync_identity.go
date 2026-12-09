@@ -31,8 +31,10 @@ import (
 // a project's destinationServiceAccounts while the switch is off, and once it is
 // on, by default, fails a sync that matches none, so rendering them only after
 // seeing the switch would strand every tenant until its next reconcile. The
-// switch is turned on once every Platform has reconciled under an operator that
-// renders them (docs/runbooks/deploy-end-to-end.md).
+// switch covers every Application in the cluster, so it is turned on once every
+// Platform has reconciled under an operator that renders them and every other
+// project an Application syncs through names its own
+// (docs/runbooks/deploy-end-to-end.md).
 const (
 	// tenantSyncServiceAccount is the sync identity's ServiceAccount: in the
 	// tenant namespace on the host, and in kube-system inside a vcluster.
@@ -47,7 +49,9 @@ const (
 	// tenantSyncVClusterClusterRole is tenantSyncClusterRole and the vcluster
 	// chart's host Role, for a vcluster-tier Platform. The Platform's vcluster
 	// Application syncs through the same project into the host namespace, and
-	// Kubernetes refuses a Role that grants more than its writer holds.
+	// Kubernetes refuses a Role that grants more than its writer holds. So on
+	// that tier any Application aimed at the host namespace holds the syncer's
+	// grants too, exec on pods among them.
 	tenantSyncVClusterClusterRole = "eks-agent-platform-tenant-sync-vcluster"
 
 	// vclusterSyncBindingName binds the sync ServiceAccount inside a vcluster.
@@ -86,8 +90,10 @@ func tenantDestinationServiceAccounts(p *platformv1alpha1.Platform, vcluster boo
 }
 
 // ensureTenantSyncIdentity writes the Platform's sync ServiceAccount and binds it
-// to its tier's ClusterRole in the tenant namespace. A RoleBinding's roleRef
-// cannot change, so a Platform moving between tiers has its binding replaced.
+// to its tier's ClusterRole in the tenant namespace. The binding is read past the
+// manager's cache (directReads), so the operator holds no informer over every
+// RoleBinding in the cluster, and a binding ensureSyncBinding has just deleted is
+// never read back from it.
 func (r *PlatformReconciler) ensureTenantSyncIdentity(ctx context.Context, p *platformv1alpha1.Platform) error {
 	ns := PlatformNamespace(p)
 	sa := &corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: tenantSyncServiceAccount, Namespace: ns}}
@@ -98,25 +104,18 @@ func (r *PlatformReconciler) ensureTenantSyncIdentity(ctx context.Context, p *pl
 		return fmt.Errorf("ensure sync ServiceAccount: %w", err)
 	}
 
-	role := tenantSyncClusterRoleFor(p)
-	key := client.ObjectKey{Namespace: ns, Name: tenantSyncServiceAccount}
-	existing := &rbacv1.RoleBinding{}
-	switch err := r.Get(ctx, key, existing); {
-	case apierrors.IsNotFound(err):
-	case err != nil:
-		return fmt.Errorf("get sync RoleBinding: %w", err)
-	case existing.RoleRef.Name != role:
-		if err := r.Delete(ctx, existing); client.IgnoreNotFound(err) != nil {
-			return fmt.Errorf("replace sync RoleBinding bound to %s: %w", existing.RoleRef.Name, err)
-		}
-	}
-	rb := &rbacv1.RoleBinding{ObjectMeta: metav1.ObjectMeta{Name: tenantSyncServiceAccount, Namespace: ns}}
-	if _, err := controllerutil.CreateOrUpdate(ctx, r.Client, rb, func() error {
-		rb.Labels = r.labelsForPlatform(p)
-		rb.RoleRef = rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: role}
-		rb.Subjects = []rbacv1.Subject{{Kind: rbacv1.ServiceAccountKind, Name: tenantSyncServiceAccount, Namespace: ns}}
-		return nil
-	}); err != nil {
+	ref := rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: tenantSyncClusterRoleFor(p)}
+	if err := ensureSyncBinding(ctx, r.directReads(),
+		func() *rbacv1.RoleBinding {
+			return &rbacv1.RoleBinding{ObjectMeta: metav1.ObjectMeta{Name: tenantSyncServiceAccount, Namespace: ns}}
+		},
+		func(b *rbacv1.RoleBinding) *rbacv1.RoleRef { return &b.RoleRef },
+		ref,
+		func(b *rbacv1.RoleBinding) {
+			b.Labels = r.labelsForPlatform(p)
+			b.Subjects = []rbacv1.Subject{{Kind: rbacv1.ServiceAccountKind, Name: tenantSyncServiceAccount, Namespace: ns}}
+		},
+	); err != nil {
 		return fmt.Errorf("ensure sync RoleBinding: %w", err)
 	}
 	return nil
@@ -124,10 +123,10 @@ func (r *PlatformReconciler) ensureTenantSyncIdentity(ctx context.Context, p *pl
 
 // ensureVClusterSyncIdentity writes, inside the virtual cluster, the identity
 // Argo CD syncs the tenant's Applications into it as: a ServiceAccount in
-// kube-system bound to cluster-admin. That is what a sync into the vcluster holds
-// today, through the vcluster's own kubeconfig: the tier gives the tenant an API
-// server of its own, and what impersonation narrows is the host. Writes go
-// through the vcluster client, never the host client.
+// kube-system bound to cluster-admin, the rights the vcluster's own kubeconfig
+// gives Argo CD there. The tier gives the tenant an API server of its own, and
+// what impersonation narrows is the host. Writes go through the vcluster client,
+// which reads the vcluster's API server directly, never the host client.
 func (r *PlatformReconciler) ensureVClusterSyncIdentity(ctx context.Context, vc client.Client, p *platformv1alpha1.Platform) error {
 	sa := &corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: tenantSyncServiceAccount, Namespace: metav1.NamespaceSystem}}
 	if _, err := controllerutil.CreateOrUpdate(ctx, vc, sa, func() error {
@@ -136,14 +135,75 @@ func (r *PlatformReconciler) ensureVClusterSyncIdentity(ctx context.Context, vc 
 	}); err != nil {
 		return fmt.Errorf("ensure vcluster-internal sync ServiceAccount: %w", err)
 	}
-	crb := &rbacv1.ClusterRoleBinding{ObjectMeta: metav1.ObjectMeta{Name: vclusterSyncBindingName}}
-	if _, err := controllerutil.CreateOrUpdate(ctx, vc, crb, func() error {
-		crb.Labels = r.labelsForPlatform(p)
-		crb.RoleRef = rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: "cluster-admin"}
-		crb.Subjects = []rbacv1.Subject{{Kind: rbacv1.ServiceAccountKind, Name: tenantSyncServiceAccount, Namespace: metav1.NamespaceSystem}}
-		return nil
-	}); err != nil {
+	ref := rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: "cluster-admin"}
+	if err := ensureSyncBinding(ctx, vc,
+		func() *rbacv1.ClusterRoleBinding {
+			return &rbacv1.ClusterRoleBinding{ObjectMeta: metav1.ObjectMeta{Name: vclusterSyncBindingName}}
+		},
+		func(b *rbacv1.ClusterRoleBinding) *rbacv1.RoleRef { return &b.RoleRef },
+		ref,
+		func(b *rbacv1.ClusterRoleBinding) {
+			b.Labels = r.labelsForPlatform(p)
+			b.Subjects = []rbacv1.Subject{{Kind: rbacv1.ServiceAccountKind, Name: tenantSyncServiceAccount, Namespace: metav1.NamespaceSystem}}
+		},
+	); err != nil {
 		return fmt.Errorf("ensure vcluster-internal sync ClusterRoleBinding: %w", err)
 	}
 	return nil
+}
+
+// ensureSyncBinding writes the binding newBinding names, bound to ref and filled
+// by fill. A binding's roleRef cannot change once written, and the tenant's own
+// syncs can rewrite the bindings in its namespace and in its vcluster, so a live
+// binding under that name bound to any other role, whoever wrote it, is deleted
+// and written again. Without that, one rewrite would fail this step on every
+// pass, and every reconcile step after it. The replaced binding loses its
+// finalizers first, so its delete completes before the write. c must read past
+// any cache, or the write could find the deleted binding still there.
+func ensureSyncBinding[B client.Object](ctx context.Context, c client.Client, newBinding func() B, roleRef func(B) *rbacv1.RoleRef, ref rbacv1.RoleRef, fill func(B)) error {
+	live := newBinding()
+	switch err := c.Get(ctx, client.ObjectKeyFromObject(live), live); {
+	case apierrors.IsNotFound(err):
+	case err != nil:
+		return fmt.Errorf("read it: %w", err)
+	case *roleRef(live) != ref:
+		bound := *roleRef(live)
+		if len(live.GetFinalizers()) > 0 {
+			live.SetFinalizers(nil)
+			if err := c.Update(ctx, live); client.IgnoreNotFound(err) != nil {
+				return fmt.Errorf("clear the finalizers of the one bound to %s %s: %w", bound.Kind, bound.Name, err)
+			}
+		}
+		if err := c.Delete(ctx, live); client.IgnoreNotFound(err) != nil {
+			return fmt.Errorf("delete the one bound to %s %s: %w", bound.Kind, bound.Name, err)
+		}
+	}
+	want := newBinding()
+	_, err := controllerutil.CreateOrUpdate(ctx, c, want, func() error {
+		*roleRef(want) = ref
+		fill(want)
+		return nil
+	})
+	return err
+}
+
+// directReads is Client with its Get read through APIReader, past the manager's
+// cache. With no APIReader set, as in unit tests that build the reconciler
+// directly, it is Client.
+func (r *PlatformReconciler) directReads() client.Client {
+	if r.APIReader == nil {
+		return r.Client
+	}
+	return directGets{Client: r.Client, reader: r.APIReader}
+}
+
+// directGets is a client whose Get reads through reader. Every other call,
+// writes included, goes through the embedded client.
+type directGets struct {
+	client.Client
+	reader client.Reader
+}
+
+func (d directGets) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	return d.reader.Get(ctx, key, obj, opts...)
 }

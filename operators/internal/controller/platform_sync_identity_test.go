@@ -144,80 +144,161 @@ func TestEveryPlatformProjectNamesASyncServiceAccount(t *testing.T) {
 	}
 }
 
-// TestTenantSyncIdentityBindsItsTiersRole: the sync ServiceAccount is bound to
-// what its tier's Applications may write, and a Platform moving between tiers
-// has its binding replaced, since a RoleBinding's roleRef cannot change.
-func TestTenantSyncIdentityBindsItsTiersRole(t *testing.T) {
+// TestTenantSyncIdentityRepairsItsBinding: the sync ServiceAccount is bound to
+// what its tier's Applications may write. A binding under the operator's name
+// bound to anything else, a namespaced Role sharing the ClusterRole's name
+// among them, is deleted and written again, finalizers and all, since a
+// RoleBinding's roleRef cannot change and the tenant's own syncs can rewrite
+// it; one already bound right is kept.
+func TestTenantSyncIdentityRepairsItsBinding(t *testing.T) {
 	ctx := context.Background()
 	s := syncIdentityScheme(t)
-	deletes := 0
-	cl := fake.NewClientBuilder().WithScheme(s).WithInterceptorFuncs(interceptor.Funcs{
-		Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
-			if _, ok := obj.(*rbacv1.RoleBinding); ok {
-				deletes++
-			}
-			return c.Delete(ctx, obj, opts...)
-		},
-	}).Build()
-	r := &PlatformReconciler{Client: cl, Scheme: s}
-	p := syncIdentityPlatform("namespace")
-
-	for _, step := range []struct {
+	ns := PlatformNamespace(syncIdentityPlatform(""))
+	subject := rbacv1.Subject{Kind: rbacv1.ServiceAccountKind, Name: tenantSyncServiceAccount, Namespace: ns}
+	live := func(ref rbacv1.RoleRef, finalizers ...string) client.Object {
+		return &rbacv1.RoleBinding{
+			ObjectMeta: metav1.ObjectMeta{Name: tenantSyncServiceAccount, Namespace: ns, Finalizers: finalizers},
+			RoleRef:    ref,
+			Subjects:   []rbacv1.Subject{{Kind: rbacv1.ServiceAccountKind, Name: "default", Namespace: ns}},
+		}
+	}
+	clusterRole := func(name string) rbacv1.RoleRef {
+		return rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: name}
+	}
+	for _, tc := range []struct {
+		name        string
 		isolation   string
+		live        []client.Object
 		wantRole    string
 		wantDeletes int
 	}{
-		{"namespace", tenantSyncClusterRole, 0},
-		{"namespace", tenantSyncClusterRole, 0},
-		{isolationVCluster, tenantSyncVClusterClusterRole, 1},
-		{"namespace", tenantSyncClusterRole, 2},
+		{name: "none yet, namespace tier", isolation: "namespace", wantRole: tenantSyncClusterRole},
+		{name: "none yet, vcluster tier", isolation: isolationVCluster, wantRole: tenantSyncVClusterClusterRole},
+		{name: "bound right, wrong subjects", isolation: "namespace", live: []client.Object{live(clusterRole(tenantSyncClusterRole))},
+			wantRole: tenantSyncClusterRole},
+		{name: "bound to the other tier's role", isolation: "namespace", live: []client.Object{live(clusterRole(tenantSyncVClusterClusterRole))},
+			wantRole: tenantSyncClusterRole, wantDeletes: 1},
+		{name: "bound to a namespaced Role of the same name", isolation: "namespace",
+			live:     []client.Object{live(rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "Role", Name: tenantSyncClusterRole})},
+			wantRole: tenantSyncClusterRole, wantDeletes: 1},
+		{name: "bound elsewhere and held by a finalizer", isolation: isolationVCluster,
+			live:     []client.Object{live(clusterRole("admin"), "tenant.example/hold")},
+			wantRole: tenantSyncVClusterClusterRole, wantDeletes: 1},
 	} {
-		p.Spec.Isolation = step.isolation
-		if err := r.ensureTenantSyncIdentity(ctx, p); err != nil {
-			t.Fatalf("%s: ensureTenantSyncIdentity: %v", step.isolation, err)
-		}
-		rb := &rbacv1.RoleBinding{}
-		if err := cl.Get(ctx, client.ObjectKey{Namespace: PlatformNamespace(p), Name: tenantSyncServiceAccount}, rb); err != nil {
-			t.Fatalf("%s: get sync RoleBinding: %v", step.isolation, err)
-		}
-		wantRef := rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: step.wantRole}
-		if rb.RoleRef != wantRef {
-			t.Errorf("%s: the sync RoleBinding binds %+v, want %+v", step.isolation, rb.RoleRef, wantRef)
-		}
-		wantSubject := rbacv1.Subject{Kind: rbacv1.ServiceAccountKind, Name: tenantSyncServiceAccount, Namespace: PlatformNamespace(p)}
-		if len(rb.Subjects) != 1 || rb.Subjects[0] != wantSubject {
-			t.Errorf("%s: the sync RoleBinding's subjects are %+v, want the sync ServiceAccount alone", step.isolation, rb.Subjects)
-		}
-		if deletes != step.wantDeletes {
-			t.Errorf("%s: %d RoleBinding deletes so far, want %d: a changed tier replaces the binding, an unchanged one keeps it", step.isolation, deletes, step.wantDeletes)
-		}
+		t.Run(tc.name, func(t *testing.T) {
+			deletes := 0
+			cl := fake.NewClientBuilder().WithScheme(s).WithObjects(tc.live...).WithInterceptorFuncs(interceptor.Funcs{
+				Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+					if _, ok := obj.(*rbacv1.RoleBinding); ok {
+						deletes++
+					}
+					return c.Delete(ctx, obj, opts...)
+				},
+			}).Build()
+			r := &PlatformReconciler{Client: cl, Scheme: s}
+			p := syncIdentityPlatform(tc.isolation)
+			for range 2 {
+				if err := r.ensureTenantSyncIdentity(ctx, p); err != nil {
+					t.Fatalf("ensureTenantSyncIdentity: %v", err)
+				}
+			}
+			rb := &rbacv1.RoleBinding{}
+			if err := cl.Get(ctx, client.ObjectKey{Namespace: ns, Name: tenantSyncServiceAccount}, rb); err != nil {
+				t.Fatalf("get sync RoleBinding: %v", err)
+			}
+			if want := clusterRole(tc.wantRole); rb.RoleRef != want {
+				t.Errorf("the sync RoleBinding binds %+v, want %+v", rb.RoleRef, want)
+			}
+			if len(rb.Subjects) != 1 || rb.Subjects[0] != subject {
+				t.Errorf("the sync RoleBinding's subjects are %+v, want the sync ServiceAccount alone", rb.Subjects)
+			}
+			if len(rb.Finalizers) != 0 || rb.DeletionTimestamp != nil {
+				t.Errorf("the sync RoleBinding is held for deletion (finalizers %v, deleted %v), want a live binding", rb.Finalizers, rb.DeletionTimestamp)
+			}
+			if deletes != tc.wantDeletes {
+				t.Errorf("%d RoleBinding deletes over two passes, want %d: a binding bound elsewhere is replaced once, and one bound right is kept", deletes, tc.wantDeletes)
+			}
+		})
+	}
+}
+
+// TestTenantSyncIdentityReadsItsBindingPastTheCache: the binding is read
+// through APIReader, so a replacement's write never finds the binding it has
+// just deleted in a cache that has not caught up. The cached client here goes
+// on serving the deleted binding.
+func TestTenantSyncIdentityReadsItsBindingPastTheCache(t *testing.T) {
+	ctx := context.Background()
+	s := syncIdentityScheme(t)
+	ns := PlatformNamespace(syncIdentityPlatform(""))
+	stale := &rbacv1.RoleBinding{
+		ObjectMeta: metav1.ObjectMeta{Name: tenantSyncServiceAccount, Namespace: ns},
+		RoleRef:    rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "Role", Name: tenantSyncClusterRole},
+	}
+	api := fake.NewClientBuilder().WithScheme(s).WithObjects(stale.DeepCopy()).Build()
+	cached := interceptor.NewClient(api, interceptor.Funcs{
+		Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if rb, ok := obj.(*rbacv1.RoleBinding); ok {
+				stale.DeepCopyInto(rb)
+				return nil
+			}
+			return c.Get(ctx, key, obj, opts...)
+		},
+	})
+	r := &PlatformReconciler{Client: cached, APIReader: api, Scheme: s}
+	if err := r.ensureTenantSyncIdentity(ctx, syncIdentityPlatform("namespace")); err != nil {
+		t.Fatalf("ensureTenantSyncIdentity: %v", err)
+	}
+	rb := &rbacv1.RoleBinding{}
+	if err := api.Get(ctx, client.ObjectKey{Namespace: ns, Name: tenantSyncServiceAccount}, rb); err != nil {
+		t.Fatalf("get sync RoleBinding: %v", err)
+	}
+	if want := (rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: tenantSyncClusterRole}); rb.RoleRef != want {
+		t.Errorf("the sync RoleBinding binds %+v, want %+v", rb.RoleRef, want)
 	}
 }
 
 // TestVClusterSyncIdentityHoldsTheVClustersAdmin: inside a vcluster, the sync
-// ServiceAccount is bound to cluster-admin, what a sync into the vcluster holds
-// through its kubeconfig today, so impersonation narrows nothing there.
+// ServiceAccount is bound to cluster-admin, the rights the vcluster's kubeconfig
+// gives Argo CD there, so impersonation narrows nothing inside it. A binding the
+// tenant, the vcluster's admin, rewrote is replaced.
 func TestVClusterSyncIdentityHoldsTheVClustersAdmin(t *testing.T) {
 	ctx := context.Background()
 	s := syncIdentityScheme(t)
-	vc := fake.NewClientBuilder().WithScheme(s).Build()
-	r := &PlatformReconciler{Scheme: s}
-	p := syncIdentityPlatform(isolationVCluster)
-	for range 2 {
-		if err := r.ensureVClusterSyncIdentity(ctx, vc, p); err != nil {
-			t.Fatalf("ensureVClusterSyncIdentity: %v", err)
-		}
+	rewritten := &rbacv1.ClusterRoleBinding{
+		ObjectMeta: metav1.ObjectMeta{Name: vclusterSyncBindingName, Finalizers: []string{"tenant.example/hold"}},
+		RoleRef:    rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: "view"},
 	}
-	crb := &rbacv1.ClusterRoleBinding{}
-	if err := vc.Get(ctx, client.ObjectKey{Name: vclusterSyncBindingName}, crb); err != nil {
-		t.Fatalf("get the vcluster's sync ClusterRoleBinding: %v", err)
-	}
-	if crb.RoleRef.Name != "cluster-admin" || crb.RoleRef.Kind != "ClusterRole" {
-		t.Errorf("the vcluster's sync binding refers to %+v, want ClusterRole cluster-admin", crb.RoleRef)
-	}
-	want := rbacv1.Subject{Kind: rbacv1.ServiceAccountKind, Name: tenantSyncServiceAccount, Namespace: metav1.NamespaceSystem}
-	if len(crb.Subjects) != 1 || crb.Subjects[0] != want {
-		t.Errorf("the vcluster's sync binding's subjects are %+v, want %+v alone", crb.Subjects, want)
+	for _, tc := range []struct {
+		name string
+		live []client.Object
+	}{
+		{name: "none yet"},
+		{name: "rewritten inside the vcluster to bind view", live: []client.Object{rewritten}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			vc := fake.NewClientBuilder().WithScheme(s).WithObjects(tc.live...).Build()
+			r := &PlatformReconciler{Scheme: s}
+			p := syncIdentityPlatform(isolationVCluster)
+			for range 2 {
+				if err := r.ensureVClusterSyncIdentity(ctx, vc, p); err != nil {
+					t.Fatalf("ensureVClusterSyncIdentity: %v", err)
+				}
+			}
+			crb := &rbacv1.ClusterRoleBinding{}
+			if err := vc.Get(ctx, client.ObjectKey{Name: vclusterSyncBindingName}, crb); err != nil {
+				t.Fatalf("get the vcluster's sync ClusterRoleBinding: %v", err)
+			}
+			if crb.RoleRef.Name != "cluster-admin" || crb.RoleRef.Kind != "ClusterRole" {
+				t.Errorf("the vcluster's sync binding refers to %+v, want ClusterRole cluster-admin", crb.RoleRef)
+			}
+			want := rbacv1.Subject{Kind: rbacv1.ServiceAccountKind, Name: tenantSyncServiceAccount, Namespace: metav1.NamespaceSystem}
+			if len(crb.Subjects) != 1 || crb.Subjects[0] != want {
+				t.Errorf("the vcluster's sync binding's subjects are %+v, want %+v alone", crb.Subjects, want)
+			}
+			if len(crb.Finalizers) != 0 || crb.DeletionTimestamp != nil {
+				t.Errorf("the vcluster's sync binding is held for deletion (finalizers %v), want a live binding", crb.Finalizers)
+			}
+		})
 	}
 }
 
@@ -232,6 +313,8 @@ func TestSyncIdentityReportsARefusedWrite(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{Name: tenantSyncServiceAccount, Namespace: PlatformNamespace(syncIdentityPlatform(""))},
 		RoleRef:    rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: tenantSyncClusterRole},
 	}
+	heldBinding := staleBinding.DeepCopy()
+	heldBinding.Finalizers = []string{"tenant.example/hold"}
 	for _, tc := range []struct {
 		name      string
 		isolation string
@@ -247,7 +330,7 @@ func TestSyncIdentityReportsARefusedWrite(t *testing.T) {
 				}
 				return c.Create(ctx, obj, opts...)
 			}}},
-		{name: "RoleBinding read", isolation: "namespace", want: "get sync RoleBinding", funcs: interceptor.Funcs{
+		{name: "RoleBinding read", isolation: "namespace", want: "ensure sync RoleBinding: read it", funcs: interceptor.Funcs{
 			Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
 				if _, ok := obj.(*rbacv1.RoleBinding); ok {
 					return refused
@@ -255,9 +338,17 @@ func TestSyncIdentityReportsARefusedWrite(t *testing.T) {
 				return c.Get(ctx, key, obj, opts...)
 			}}},
 		{name: "stale RoleBinding delete", isolation: isolationVCluster, objects: []client.Object{staleBinding},
-			want: "replace sync RoleBinding bound to " + tenantSyncClusterRole, funcs: interceptor.Funcs{
+			want: "delete the one bound to ClusterRole " + tenantSyncClusterRole, funcs: interceptor.Funcs{
 				Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
 					return refused
+				}}},
+		{name: "held binding's finalizers", isolation: isolationVCluster, objects: []client.Object{heldBinding},
+			want: "clear the finalizers of the one bound to ClusterRole " + tenantSyncClusterRole, funcs: interceptor.Funcs{
+				Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+					if _, ok := obj.(*rbacv1.RoleBinding); ok {
+						return refused
+					}
+					return c.Update(ctx, obj, opts...)
 				}}},
 		{name: "RoleBinding create", isolation: "namespace", want: "ensure sync RoleBinding", funcs: interceptor.Funcs{
 			Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {

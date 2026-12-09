@@ -46,6 +46,9 @@ WHAT IT DOES
        carries must be in the operator chart's
        eks-agent-platform-tenant-sync-vcluster, as its aggregation selects it,
        and the ClusterRoles the operator binds must be the ones the chart ships.
+       The direction back holds too: what the vcluster tier adds beyond the
+       namespace tier's eks-agent-platform-tenant-sync must be grants of the
+       rendered Role, so the tier holds no more than its syncer needs.
 
 Refresh the inventory with --write after reviewing the diff.
 """
@@ -151,10 +154,12 @@ def grants(rules: list[dict]) -> set[tuple[str, str, str]]:
             for v in rule.get("verbs", [])}
 
 
-def sync_identity_grants() -> tuple[set[tuple[str, str, str]], list[str]]:
+def sync_identity_grants() -> tuple[set[tuple[str, str, str]], set[tuple[str, str, str]], list[str]]:
     """The grants the vcluster tier's sync identity holds, as the operator chart
     ships them: every ClusterRole its aggregated ClusterRole selects. Also returns
-    the ClusterRole names the operator binds that the chart does not ship."""
+    the grants of the ClusterRoles it selects that the namespace tier's does not,
+    which is what the vcluster tier adds, and the ClusterRole names the operator
+    binds that the chart does not ship."""
     proc = subprocess.run(
         ["helm", "template", "eks-agent-platform", str(OPERATOR_CHART), "-s", SYNC_TEMPLATE],
         capture_output=True, text=True,
@@ -165,14 +170,22 @@ def sync_identity_grants() -> tuple[set[tuple[str, str, str]], list[str]]:
              if isinstance(d, dict) and d.get("kind") == "ClusterRole"}
     bound = [go_constant("tenantSyncClusterRole"), go_constant("tenantSyncVClusterClusterRole")]
     unshipped = [n for n in bound if n not in roles]
-    selectors = [s.get("matchLabels", {}) for s in
-                 (roles.get(bound[1], {}).get("aggregationRule") or {}).get("clusterRoleSelectors", [])]
+
+    def selected(name: str) -> list[str]:
+        selectors = [s.get("matchLabels", {}) for s in
+                     (roles.get(name, {}).get("aggregationRule") or {}).get("clusterRoleSelectors", [])]
+        return [other for other, role in roles.items()
+                if any(sel and all((role["metadata"].get("labels") or {}).get(k) == v for k, v in sel.items())
+                       for sel in selectors)]
+
+    namespace_tier = set(selected(bound[0]))
     held: set[tuple[str, str, str]] = set()
-    for role in roles.values():
-        labels = role["metadata"].get("labels") or {}
-        if any(sel and all(labels.get(k) == v for k, v in sel.items()) for sel in selectors):
-            held |= grants(role.get("rules"))
-    return held, unshipped
+    added: set[tuple[str, str, str]] = set()
+    for name in selected(bound[1]):
+        held |= grants(roles[name].get("rules"))
+        if name not in namespace_tier:
+            added |= grants(roles[name].get("rules"))
+    return held, added, unshipped
 
 
 def main() -> int:
@@ -198,11 +211,12 @@ def main() -> int:
     print(f"  ok    chart {version} accepts the operator's values "
           f"({len(rendered)} objects)")
 
-    held, unshipped = sync_identity_grants()
+    held, added, unshipped = sync_identity_grants()
     host_roles = [d for d in docs if d["kind"] == "Role"]
     needed = set().union(*(grants(d.get("rules")) for d in host_roles)) if host_roles else set()
     missing = sorted(needed - held)
-    sync_failed = bool(unshipped or missing or not host_roles)
+    extra = sorted(added - needed)
+    sync_failed = bool(unshipped or missing or extra or not host_roles)
     if not host_roles:
         print("  FAIL  the render carries no host Role, so the sync identity's "
               "grants cannot be held to it")
@@ -218,9 +232,16 @@ def main() -> int:
               "Role, and the vcluster")
         print(f"        never installs. Add them to {SYNC_TEMPLATE}'s vcluster-syncer "
               "ClusterRole.")
+    if extra:
+        print("  FAIL  the vcluster tier adds grants the chart's host Role does not carry:")
+        for group, resource, verb in extra:
+            print(f"          {group or 'core'} {resource} {verb}")
+        print("        Every Application aimed at the host namespace on that tier holds them. "
+              "Remove them from")
+        print(f"        {SYNC_TEMPLATE}'s vcluster-syncer ClusterRole.")
     if not sync_failed:
         print(f"  ok    the vcluster tier's sync identity holds all {len(needed)} "
-              "grants of the chart's host Role")
+              "grants of the chart's host Role, and adds none beyond them")
 
     if args.write:
         # Preserve the review record; only the object list is regenerated.

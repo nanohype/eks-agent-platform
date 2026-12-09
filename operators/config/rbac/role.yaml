@@ -265,7 +265,6 @@ rules:
   resources:
   - clusterrolebindings
   - clusterroles
-  - rolebindings
   verbs:
   - create
   - delete
@@ -283,6 +282,15 @@ rules:
   - clusterroles
   verbs:
   - bind
+- apiGroups:
+  - rbac.authorization.k8s.io
+  resources:
+  - rolebindings
+  verbs:
+  - create
+  - delete
+  - get
+  - update
 - apiGroups:
   - resource.k8s.io
   resources:

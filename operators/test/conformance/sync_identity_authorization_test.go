@@ -1,0 +1,274 @@
+/*
+Copyright 2026 stxkxs.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+*/
+
+package conformance
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"io"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"text/template"
+
+	corev1 "k8s.io/api/core/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/types"
+	utilyaml "k8s.io/apimachinery/pkg/util/yaml"
+	"k8s.io/client-go/rest"
+	"k8s.io/utils/ptr"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	platformv1alpha1 "github.com/nanohype/eks-agent-platform/operators/api/platform/v1alpha1"
+	"github.com/nanohype/eks-agent-platform/operators/internal/controller"
+)
+
+// The rest of the suite reconciles as envtest's admin, whom no RBAC check
+// refuses, so nothing there shows that the operator can write the sync identity
+// with the rights it ships with, or that the identity is held to its grants.
+// Here the operator runs as a ServiceAccount holding only the ClusterRole its
+// kubebuilder markers generate (config/rbac/role.yaml), and a tenant's syncs as
+// the ServiceAccount the operator writes, holding the chart's tenant-sync grants.
+
+// decodeClusterRoles reads every ClusterRole in a YAML stream.
+func decodeClusterRoles(t *testing.T, r io.Reader) []rbacv1.ClusterRole {
+	t.Helper()
+	dec := utilyaml.NewYAMLOrJSONDecoder(r, 4096)
+	var roles []rbacv1.ClusterRole
+	for {
+		var role rbacv1.ClusterRole
+		if err := dec.Decode(&role); err != nil {
+			if errors.Is(err, io.EOF) {
+				return roles
+			}
+			t.Fatalf("decode a ClusterRole: %v", err)
+		}
+		if role.Name != "" {
+			roles = append(roles, role)
+		}
+	}
+}
+
+// tenantSyncRoles renders the operator chart's tenant-sync ClusterRoles. The
+// template calls two Helm functions, both for labels, so it renders with
+// text/template once they are stubbed. envtest runs no kube-controller-manager,
+// so each aggregated role is given the rules aggregation would give it: those of
+// every role its selectors match.
+func tenantSyncRoles(t *testing.T) []rbacv1.ClusterRole {
+	t.Helper()
+	src, err := os.ReadFile(filepath.Join("..", "..", "..", "charts", "operator", "templates", "tenant-sync-rbac.yaml"))
+	if err != nil {
+		t.Fatalf("read the chart's tenant-sync template: %v", err)
+	}
+	tmpl, err := template.New("tenant-sync-rbac.yaml").Funcs(template.FuncMap{
+		"include": func(string, any) string { return "" },
+		"nindent": func(int, string) string { return "" },
+	}).Parse(string(src))
+	if err != nil {
+		t.Fatalf("parse the chart's tenant-sync template: %v", err)
+	}
+	var out bytes.Buffer
+	if err := tmpl.Execute(&out, nil); err != nil {
+		t.Fatalf("render the chart's tenant-sync template: %v", err)
+	}
+	roles := decodeClusterRoles(t, &out)
+	for i := range roles {
+		if roles[i].AggregationRule == nil {
+			continue
+		}
+		for _, sel := range roles[i].AggregationRule.ClusterRoleSelectors {
+			selector, err := metav1.LabelSelectorAsSelector(&sel)
+			if err != nil {
+				t.Fatalf("%s's selector: %v", roles[i].Name, err)
+			}
+			for _, other := range roles {
+				if other.AggregationRule == nil && selector.Matches(labels.Set(other.Labels)) {
+					roles[i].Rules = append(roles[i].Rules, other.Rules...)
+				}
+			}
+		}
+	}
+	return roles
+}
+
+// generatedOperatorRules is the ClusterRole controller-gen generates from the
+// operator's kubebuilder markers.
+func generatedOperatorRules(t *testing.T) []rbacv1.PolicyRule {
+	t.Helper()
+	f, err := os.Open(filepath.Join("..", "..", "config", "rbac", "role.yaml"))
+	if err != nil {
+		t.Fatalf("open the generated operator role: %v", err)
+	}
+	defer func() { _ = f.Close() }()
+	roles := decodeClusterRoles(t, f)
+	if len(roles) != 1 {
+		t.Fatalf("config/rbac/role.yaml holds %d ClusterRoles, want the one controller-gen writes", len(roles))
+	}
+	return roles[0].Rules
+}
+
+// boundServiceAccount writes a ServiceAccount in the suite's namespace, bound
+// cluster-wide to a ClusterRole holding rules, and returns its user name.
+func boundServiceAccount(ctx context.Context, t *testing.T, name string, rules []rbacv1.PolicyRule) string {
+	t.Helper()
+	mustCreate(ctx, t, &corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: testNs}})
+	mustCreate(ctx, t, &rbacv1.ClusterRole{ObjectMeta: metav1.ObjectMeta{Name: name}, Rules: rules})
+	mustCreate(ctx, t, &rbacv1.ClusterRoleBinding{
+		ObjectMeta: metav1.ObjectMeta{Name: name},
+		RoleRef:    rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: name},
+		Subjects:   []rbacv1.Subject{{Kind: rbacv1.ServiceAccountKind, Name: name, Namespace: testNs}},
+	})
+	return "system:serviceaccount:" + testNs + ":" + name
+}
+
+// actingAs is a client whose every request the API server authorizes as user.
+func actingAs(t *testing.T, user string) client.Client {
+	t.Helper()
+	c := rest.CopyConfig(cfg)
+	c.Impersonate = rest.ImpersonationConfig{UserName: user}
+	cl, err := client.New(c, client.Options{Scheme: scheme})
+	if err != nil {
+		t.Fatalf("client acting as %s: %v", user, err)
+	}
+	return cl
+}
+
+// authorizationPlatform writes a namespace-tier Platform and removes its tenant
+// namespace when the test ends.
+func authorizationPlatform(ctx context.Context, t *testing.T, suffix string) *platformv1alpha1.Platform {
+	t.Helper()
+	p := &platformv1alpha1.Platform{
+		ObjectMeta: metav1.ObjectMeta{Name: uniqueName(t, suffix), Namespace: testNs},
+		Spec: platformv1alpha1.PlatformSpec{
+			Persona: "eng", Tenant: "acme",
+			Budget:   platformv1alpha1.BudgetRef{Name: "x"},
+			Identity: platformv1alpha1.IdentitySpec{AllowedModelFamilies: []string{"anthropic"}},
+		},
+	}
+	mustCreate(ctx, t, p)
+	t.Cleanup(func() {
+		_ = k8sClient.Delete(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: controller.PlatformNamespace(p)}})
+	})
+	return p
+}
+
+// reconcileAs runs the Platform reconciler through c until it stops requeueing.
+func reconcileAs(ctx context.Context, c client.Client, p *platformv1alpha1.Platform) error {
+	r := &controller.PlatformReconciler{Client: c, Scheme: scheme, Concurrency: 1}
+	for range 5 {
+		res, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: p.Name, Namespace: p.Namespace}})
+		if err != nil {
+			return err
+		}
+		if res.RequeueAfter == 0 {
+			return nil
+		}
+	}
+	return errors.New("the reconcile did not converge in 5 attempts")
+}
+
+func TestSyncIdentity_UnderTheAPIServersAuthorization(t *testing.T) {
+	ctx := context.Background()
+	ensureNs(ctx, t)
+	for _, role := range tenantSyncRoles(t) {
+		if err := k8sClient.Create(ctx, role.DeepCopy()); err != nil && !apierrors.IsAlreadyExists(err) {
+			t.Fatalf("install ClusterRole %s: %v", role.Name, err)
+		}
+	}
+	operatorRules := generatedOperatorRules(t)
+
+	// The operator, holding only what its markers generate, reconciles a
+	// Platform: the RoleBinding it writes takes its bind on the tenant-sync role.
+	p := authorizationPlatform(ctx, t, "p")
+	tenantNS := controller.PlatformNamespace(p)
+	operator := actingAs(t, boundServiceAccount(ctx, t, uniqueName(t, "operator"), operatorRules))
+	if err := reconcileAs(ctx, operator, p); err != nil {
+		t.Fatalf("the operator, holding only the role its markers generate, could not reconcile the Platform: %v", err)
+	}
+	var rb rbacv1.RoleBinding
+	if err := k8sClient.Get(ctx, types.NamespacedName{Name: "argocd-sync", Namespace: tenantNS}, &rb); err != nil {
+		t.Fatalf("the sync RoleBinding was not written: %v", err)
+	}
+	if rb.RoleRef.Name != "eks-agent-platform-tenant-sync" {
+		t.Errorf("the sync RoleBinding binds %+v, want ClusterRole eks-agent-platform-tenant-sync", rb.RoleRef)
+	}
+
+	t.Run("without its bind on the role, the operator is refused the binding", func(t *testing.T) {
+		withoutBind := slices.DeleteFunc(slices.Clone(operatorRules), func(rule rbacv1.PolicyRule) bool {
+			return slices.Contains(rule.Verbs, "bind")
+		})
+		if len(withoutBind) != len(operatorRules)-1 {
+			t.Fatalf("the generated role carries %d rules granting bind, want the one", len(operatorRules)-len(withoutBind))
+		}
+		q := authorizationPlatform(ctx, t, "q")
+		err := reconcileAs(ctx, actingAs(t, boundServiceAccount(ctx, t, uniqueName(t, "nobind"), withoutBind)), q)
+		if !apierrors.IsForbidden(err) || !strings.Contains(err.Error(), "sync RoleBinding") {
+			t.Errorf("reconcile without bind: %v, want the sync RoleBinding refused as forbidden", err)
+		}
+	})
+
+	t.Run("the sync identity grants nothing past its own grants", func(t *testing.T) {
+		sync := actingAs(t, "system:serviceaccount:"+tenantNS+":argocd-sync")
+		refused := func(what string, err error) {
+			t.Helper()
+			if !apierrors.IsForbidden(err) {
+				t.Errorf("%s: %v, want it refused as forbidden", what, err)
+			}
+		}
+		refused("a Role granting exec into pods", sync.Create(ctx, &rbacv1.Role{
+			ObjectMeta: metav1.ObjectMeta{Name: "exec", Namespace: tenantNS},
+			Rules:      []rbacv1.PolicyRule{{APIGroups: []string{""}, Resources: []string{"pods/exec"}, Verbs: []string{"create"}}},
+		}))
+		refused("a RoleBinding to the vcluster tier's role", sync.Create(ctx, &rbacv1.RoleBinding{
+			ObjectMeta: metav1.ObjectMeta{Name: "wider", Namespace: tenantNS},
+			RoleRef:    rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: "eks-agent-platform-tenant-sync-vcluster"},
+			Subjects:   []rbacv1.Subject{{Kind: rbacv1.ServiceAccountKind, Name: "argocd-sync", Namespace: tenantNS}},
+		}))
+
+		// Another pod in the namespace, the gateway's Envoy proxy as the
+		// tenant would meet it: its image is mutable on a live pod. The
+		// namespace enforces the restricted Pod Security profile.
+		mustCreate(ctx, t, &corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: "gateway", Namespace: tenantNS}})
+		mustCreate(ctx, t, &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: "envoy", Namespace: tenantNS},
+			Spec: corev1.PodSpec{
+				ServiceAccountName: "gateway",
+				SecurityContext: &corev1.PodSecurityContext{
+					RunAsNonRoot:   ptr.To(true),
+					SeccompProfile: &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault},
+				},
+				Containers: []corev1.Container{{
+					Name: "envoy", Image: "envoyproxy/envoy:distroless-v1.36.2",
+					SecurityContext: &corev1.SecurityContext{
+						AllowPrivilegeEscalation: ptr.To(false),
+						Capabilities:             &corev1.Capabilities{Drop: []corev1.Capability{"ALL"}},
+					},
+				}},
+			},
+		})
+		var envoy corev1.Pod
+		if err := sync.Get(ctx, types.NamespacedName{Name: "envoy", Namespace: tenantNS}, &envoy); err != nil {
+			t.Fatalf("the sync identity could not read a pod in its namespace: %v", err)
+		}
+		envoy.Spec.Containers[0].Image = "example.invalid/not-envoy:1"
+		refused("replacing another pod's image", sync.Update(ctx, &envoy))
+
+		if err := sync.Create(ctx, &rbacv1.Role{
+			ObjectMeta: metav1.ObjectMeta{Name: "reader", Namespace: tenantNS},
+			Rules:      []rbacv1.PolicyRule{{APIGroups: []string{""}, Resources: []string{"configmaps"}, Verbs: []string{"get"}}},
+		}); err != nil {
+			t.Errorf("a Role within the tenant-sync grants was refused: %v", err)
+		}
+	})
+}

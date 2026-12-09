@@ -187,28 +187,46 @@ From the operator release that carries it, every Platform's AppProject names an 
 CD sync ServiceAccount for each destination it allows (`destinationServiceAccounts`),
 and the operator writes and binds it ("Tenant sync identity" in
 `charts/operator/README.md`). Argo CD ignores them until its sync impersonation is on,
-and turning it on is what holds a tenant's Applications to what they may write. Once
-it is on, Argo CD fails a sync whose destination matches no ServiceAccount, so the
-order matters:
+and turning it on is what holds a tenant's Applications to what they may write.
+
+The switch covers every Application in the cluster, not only the tenants'. Once it is
+on, with enforcement at its default, Argo CD fails a sync whose project names no
+ServiceAccount for the Application's destination. So every project an Application
+syncs through needs entries first, the platform's own included: landing-zone's
+`platform` project, and the `default` project its app-of-apps syncs through, name
+none of their own.
+
+A tenant whose Applications sync through a shared project, as the default
+ApplicationSet path does through `platform`, syncs as whatever that project names for
+its namespace. An entry for `tenants-*` naming `argocd-sync`, listed before any
+catch-all, makes that the Platform's own identity: Argo CD takes a ServiceAccount named
+without a namespace from the Application's destination namespace, and the first entry
+that matches wins.
+
+The order:
 
 1. Upgrade the operator chart to a release that renders the sync identity. The chart
    carries the tenant-sync ClusterRoles and the operator's right to bind them. Let the
    operator reconcile every Platform.
-2. Check that every Platform's AppProject names one. This prints nothing when every
-   Platform is ready:
+2. Give every other project an Application syncs through its `destinationServiceAccounts`.
+3. Check that every project an Application syncs through names at least one. This
+   prints each project that does not, so it prints nothing when the cluster is ready:
 
    ```bash
-   kubectl --context <cluster> get appprojects.argoproj.io -n argocd \
-     -l app.kubernetes.io/managed-by=eks-agent-platform -o json \
-     | jq -r '.items[] | select((.spec.destinationServiceAccounts // []) | length == 0) | .metadata.name'
+   kubectl --context <cluster> get applications.argoproj.io,appprojects.argoproj.io -A -o json \
+     | jq -r '[.items[] | select(.kind == "AppProject" and ((.spec.destinationServiceAccounts // []) | length > 0)) | .metadata.name] as $named
+       | [.items[] | select(.kind == "Application") | .spec.project] | unique - $named | .[]'
    ```
 
-3. In landing-zone's `cluster-bootstrap`, set Argo CD's
+   It checks projects, not destinations. Each Platform's project names one for every
+   destination it allows, which the operator's tests hold. Give any other project an
+   entry for each destination its Applications use, or a catch-all as its last entry.
+4. In landing-zone's `cluster-bootstrap`, set Argo CD's
    `configs.cm."application.sync.impersonation.enabled"` to `"true"` and apply it.
-4. Sync a tenant Application and confirm it succeeds. One that writes a kind outside
-   its tier's tenant-sync ClusterRole now fails with a forbidden error naming the kind.
-   Widen the role with a ClusterRole carrying its aggregation label, as the chart's
-   README describes.
+5. Sync a tenant's Application and a platform add-on's, and confirm both succeed. A
+   tenant Application that writes a kind outside its tier's tenant-sync ClusterRole now
+   fails with a forbidden error naming the kind. Widen the role with a ClusterRole
+   carrying its aggregation label, as the chart's README describes.
 
 To back out, set it to `"false"`, and Argo CD syncs with its controller's rights again.
 

@@ -687,6 +687,39 @@ CONTROLS = [
         expect_output="manager-vcluster",
     ),
     Control(
+        gate="check-chart-rbac.py",
+        path="charts/operator/templates/rbac.yaml",
+        before='    resourceNames: ["eks-agent-platform-tenant-sync", "eks-agent-platform-tenant-sync-vcluster"]\n'
+        '    verbs: ["bind"]\n',
+        after='    resourceNames: []\n    verbs: ["bind"]\n',
+        catches="the operator's bind on the two tenant-sync ClusterRoles widened to every ClusterRole, "
+        "cluster-admin included, here by an empty resourceNames, which Kubernetes reads as every name. "
+        "Compared without resourceNames, bind on two names and bind on all of them read as the same "
+        "grant, so the widening passed",
+        expect_output="clusterroles",
+    ),
+    Control(
+        gate="check-chart-rbac.py",
+        path="charts/operator/templates/tenant-sync-rbac.yaml",
+        before='    resources: ["pods"]\n    verbs: ["get", "list", "watch", "create", "delete"]',
+        after='    resources: ["pods", "pods/exec"]\n    verbs: ["get", "list", "watch", "create", "delete"]',
+        catches="the namespace tier's tenant sync role granting exec into pods. Every Role a tenant ships "
+        "is held within that role once Argo CD's sync impersonation is on, so a tenant could then grant "
+        "itself a shell in another pod, the gateway's among them",
+        expect_output="pods/exec",
+    ),
+    Control(
+        gate="check-chart-rbac.py",
+        path="charts/operator/templates/tenant-sync-rbac.yaml",
+        before='nindent 4 }}\n    agents.nanohype.dev/aggregate-to-tenant-sync-vcluster: "true"\n',
+        after='nindent 4 }}\n    agents.nanohype.dev/aggregate-to-tenant-sync-vcluster: "true"\n'
+        '    agents.nanohype.dev/aggregate-to-tenant-sync: "true"\n',
+        catches="the vcluster syncer's ClusterRole labelled into the namespace tier. The base role is "
+        "unchanged, so a check of that role alone passes, while every namespace-tier Platform's sync "
+        "identity gains exec, attach and port-forward on pods through aggregation",
+        expect_output="the namespace tier's",
+    ),
+    Control(
         gate="check-image-refs.py",
         path="charts/operator/values.yaml",
         before="repository: ghcr.io/nanohype/eks-agent-platform/operator",
@@ -1101,6 +1134,19 @@ CONTROLS = [
         "carries. Once sync impersonation is on, Kubernetes refuses a Role that grants more than its "
         "writer holds, so the Platform's vcluster Application would never install",
         expect_output="pods/exec",
+    ),
+    Control(
+        gate="check-vcluster-chart.py",
+        path="charts/operator/templates/tenant-sync-rbac.yaml",
+        before='    resources: ["serviceaccounts"]\n'
+        '    verbs: ["create", "delete", "patch", "update", "get", "list", "watch"]',
+        after='    resources: ["serviceaccounts"]\n'
+        '    verbs: ["create", "delete", "patch", "update", "get", "list", "watch"]\n'
+        '  - apiGroups: [""]\n    resources: ["nodes"]\n    verbs: ["get", "list"]',
+        catches="the vcluster tier's sync role granting more than the vcluster chart's host Role needs. "
+        "Every Application aimed at the host namespace on that tier holds it, and a check that asks "
+        "only whether the needed grants are there passes any addition",
+        expect_output="adds grants",
     ),
     Control(
         gate="check-chart-version-bump.py",
