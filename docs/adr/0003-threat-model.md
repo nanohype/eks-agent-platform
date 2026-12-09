@@ -241,8 +241,8 @@ Planned hardening:
         selects the gateway's pods alone.
       - **External Secrets.** Any kind in `external-secrets.io` or a group under it, such as
         `generators.external-secrets.io`: an ExternalSecret, a SecretStore, a PushSecret or a
-        generator, each of which reads with the External Secrets controller's role. Nothing the
-        platform ships writes one there.
+        generator, each of which reaches Secrets Manager with the External Secrets controller's
+        role. Nothing the platform ships writes one there.
 
       The Platform's `AppProject` already refuses a tenant Application the gateway's, Cilium's and
       External Secrets' groups. The policy holds a write made directly through the API to the same
