@@ -104,10 +104,14 @@ path and the code that reads it. landing-zone's CI reads that file and fails on
 any key its own aws_ssm_parameter resources do not publish.
 
 The file is written by --manifest, and every run compares it with what the code
-reads now, so it cannot fall behind a reader added or dropped. For the list to
-be complete, a Terraform read of a key no component here writes has to name its
+reads now, so it cannot fall behind a reader this gate finds: a Config.assign
+arm, a *ParamPath builder or a Terraform data read. For the list to be
+complete, a Terraform read of a key no component here writes has to name its
 producer, as a `# ssm-producer:` line above the data block, just as the
-operator's readers do.
+operator's readers do. A claim opens with the repository and, where one does,
+the component that publishes the key ("landing-zone's agent-iam component,
+..."), and a claim this gate cannot read that way fails the run rather than
+leaving its key off the list.
 
 Usage: scripts/check-ssm-contract.py [--verbose | --manifest]
 """
@@ -192,6 +196,9 @@ CLAIM = re.compile(r"^(?P<repo>[a-z][a-z0-9-]*)(?:'s\s+(?P<component>[a-z0-9-]+)
 # The list landing-zone's CI checks (see THE LIST LANDING-ZONE CHECKS above).
 MANIFEST = REPO / "contracts" / "landing-zone-ssm.json"
 MANIFEST_REPO = "landing-zone"
+# The repositories a claim may name. landing-zone is the only one that checks a
+# list, so a claim naming any other would keep its key off every list.
+KNOWN_PRODUCERS = {MANIFEST_REPO}
 
 # What each slot in a listed path stands for. Another repository reads the
 # file, so a slot this vocabulary does not name fails the run rather than
@@ -204,6 +211,33 @@ PLACEHOLDERS = {
 }
 SLOTS = {"<var.cluster_name>": "cluster", "clusterName": "cluster", "platform": "platform", "datastore": "datastore"}
 SPRINTF_ARGS = re.compile(r'Sprintf\(\s*"[^"\n]*"\s*,(?P<args>[^)]*)\)', re.S)
+# A case arm names its key as a literal or as a const: `case ampEndpointKey:`.
+CASE_ARM = re.compile(r'\s*case\s+(?:"(?P<lit>[^"]+)"|(?P<ident>[A-Za-z_]\w*)):')
+
+
+def go_string_consts(src: str) -> dict[str, str]:
+    """The string consts a Go file declares, alone or in a const block."""
+    consts: dict[str, str] = {}
+    for m in re.finditer(r'^const\s+(\w+)\s*(?:string\s*)?=\s*"([^"\n]*)"', src, re.M):
+        consts[m.group(1)] = m.group(2)
+    for block in re.finditer(r"^const\s*\((.*?)^\)", src, re.M | re.S):
+        for m in re.finditer(r'^\s*(\w+)\s*(?:string\s*)?=\s*"([^"\n]*)"', block.group(1), re.M):
+            consts[m.group(1)] = m.group(2)
+    return consts
+
+
+def arm_key(m: re.Match[str], consts: dict[str, str]) -> str:
+    """The key a case arm decodes, its const resolved."""
+    if m.group("lit") is not None:
+        return m.group("lit")
+    if m.group("ident") not in consts:
+        print(
+            f"ERROR: Config.assign has `case {m.group('ident')}:`, and {OPERATOR_CONFIG.name} declares no "
+            "string const by that name; this check cannot resolve the key it decodes",
+            file=sys.stderr,
+        )
+        sys.exit(EXIT_CANNOT_EVALUATE)
+    return consts[m.group("ident")]
 # A ParamPath builder returns the parameter name. Captured with its fmt template
 # so the path can be compared against what terraform publishes.
 PARAM_PATH_FN = re.compile(
@@ -447,16 +481,17 @@ def operator_producers() -> dict[str, str]:
     walk makes, for the same reason.
     """
     raw = OPERATOR_CONFIG.read_text()
+    consts = go_string_consts(strip_comments(raw, "go"))
     out: dict[str, str] = {}
     lines = raw.split("\n")
     for i, line in enumerate(lines):
-        m = re.match(r'\s*case\s+"([^"]+)":', line)
+        m = CASE_ARM.match(line)
         if not m:
             continue
         for prev in reversed(lines[max(0, i - 4) : i]):
             claim = PRODUCER.search(prev)
             if claim:
-                out[m.group(1)] = claim.group("who")
+                out[arm_key(m, consts)] = claim.group("who")
                 break
             if not prev.strip().startswith("//"):
                 break
@@ -470,8 +505,13 @@ def operator_keys() -> dict[str, str]:
     if not body:
         print(f"ERROR: cannot find Config.assign in {OPERATOR_CONFIG}", file=sys.stderr)
         sys.exit(EXIT_CANNOT_EVALUATE)
-    arms = re.findall(r'case\s+"([^"]+)":\s*\n\s*c\.(\w+)\s*=', body.group(0))
-    keys = dict(arms)
+    consts = go_string_consts(src)
+    keys = {
+        arm_key(m, consts): m.group("field")
+        for m in re.finditer(
+            r'case\s+(?:"(?P<lit>[^"]+)"|(?P<ident>[A-Za-z_]\w*)):\s*\n\s*c\.(?P<field>\w+)\s*=', body.group(0)
+        )
+    }
     if len(keys) < 10:
         print(
             f"ERROR: found only {len(keys)} case arms in Config.assign; the parse is wrong "
@@ -509,21 +549,24 @@ def live_fields() -> set[str]:
 def render(path: str, args: list[str] | None = None) -> str:
     """A path's display form, every slot named from PLACEHOLDERS.
 
-    Terraform slots arrive as <var.x>; a Go builder's %s slots take the names of
-    its format string's arguments, in order. A slot the vocabulary does not name
-    is an error: the file is read by another repository.
+    Terraform slots arrive as <var.x>. A Go builder's %s slots take the names of
+    its format string's arguments, in order, and each argument has to be a bare
+    identifier: an expression would put a slot in the list that nothing names.
+    Raises ValueError, with the reason, for a slot the vocabulary does not name.
     """
     out = path
     if args is not None:
         if out.count("%s") != len(args):
-            raise ValueError(f"{path}: {out.count('%s')} slots and {len(args)} format arguments")
+            raise ValueError(f"{path} has {out.count('%s')} slots and its format string {len(args)} arguments")
         for arg in args:
+            if not re.fullmatch(r"[A-Za-z_]\w*", arg):
+                raise ValueError(f"{path} fills a slot with {arg!r}, which is not a bare identifier")
             out = out.replace("%s", "<" + arg + ">", 1)
 
     def slot(m: re.Match[str]) -> str:
         key = m.group(0) if m.group(0) in SLOTS else m.group(1)
         if key not in SLOTS:
-            raise ValueError(f"{path}: no placeholder for {m.group(0)}")
+            raise ValueError(f"{path} has a slot, {m.group(0)}, that no placeholder names")
         return "{" + SLOTS[key] + "}"
 
     return re.sub(r"<([\w.]+)>", slot, out)
@@ -531,39 +574,57 @@ def render(path: str, args: list[str] | None = None) -> str:
 
 def landing_zone_manifest(
     reads: list[Read], written_names: set[str], consumed_paths: list[ConsumedPath], arms: dict[str, str]
-) -> str:
-    """contracts/landing-zone-ssm.json, as this tree's readers make it.
+) -> tuple[str, list[str]]:
+    """contracts/landing-zone-ssm.json as this tree's readers make it, and what stops it.
 
-    One entry per path shape. Each names the component its readers' claims name
-    (null where the claim names none, the read nothing publishes yet) and every
-    reader, so a key landing-zone stops publishing points at what breaks.
+    One entry per path shape, naming the component its readers' claims name
+    (null where a claim names landing-zone and no component) and every reader,
+    so a key landing-zone stops publishing points at what breaks. A claim this
+    gate cannot read, one naming a repository it does not know, a slot nothing
+    names, and two readers naming different components for one key are each a
+    problem, returned rather than skipped: any of them would leave the list
+    short of a key the code reads.
     """
     entries: dict[str, dict] = {}
+    problems: list[str] = []
 
-    def add(raw_path: str, display: str, claim: str, reader: str) -> None:
+    def add(raw_path: str, claim: str, reader: str, args: list[str] | None = None) -> None:
         m = CLAIM.match(claim)
-        if not m or m.group("repo") != MANIFEST_REPO:
+        if not m:
+            problems.append(f"{reader}: the claim {claim!r} does not open with the repository that publishes the key")
+            return
+        if m.group("repo") not in KNOWN_PRODUCERS:
+            problems.append(
+                f"{reader}: the claim names {m.group('repo')!r}, which is not a repository this gate knows "
+                f"as a producer ({', '.join(sorted(KNOWN_PRODUCERS))})"
+            )
+            return
+        try:
+            display = render(raw_path, args)
+        except ValueError as e:
+            problems.append(f"{reader}: {e}")
             return
         shape = wildcard(raw_path)
         entry = entries.setdefault(
             shape, {"path": display, "shape": shape, "component": m.group("component"), "readers": []}
         )
         if entry["component"] != m.group("component"):
-            raise ValueError(
-                f"{shape}: one reader names landing-zone's {entry['component']} component and "
-                f"another its {m.group('component')}"
+            problems.append(
+                f"{shape}: {', '.join(entry['readers'])} names landing-zone's {entry['component']} component, "
+                f"and {reader} its {m.group('component')} component"
             )
+            return
         if reader not in entry["readers"]:
             entry["readers"].append(reader)
 
     for key, claim in arms.items():
-        add(CLUSTER_ROOT + key, render(CLUSTER_ROOT + key), claim, f"{OPERATOR_CONFIG.relative_to(REPO)} (Config.assign)")
+        add(CLUSTER_ROOT + key, claim, f"{OPERATOR_CONFIG.relative_to(REPO)} (Config.assign)")
     for c in consumed_paths:
         if c.producer:
-            add(c.path, render(c.path, c.args), c.producer, f"{c.file} ({c.fn})")
+            add(c.path, c.producer, f"{c.file} ({c.fn})", c.args)
     for r in reads:
         if r.producer and r.name not in written_names:
-            add(r.name, render(r.name), r.producer, f"{r.file} (data.aws_ssm_parameter.{r.label})")
+            add(r.name, r.producer, f"{r.file} (data.aws_ssm_parameter.{r.label})")
 
     keys = sorted(entries.values(), key=lambda e: e["path"])
     for e in keys:
@@ -577,12 +638,12 @@ def landing_zone_manifest(
         "placeholders": {"{" + k + "}": v for k, v in PLACEHOLDERS.items()},
         "keys": keys,
     }
-    return json.dumps(doc, indent=2) + "\n"
+    return json.dumps(doc, indent=2) + "\n", problems
 
 
-def main() -> int:
-    verbose = "--verbose" in sys.argv
-    emit = "--manifest" in sys.argv
+def main(args: argparse.Namespace) -> int:
+    verbose = args.verbose
+    emit = args.manifest
 
     written, reads = collect()
     read = {r.name for r in reads}
@@ -611,11 +672,17 @@ def main() -> int:
         print('      data "aws_ssm_parameter" "operator_role_arn" {', file=out)
         return 1
 
-    try:
-        manifest = landing_zone_manifest(reads, written_names, consumed_paths, operator_producers())
-    except ValueError as e:
-        print(f"ERROR: {e}", file=sys.stderr)
-        return EXIT_CANNOT_EVALUATE
+    manifest, problems = landing_zone_manifest(reads, written_names, consumed_paths, operator_producers())
+    if problems:
+        out = sys.stderr if emit else sys.stdout
+        print(f"{MANIFEST.relative_to(REPO)} cannot be built from these producer claims:", file=out)
+        print(file=out)
+        for problem in problems:
+            print(f"  {problem}", file=out)
+        print(file=out)
+        print("A claim opens with the repository that publishes the key and, where one does,", file=out)
+        print("the component: `ssm-producer: landing-zone's agent-iam component, ...`.", file=out)
+        return 1
     if emit:
         sys.stdout.write(manifest)
         return 0
@@ -799,5 +866,4 @@ def _parse_args() -> argparse.Namespace:
 
 
 if __name__ == "__main__":
-    _parse_args()
-    sys.exit(main())
+    sys.exit(main(_parse_args()))

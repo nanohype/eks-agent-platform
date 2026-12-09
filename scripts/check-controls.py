@@ -976,6 +976,28 @@ CONTROLS = [
         "which keeps the key off the list landing-zone's CI checks",
         expect_output="data.aws_ssm_parameter.tenant_iam_path",
     ),
+    Control(
+        gate="check-ssm-contract.py",
+        path="terraform/components/kill-switch/main.tf",
+        before="# ssm-producer: landing-zone's agent-iam component.\n"
+               'data "aws_ssm_parameter" "operator_role_arn" {',
+        after="# ssm-producer: landing-zone's observability component.\n"
+              'data "aws_ssm_parameter" "operator_role_arn" {',
+        catches="two readers of one key naming different landing-zone components, so the list "
+        "would send landing-zone's check to the wrong component for it",
+        expect_output="its observability component",
+    ),
+    Control(
+        gate="check-ssm-contract.py",
+        path="terraform/components/cost-pipeline/main.tf",
+        before="# ssm-producer: landing-zone's org-cost component.\n"
+               'data "aws_ssm_parameter" "cur_export_bucket" {',
+        after="# ssm-producer: landingzone's org-cost component.\n"
+              'data "aws_ssm_parameter" "cur_export_bucket" {',
+        catches="a producer claim naming a repository the gate does not know, here a misspelling, "
+        "which would otherwise keep its key off the list without a word",
+        expect_output="'landingzone'",
+    ),
     # Per FEATURE, not per spelling: -n is the same absence as -A, and the table
     # listed only -A.
     Control(

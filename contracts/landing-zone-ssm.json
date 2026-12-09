@@ -67,6 +67,14 @@
       ]
     },
     {
+      "path": "/eks-agent-platform/{cluster}/managed-monitoring/amp_endpoint",
+      "shape": "/eks-agent-platform/*/managed-monitoring/amp_endpoint",
+      "component": "managed-monitoring",
+      "readers": [
+        "operators/internal/operatorconfig/config.go (Config.assign)"
+      ]
+    },
+    {
       "path": "/eks-agent-platform/{cluster}/model-artifacts/bucket_name",
       "shape": "/eks-agent-platform/*/model-artifacts/bucket_name",
       "component": "agent-iam",

@@ -136,13 +136,23 @@ func (c *Config) MissingKeys() []string {
 }
 
 // producerOf is the component that publishes a key: the first segment of the
-// key, which is the component's own prefix in the subtree.
+// key, which is the component's own prefix in the subtree, except where
+// publishedBy names another. The model-artifacts keys are landing-zone
+// agent-iam's, which owns the per-cluster model-artifacts and eval-reports
+// buckets, as the `ssm-producer:` claims above Config.assign record.
 func producerOf(key string) string {
-	if component, _, found := strings.Cut(key, "/"); found {
-		return component
+	component, _, found := strings.Cut(key, "/")
+	if !found {
+		return key
 	}
-	return key
+	if publisher, ok := publishedBy[component]; ok {
+		return publisher
+	}
+	return component
 }
+
+// publishedBy names the component behind a key prefix it does not own.
+var publishedBy = map[string]string{"model-artifacts": "agent-iam"}
 
 // Awaiter polls for this cluster's substrate until it is complete.
 type Awaiter struct {
