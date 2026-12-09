@@ -14,17 +14,42 @@ helm lint is happy, the values are well-formed, the templates render, the tag
 is a valid string. The one question none of them asks is whether the thing on
 the other end of the reference exists.
 
-What this checks: every image reference reachable from the chart — the
-operator's own (repository + tag, falling back to appVersion the way the
-template does), the eval-runtime pins in values.yaml, and the literal `image:`
-lines in the Argo WorkflowTemplate under files/ — resolves in its registry.
+The references: the operator's own (repository + tag, falling back to
+appVersion the way the template does), the image blocks in values.yaml, the
+literal `image:` lines in the files/ trees the chart ships verbatim, and the
+image constants compiled into the operator. A files/ literal that a template
+rewrites at render is a placeholder, not a reference: the eval-runner literal
+in the Argo WorkflowTemplate renders as values.yaml's evalRuntime.image, which
+is collected as an image block.
+
+What this checks, in two halves:
+
+  Offline (--offline). The references against each other, which is a fact
+  about the commit:
+    * each names its release by an explicit tag that is not `latest`;
+    * the operator's tag in values.yaml is empty, so the template uses
+      appVersion, or equal to appVersion;
+    * each image repository is named at one tag;
+    * no files/ literal holds a template's placeholder inside a longer value,
+      which renders as neither the literal nor the values.yaml image.
+
+  Registry (no flag). The offline checks, then every reference resolved in its
+  registry. That answer is a fact about the world rather than the commit, so
+  ci.yaml's image-refs job runs the offline half alone. The registry half runs
+  from image-refs-registry.yaml on each push to main and weekly, from
+  chart-drift.yaml weekly, and in ci.yaml's controls job, whose positive
+  control runs it on the pull request's tree before planting an image no
+  registry serves. Through that job, a pull request that names an unpublished
+  image fails its merge gate.
 
 Third-party references (amazon/aws-cli, upstream sidecars) are checked too:
 a pin nobody publishes any more fails the same way an unreleased one does.
 
 Usage:
-    scripts/check-image-refs.py            # fail on the first unresolvable ref
-    scripts/check-image-refs.py --list     # print what it resolved, then check
+    scripts/check-image-refs.py --offline    # the references against each other
+    scripts/check-image-refs.py              # those, then each against its registry
+    scripts/check-image-refs.py --list       # also print every reference examined
+    scripts/check-image-refs.py --self-test  # the parsing and rules on fixed input
 """
 
 from __future__ import annotations
@@ -32,12 +57,12 @@ from __future__ import annotations
 import argparse
 
 import re
-import subprocess
 import pathlib
 import sys
+from typing import NamedTuple
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-from _tooling import EXIT_CANNOT_EVALUATE
+from _tooling import EXIT_CANNOT_EVALUATE, run_tool
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -51,8 +76,22 @@ OPERATORS = ROOT / "operators"
 # nothing ever asked the registry about it.
 #
 # Anchored on the registry rather than on a variable name, so a second one added
-# later is caught without editing a list.
-GO_IMAGE_REF = re.compile(r'"(ghcr\.io/[^"\s]+:[^"\s]+)"')
+# later is caught without editing a list. It requires no tag: a constant that
+# names none is still a reference, one that names no release, and requiring the
+# colon here would hide exactly that one from the check.
+GO_IMAGE_REF = re.compile(r'"(ghcr\.io/[^"\s]+)"')
+
+# A template's .Files.Get pipeline, up to the action's closing braces. The
+# replaces in it rewrite that file and no other.
+FILES_GET = re.compile(r'\.Files\.Get\s+"([^"]+)"(.*?)\}\}', re.S)
+REPLACE = re.compile(r'\breplace\s+"([^"]+)"')
+
+# An `image:` line in a files/ tree, its value plain, single- or double-quoted.
+IMAGE_LINE = re.compile(r"""^\s*image:[ \t]*("[^"\s]+"|'[^'\s]+'|[^\s"'#]+)""")
+
+# How long one registry lookup may take. A lookup that does not finish decided
+# nothing about the reference, so the run stops as unable to evaluate.
+REGISTRY_TIMEOUT_SECONDS = 120
 
 # References that genuinely do not resolve, each with the reason and what
 # closing it means. A ledger of known gaps, not a mute button: every entry is
@@ -64,9 +103,12 @@ GO_IMAGE_REF = re.compile(r'"(ghcr\.io/[^"\s]+:[^"\s]+)"')
 UNPUBLISHED_BY_DESIGN: dict[str, str] = {}
 
 
-def sh(*args: str) -> tuple[int, str]:
-    p = subprocess.run(args, capture_output=True, text=True)
-    return p.returncode, (p.stdout + p.stderr).strip()
+def unquote(value: str) -> str:
+    """A YAML scalar without the quotes that delimit it."""
+    value = value.strip()
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in "'\"":
+        return value[1:-1]
+    return value
 
 
 def scalar(text: str, key: str) -> str | None:
@@ -77,14 +119,36 @@ def scalar(text: str, key: str) -> str | None:
     out is not worth the dependency, and the patterns are anchored enough that
     a near-miss fails loudly rather than silently matching the wrong key.
     """
-    m = re.search(rf"^\s*{re.escape(key)}:\s*\"?([^\"\n#]*)\"?\s*(?:#.*)?$", text, re.M)
-    return m.group(1).strip() if m else None
+    m = re.search(
+        rf"""^[ \t]*{re.escape(key)}:[ \t]*("[^"\n]*"|'[^'\n]*'|[^#\n]*?)[ \t]*(?:#.*)?$""",
+        text,
+        re.M,
+    )
+    return unquote(m.group(1)) if m else None
 
 
-def chart_images() -> list[tuple[str, str]]:
-    """(where, ref) for every image the chart can render."""
-    refs: list[tuple[str, str]] = []
+def line_of(text: str, offset: int) -> int:
+    return text.count("\n", 0, offset) + 1
 
+
+def split_ref(ref: str) -> tuple[str, str, str]:
+    """(repository, tag, digest). A colon before the last slash is a registry
+    port, not a tag, so `localhost:5000/img` names no tag."""
+    name, _, digest = ref.partition("@")
+    slash, colon = name.rfind("/"), name.rfind(":")
+    if colon > slash:
+        return name[:colon], name[colon + 1 :], digest
+    return name, "", digest
+
+
+class OperatorImage(NamedTuple):
+    repository: str
+    tag: str  # as values.yaml writes it; empty means appVersion
+    app_version: str
+    where: str
+
+
+def operator_image() -> OperatorImage:
     chart_yaml = (CHART / "Chart.yaml").read_text()
     values_yaml = (CHART / "values.yaml").read_text()
 
@@ -93,34 +157,91 @@ def chart_images() -> list[tuple[str, str]]:
         print("could not read appVersion from charts/operator/Chart.yaml", file=sys.stderr)
         sys.exit(EXIT_CANNOT_EVALUATE)
 
-    # The operator's own image. `tag: ""` means "use appVersion" — the same
-    # fallback templates/_helpers.tpl applies — so an appVersion bumped ahead
-    # of a release is a reference to something that does not exist.
     block = re.search(r"^image:\n((?:\s+.*\n)+)", values_yaml, re.M)
     if not block:
         print("could not find the top-level image: block in values.yaml", file=sys.stderr)
         sys.exit(EXIT_CANNOT_EVALUATE)
     repo = scalar(block.group(1), "repository")
-    tag = scalar(block.group(1), "tag") or app_version
-    refs.append(("charts/operator/values.yaml (image, tag->appVersion)", f"{repo}:{tag}"))
+    if not repo:
+        print("could not read the operator image repository from values.yaml", file=sys.stderr)
+        sys.exit(EXIT_CANNOT_EVALUATE)
+    return OperatorImage(
+        repository=repo,
+        tag=scalar(block.group(1), "tag") or "",
+        app_version=app_version,
+        where=f"charts/operator/values.yaml:{line_of(values_yaml, block.start())}",
+    )
+
+
+def pipeline_replaces(template: str) -> dict[str, set[str]]:
+    """files/ path -> the strings this template's pipeline for it replaces."""
+    out: dict[str, set[str]] = {}
+    for got, pipeline in FILES_GET.findall(template):
+        out.setdefault(got, set()).update(REPLACE.findall(pipeline))
+    return out
+
+
+def rewritten_literals() -> dict[str, set[str]]:
+    """files/ path, relative to the chart -> the strings a template replaces in it."""
+    out: dict[str, set[str]] = {}
+    for tpl in sorted((CHART / "templates").rglob("*")):
+        if tpl.is_file():
+            for got, replaced in pipeline_replaces(tpl.read_text()).items():
+                out.setdefault(got, set()).update(replaced)
+    return out
+
+
+def files_literals() -> list[tuple[str, str, set[str]]]:
+    """(where, literal, the strings the chart replaces in that file) for each
+    `image:` line in the files/ trees the chart ships verbatim."""
+    rewritten = rewritten_literals()
+    out: list[tuple[str, str, set[str]]] = []
+    for path in sorted((CHART / "files").rglob("*.yaml")):
+        replaced = rewritten.get(path.relative_to(CHART).as_posix(), set())
+        for i, line in enumerate(path.read_text().splitlines(), 1):
+            m = IMAGE_LINE.match(line)
+            if m and "{{" not in (literal := unquote(m.group(1))):
+                out.append((f"{path.relative_to(ROOT)}:{i}", literal, replaced))
+    return out
+
+
+def chart_images() -> list[tuple[str, str]]:
+    """(where, ref) for every place the chart or the operator names an image.
+
+    A reference named in several places appears once per place.
+    """
+    refs: list[tuple[str, str]] = []
+
+    values_yaml = (CHART / "values.yaml").read_text()
+
+    # The operator's own image. `tag: ""` means "use appVersion" — the same
+    # fallback templates/_helpers.tpl applies — so an appVersion bumped ahead
+    # of a release is a reference to something that does not exist.
+    op = operator_image()
+    refs.append((op.where, f"{op.repository}:{op.tag or op.app_version}"))
 
     # Nested image blocks — evalRuntime today, anything added later for free.
+    # A block with a repository and no tag still renders a reference, one that
+    # names no release, so it is collected rather than passed over.
     for m in re.finditer(r"^(\s+)image:\n((?:\1\s+.*\n)+)", values_yaml, re.M):
         nested = m.group(2)
         nrepo = scalar(nested, "repository")
         ntag = scalar(nested, "tag")
-        if nrepo and ntag:
-            refs.append(("charts/operator/values.yaml (nested image)", f"{nrepo}:{ntag}"))
+        if nrepo:
+            where = f"charts/operator/values.yaml:{line_of(values_yaml, m.end(1))}"
+            refs.append((where, f"{nrepo}:{ntag}" if ntag else nrepo))
 
-    # Literal image: lines in the files/ trees the chart ships verbatim (the
-    # Argo WorkflowTemplate). These never pass through values, so a stale pin
-    # here is invisible to every other check.
-    for path in sorted((CHART / "files").rglob("*.yaml")):
-        for i, line in enumerate(path.read_text().splitlines(), 1):
-            m = re.match(r"^\s*image:\s*\"?([^\s\"#]+)\"?", line)
-            if m and "{{" not in m.group(1):
-                rel = path.relative_to(ROOT)
-                refs.append((f"{rel}:{i}", m.group(1)))
+    # Literal image: lines in the files/ trees (the Argo WorkflowTemplate).
+    # Helm's replace matches anywhere in the text, so a literal holding a
+    # template's placeholder renders rewritten: whole, it is the values.yaml
+    # image collected above (templates/eval-runtime/workflowtemplate.yaml turns
+    # the eval-runner literal into evalRuntime.image); inside a longer value, it
+    # is a reference no file states, which disagreements() reports. Counted as
+    # written, a placeholder would send the registry after an image no cluster
+    # runs. Every other literal renders as written and is collected.
+    for where, literal, replaced in files_literals():
+        if not any(placeholder in literal for placeholder in replaced):
+            refs.append((where, literal))
 
     # Image references compiled into the operator. These reach a cluster with no
     # chart involved — the SandboxPool reconciler applies its default to every
@@ -144,15 +265,66 @@ def chart_images() -> list[tuple[str, str]]:
         print("Go source scan matched nothing, so it is asserting nothing.", file=sys.stderr)
         sys.exit(EXIT_CANNOT_EVALUATE)
 
-    # Same ref in three workflow steps is one question for the registry.
-    seen: dict[str, str] = {}
-    out: list[tuple[str, str]] = []
-    for where, ref in refs:
-        if ref in seen:
+    return refs
+
+
+def release_findings(named_at: dict[str, list[str]]) -> list[tuple[str, list[str], str]]:
+    """(finding, places, what to do) for each reference that names no release,
+    and each repository named at more than one tag."""
+    found: list[tuple[str, list[str], str]] = []
+
+    for ref, places in named_at.items():
+        _, tag, digest = split_ref(ref)
+        if tag == "latest":
+            why = "latest is whatever was pushed last, not a release; pin the release's tag"
+        elif not tag and digest:
+            why = "a digest pins the content but names no release; put the release's tag before it"
+        elif not tag:
+            why = "with no tag it pulls latest, whatever was pushed last; pin the release's tag"
+        else:
             continue
-        seen[ref] = where
-        out.append((where, ref))
-    return out
+        found.append((f"{ref} names no release", places, why))
+
+    tags: dict[str, dict[str, list[str]]] = {}
+    for ref in named_at:
+        repo, tag, _ = split_ref(ref)
+        if tag:  # a reference with no tag is reported above
+            tags.setdefault(repo, {}).setdefault(tag, []).append(ref)
+    for repo, by_tag in tags.items():
+        if len(by_tag) > 1:
+            found.append((
+                f"{repo} is named at {len(by_tag)} tags",
+                [f"{ref}  {where}" for refs in by_tag.values() for ref in refs for where in named_at[ref]],
+                "a release moved one pin and missed the rest. A files/ literal among them holds no "
+                "template placeholder, so its step runs it as written",
+            ))
+    return found
+
+
+def disagreements(named_at: dict[str, list[str]]) -> list[tuple[str, list[str], str]]:
+    """(finding, places, what to do) for each reference the tree contradicts."""
+    found = release_findings(named_at)
+
+    op = operator_image()
+    if op.tag and op.tag != op.app_version:
+        found.append((
+            f"{op.repository}:{op.tag} is not appVersion {op.app_version}",
+            [op.where],
+            "the chart would run an operator other than the release Chart.yaml names; "
+            'leave the tag "" so the template uses appVersion',
+        ))
+
+    for where, literal, replaced in files_literals():
+        for placeholder in sorted(replaced):
+            if placeholder in literal and literal != placeholder:
+                found.append((
+                    f"{literal} holds the placeholder {placeholder}",
+                    [where],
+                    "the template rewrites the placeholder inside it, so the step runs neither "
+                    "this literal nor values.yaml's image; write the placeholder alone, or a "
+                    "reference that does not contain it",
+                ))
+    return found
 
 
 def resolves(ref: str) -> tuple[bool, str]:
@@ -163,32 +335,126 @@ def resolves(ref: str) -> tuple[bool, str]:
     unauthenticated against public GHCR and Docker Hub; in CI the workflow's
     GITHUB_TOKEN covers private packages via a prior docker login.
     """
-    code, out = sh("docker", "manifest", "inspect", ref)
-    if code == 0:
+    r = run_tool(["docker", "manifest", "inspect", ref], timeout=REGISTRY_TIMEOUT_SECONDS)
+    if r.returncode == 0:
         return True, ""
-    first = out.splitlines()[0] if out else "no output"
-    return False, first
+    out = (r.stdout + r.stderr).strip()
+    return False, out.splitlines()[0] if out else "no output"
+
+
+def self_test() -> int:
+    """The parsing and the release rules against fixed input, so a change that
+    loosens either fails here rather than on a tree that happens to carry the
+    shape it stopped reading."""
+    failures: list[str] = []
+
+    def expect(what: str, got: object, want: object) -> None:
+        if got != want:
+            failures.append(f"{what}: got {got!r}, want {want!r}")
+
+    for ref, want in [
+        ("ghcr.io/o/r:1.0", ("ghcr.io/o/r", "1.0", "")),
+        ("localhost:5000/r", ("localhost:5000/r", "", "")),
+        ("localhost:5000/r:1.0", ("localhost:5000/r", "1.0", "")),
+        ("ghcr.io/o/r@sha256:ab", ("ghcr.io/o/r", "", "sha256:ab")),
+        ("ghcr.io/o/r:1.0@sha256:ab", ("ghcr.io/o/r", "1.0", "sha256:ab")),
+    ]:
+        expect(f"split_ref({ref!r})", split_ref(ref), want)
+
+    for line, want in [
+        ('tag: "0.1.2"', "0.1.2"),
+        ("tag: '0.1.2'", "0.1.2"),
+        ("tag: 0.1.2", "0.1.2"),
+        ("tag: 'latest'  # pinned", "latest"),
+        ('tag: "" # defaults to .Chart.AppVersion if empty', ""),
+    ]:
+        expect(f"scalar({line!r})", scalar(line + "\n", "tag"), want)
+
+    for line, want in [
+        ("        image: ghcr.io/o/r:1.0", "ghcr.io/o/r:1.0"),
+        ("        image: 'ghcr.io/o/r:latest'", "ghcr.io/o/r:latest"),
+        ('        image: "ghcr.io/o/r:1.0"  # pinned', "ghcr.io/o/r:1.0"),
+    ]:
+        m = IMAGE_LINE.match(line)
+        expect(f"image line {line.strip()!r}", unquote(m.group(1)) if m else None, want)
+
+    expect(
+        "a replace belongs to its own Files.Get pipeline",
+        pipeline_replaces('{{ .Files.Get "files/a.yaml" | replace "X" "Y" }}\n{{ .Files.Get "files/b.yaml" }}'),
+        {"files/a.yaml": {"X"}, "files/b.yaml": set()},
+    )
+
+    headlines = {f for f, _, _ in release_findings({
+        "r/latest:latest": ["a"],
+        "r/untagged": ["b"],
+        "r/digest@sha256:ab": ["c"],
+        "r/pinned:1.0": ["d"],
+        "r/pinned:1.0@sha256:ab": ["e"],
+        "r/moved:1.0": ["f"],
+        "r/moved:2.0": ["g"],
+    })}
+    expect("release findings", headlines, {
+        "r/latest:latest names no release",
+        "r/untagged names no release",
+        "r/digest@sha256:ab names no release",
+        "r/moved is named at 2 tags",
+    })
+
+    if failures:
+        print(f"{len(failures)} self-test failure(s):", file=sys.stderr)
+        for f in failures:
+            print(f"  - {f}", file=sys.stderr)
+        return 1
+    print("✓ check-image-refs self-test: references split, YAML scalars and image lines read in "
+          "every quoting, replaces scoped to their pipeline, and each release rule decided on fixed input")
+    return 0
 
 
 def main(args: argparse.Namespace) -> int:
+    if args.self_test:
+        return self_test()
+
     show = args.list
     refs = chart_images()
     if not refs:
         print("no image references found — the collector is broken, not the chart", file=sys.stderr)
         return EXIT_CANNOT_EVALUATE
 
+    # A reference named in several places is one question for the registry.
+    named_at: dict[str, list[str]] = {}
+    for where, ref in refs:
+        named_at.setdefault(ref, []).append(where)
+
+    found = disagreements(named_at)
+    # The registry loop below prints each reference it asks about. A run that
+    # never reaches it prints them here instead.
+    if show and (args.offline or found):
+        for ref, places in named_at.items():
+            print(f"      {ref}")
+            for where in places:
+                print(f"        {where}")
+        print()
+
+    if found:
+        print("these image references contradict the tree:")
+        for finding, places, fix in found:
+            print(f"  {finding}")
+            for where in places:
+                print(f"    {where}")
+            print(f"    {fix}")
+        return 1
+
     if args.offline:
-        # The commit-controlled half. chart_images() has already cross-checked
-        # the tree's own declarations against each other — appVersion against
-        # the pinned tag, the same ref across workflow steps — and raised on any
-        # disagreement. Reaching a registry is the part that is not about this
-        # commit, so it is skipped here and runs on the schedule instead.
-        print(f"✓ {len(refs)} image reference(s) enumerated and internally consistent (offline; registry not consulted)")
+        # The commit-controlled half ends here; the registry is the part that
+        # is not about this commit.
+        print(f"✓ {len(named_at)} image reference(s), each at one pinned release, the operator's "
+              "at appVersion (offline; registry not consulted)")
         return 0
 
     failures: list[tuple[str, str, str]] = []
     known: list[tuple[str, str]] = []
-    for where, ref in refs:
+    for ref, places in named_at.items():
+        where = places[0]
         ok, why = resolves(ref)
         excused = not ok and ref in UNPUBLISHED_BY_DESIGN
         if show or (not ok and not excused):
@@ -230,10 +496,10 @@ def main(args: argparse.Namespace) -> int:
 
     if known:
         print()
-        print(f"✓ {len(refs) - len(known)} of {len(refs)} image references resolve; "
+        print(f"✓ {len(named_at) - len(known)} of {len(named_at)} image references resolve; "
               f"{len(known)} recorded above as a known gap")
     else:
-        print(f"✓ all {len(refs)} image references resolve")
+        print(f"✓ all {len(named_at)} image references resolve")
     return 0
 
 
@@ -247,6 +513,8 @@ def _parse_args() -> argparse.Namespace:
     ap.add_argument('--list', action='store_true', help='print every image reference examined, not only the failures')
     ap.add_argument('--offline', action='store_true',
                     help='enumerate and cross-check the references without asking a registry')
+    ap.add_argument('--self-test', action='store_true',
+                    help='check the reference parsing and the release rules against fixed input')
     return ap.parse_args()
 
 

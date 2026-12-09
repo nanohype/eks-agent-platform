@@ -989,14 +989,16 @@ jobs:
   # exists — so `appVersion` can drift arbitrarily far ahead of the newest
   # published operator tag while every other gate stays green.
   #
-  # Keep this job name stable — it is a required status check on main, and it is
-  # what makes tag-only releases safe. release.yaml builds on tags only, so
-  # nothing downstream repairs a chart that points at an unpublished image; this
-  # is the thing that stops one merging.
-  # Enumeration only — the half that is a fact about THIS commit. Whether a
-  # registry can serve the reference is a fact about the world, and a merge that
-  # fails because GHCR had an outage teaches people to bypass the gate rather
-  # than to fix anything. That half moved to chart-drift.yaml's schedule.
+  # This job is the half of that question a commit decides, and the merge gate
+  # needs it: every reference names its release by an explicit tag that is not
+  # `latest`, the operator's tag is appVersion, and each image repository is
+  # named at one tag. Whether a registry serves the reference is a fact about
+  # the world, and a merge that fails because GHCR had an outage teaches people
+  # to bypass the gate rather than to fix anything, so this job asks no
+  # registry. The registry half runs from image-refs-registry.yaml on each push
+  # to main and weekly, and from chart-drift.yaml weekly. The controls job also
+  # runs it, on the pull request's tree, for its positive control, so through
+  # that job a chart that names an unpublished image fails the merge gate.
   image-refs:
     name: image references are internally consistent
     runs-on: ubuntu-latest
@@ -1004,6 +1006,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
+      - run: ./scripts/check-image-refs.py --self-test
       - run: ./scripts/check-image-refs.py --offline --list
 
   helm:
