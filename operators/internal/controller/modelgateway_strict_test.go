@@ -178,9 +178,10 @@ func TestARefusedWriteFailsThePass(t *testing.T) {
 	}
 }
 
-// A refusal longer than a condition holds is written cut to fit, not refused
-// with the status write that reports it. The API server's text is its own,
-// and a CRD with many fields can be refused at length.
+// A refusal longer than a condition holds is written cut to fit, at the length
+// every CRD holds a condition's message to (TestConditionMessageMaxIsEveryCRDsLimit),
+// with the cut marked. The API server's text is its own, and a CRD with many
+// fields can be refused at length.
 func TestARefusalLongerThanAConditionHoldsIsWrittenCut(t *testing.T) {
 	s := mgwScheme(t)
 	mg := twoRouteGateway()

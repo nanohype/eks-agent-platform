@@ -561,8 +561,6 @@ func setVClusterReady(p *platformv1alpha1.Platform, status metav1.ConditionStatu
 	})
 }
 
-// upsertCondition adds or replaces a Condition by Type, preserving
-// LastTransitionTime when Status hasn't changed (standard k8s pattern).
 // recordWarning emits a Warning event against the Platform, no-oping when no
 // recorder is wired. Unit tests construct the reconciler directly and do not all
 // need an event sink; making the nil check the helper's job keeps that from
@@ -618,7 +616,13 @@ func capabilitiesGrantedCondition(p *platformv1alpha1.Platform, ungranted []plat
 	return cond
 }
 
+// upsertCondition adds or replaces a Condition by Type, preserving
+// LastTransitionTime when Status hasn't changed (standard k8s pattern). Every
+// condition the operator writes goes through here, so here its message is cut
+// to fit (boundedConditionMessage): a message carrying another system's text
+// would otherwise get the whole status write refused.
 func upsertCondition(conditions *[]metav1.Condition, cond metav1.Condition) {
+	cond.Message = boundedConditionMessage(cond.Message)
 	for i, existing := range *conditions {
 		if existing.Type == cond.Type {
 			if existing.Status == cond.Status {

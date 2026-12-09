@@ -176,13 +176,25 @@ var evalIdentityUnboundTotal = prometheus.NewCounterVec(
 // because the operator is stopping is not counted. Zero is the healthy value.
 var baselineGuardrailUnreadableTotal = newBaselineGuardrailUnreadableTotal()
 
+// baselineUnreadableCounter is agents_baseline_guardrail_unreadable_total with
+// one counter per reason, each created with it. A read is counted through its
+// reason's field, so every reason counted is one the counter starts with.
+type baselineUnreadableCounter struct {
+	vec *prometheus.CounterVec
+	// readFailed: the read itself failed.
+	readFailed prometheus.Counter
+	// notApplicable: SSM answered with no baseline a route can carry, while the
+	// reconciler held one that can.
+	notApplicable prometheus.Counter
+}
+
 // newBaselineGuardrailUnreadableTotal builds the counter with every reason
 // already at zero. A labelled series is exported only once its label value is
 // first used, and increase() over a series that first appears at an event reads
 // that event as where it starts, not as an increase, so a rule over a counter
-// with no series yet misses the first read it could not use. The reasons are a
-// closed set, so each can be exported from the start.
-func newBaselineGuardrailUnreadableTotal() *prometheus.CounterVec {
+// with no series yet misses the first read it could not use. Creating each
+// reason's counter here exports its series from the start.
+func newBaselineGuardrailUnreadableTotal() baselineUnreadableCounter {
 	vec := prometheus.NewCounterVec(
 		prometheus.CounterOpts{
 			Name: "agents_baseline_guardrail_unreadable_total",
@@ -190,10 +202,11 @@ func newBaselineGuardrailUnreadableTotal() *prometheus.CounterVec {
 		},
 		[]string{"reason"},
 	)
-	for _, reason := range baselineUnreadableReasons {
-		vec.WithLabelValues(reason)
+	return baselineUnreadableCounter{
+		vec:           vec,
+		readFailed:    vec.WithLabelValues("read_failed"),
+		notApplicable: vec.WithLabelValues("not_applicable"),
 	}
-	return vec
 }
 
 // forgetPlatformSeries drops every series a Platform owns. Called as the
@@ -219,6 +232,6 @@ func init() {
 		killSwitchUnroutedTotal, fleetReadyAgents, evalSuiteScore,
 		sloBurnRate, sloHoldActive, sloHoldUnobservedTotal,
 		budgetSpendUnreadableTotal, scheduleGroupTagsUnconvergedTotal,
-		evalIdentityUnboundTotal, baselineGuardrailUnreadableTotal,
+		evalIdentityUnboundTotal, baselineGuardrailUnreadableTotal.vec,
 	)
 }

@@ -23,9 +23,10 @@ const conditionMessageMax = 32768
 const conditionMessageCut = " … (cut to fit the condition; the operator's log has the whole text)"
 
 // boundedConditionMessage returns s, or s cut to fit a condition's message
-// with the cut marked. A message carrying text another system wrote, such as
-// the API server's refusal of a rendered resource, has no length of its own
-// to trust. Cut by characters, as the schema counts them, never inside one.
+// with the cut marked. upsertCondition applies it to every condition: a message
+// carrying text another system wrote, such as the API server's refusal of a
+// rendered resource or an AWS error, has no length of its own to trust. Cut by
+// characters, as the schema counts them, never inside one.
 func boundedConditionMessage(s string) string {
 	if utf8.RuneCountInString(s) <= conditionMessageMax {
 		return s
