@@ -17,8 +17,10 @@ import (
 	rbacv1 "k8s.io/api/rbac/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/client-go/tools/events"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
@@ -122,6 +124,43 @@ func TestVClusterSyncProjectAdmitsTheChartAlone(t *testing.T) {
 	}
 	if want := (rbacv1.Subject{Kind: rbacv1.ServiceAccountKind, Name: vclusterSyncServiceAccount, Namespace: ns}); len(rb.Subjects) != 1 || rb.Subjects[0] != want {
 		t.Errorf("the vcluster Application's sync RoleBinding's subjects are %+v, want %+v alone", rb.Subjects, want)
+	}
+}
+
+// TestVClusterSyncProjectRepairsItsBinding: a sync that widens the vcluster
+// Application's binding finds it put back on the next pass, with the
+// SyncBindingRewritten Warning event the Platform's own binding raises.
+func TestVClusterSyncProjectRepairsItsBinding(t *testing.T) {
+	ctx := context.Background()
+	s := vclusterProjectScheme(t)
+	p := syncIdentityPlatform(isolationVCluster)
+	ns := PlatformNamespace(p)
+	subject := rbacv1.Subject{Kind: rbacv1.ServiceAccountKind, Name: vclusterSyncServiceAccount, Namespace: ns}
+	widened := &rbacv1.RoleBinding{
+		ObjectMeta: metav1.ObjectMeta{Name: vclusterSyncServiceAccount, Namespace: ns},
+		RoleRef:    rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: vclusterSyncClusterRole},
+		Subjects:   []rbacv1.Subject{subject, {Kind: rbacv1.GroupKind, APIGroup: rbacv1.GroupName, Name: "system:authenticated"}},
+	}
+	cl := fake.NewClientBuilder().WithScheme(s).WithObjects(widened).Build()
+	rec := events.NewFakeRecorder(8)
+	r := &PlatformReconciler{Client: cl, Scheme: s, Recorder: rec}
+	for range 2 {
+		if err := r.ensureVClusterSyncProject(ctx, p, testVClusterCfg); err != nil {
+			t.Fatalf("ensureVClusterSyncProject: %v", err)
+		}
+	}
+	rb := &rbacv1.RoleBinding{}
+	if err := cl.Get(ctx, client.ObjectKeyFromObject(widened), rb); err != nil {
+		t.Fatalf("get the vcluster Application's sync RoleBinding: %v", err)
+	}
+	if len(rb.Subjects) != 1 || rb.Subjects[0] != subject {
+		t.Errorf("the vcluster Application's sync RoleBinding's subjects are %+v, want %+v alone", rb.Subjects, subject)
+	}
+	if len(rec.Events) != 1 {
+		t.Fatalf("%d events over two passes, want 1: one for the binding written again", len(rec.Events))
+	}
+	if ev := <-rec.Events; !strings.Contains(ev, "Warning SyncBindingRewritten") || !strings.Contains(ev, vclusterSyncServiceAccount) {
+		t.Errorf("event %q, want a SyncBindingRewritten Warning naming %s", ev, vclusterSyncServiceAccount)
 	}
 }
 
