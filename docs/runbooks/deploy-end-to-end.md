@@ -228,28 +228,35 @@ The order:
    - binding itself `edit` or `admin`, or any role whose grants it does not hold, since
      Kubernetes' escalation check holds every Role and RoleBinding a sync writes within
      the tenant-sync grants;
-   - reading another tenant's secrets through an ExternalSecret, since those grants
-     hold no External Secrets kind.
+   - writing an External Secrets kind through a project that admits one, such as a
+     shared `platform`, since those grants hold none. A Platform's own AppProject
+     denies them with the switch on or off.
 5. Sync a tenant's Application and a platform add-on's, and confirm both succeed. A
    tenant Application that writes a kind outside its tier's tenant-sync ClusterRole now
    fails with a forbidden error naming the kind. Widen the role with a ClusterRole
    carrying its aggregation label, as the chart's README describes, though never with
    an External Secrets kind: the External Secrets controller reads with its own role,
    so a tenant's ExternalSecret reaches secrets that are not the tenant's. A tenant
-   chart that ships an ExternalSecret reads those secrets through the Platform's
-   `spec.identity.directSecretReads` instead: its pods read them by the AWS SDK,
-   through the tenant role, from the tenant's own prefix.
-6. Confirm eks-gitops' admission policy refuses, in a tenant namespace, what the
-   tenant-sync grants cannot hold. RBAC grants a kind and a verb, not what an object
-   says, so these stay open with the switch on or off until the policy is enforcing
-   (ADR 0003, Planned hardening). It closes a tenant Application's:
+   chart that ships an ExternalSecret through its Platform's own project fails to sync
+   whatever the role holds, since that project denies it; through a shared project, the
+   role refuses it. Its pods read those secrets through the Platform's
+   `spec.identity.directSecretReads` instead: by the AWS SDK, through the tenant role,
+   from the tenant's own prefix.
+6. Confirm eks-gitops' admission policy enforces every rule ADR 0003's Planned
+   hardening lists for a tenant namespace, and that its `aws-secrets-manager` store's
+   `conditions` leave the tenant namespaces out. RBAC grants a kind and a verb, not
+   what an object says, so these stay open with the switch on or off until the policy
+   is enforcing. It closes a tenant's:
    - pod run under any ServiceAccount but the namespace's tenant runtime account,
      `argocd-sync` and the gateway's `<platform>-gateway` among them, and a
      `kubernetes.io/service-account-token` Secret minted for one;
    - binding of its grants to a subject outside the namespace, such as
      `system:authenticated`;
    - `NetworkPolicy` that declares egress, and update or delete of one the operator
-     wrote.
+     wrote;
+   - pod wearing Envoy Gateway's proxy labels outside Envoy Gateway's own chain;
+   - Cilium or External Secrets kind written directly through the API, which the
+     Platform's AppProject already refuses its Applications.
 
 To back out the switch, set it to `"false"`, and Argo CD syncs with its controller's
 rights again.
