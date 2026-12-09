@@ -121,7 +121,7 @@ func refusingRoutes(err error) interceptor.Funcs {
 // TestARefusedWriteFailsThePass: a write the API server refuses as rendered
 // cannot succeed on a retry, so the pass reports Failed and carries the
 // refusal for the status, and still returns it to be retried and counted. Any
-// other failed write comes back with no phase, as before.
+// other failed write comes back with no phase, for a retry to settle.
 func TestARefusedWriteFailsThePass(t *testing.T) {
 	gk := schema.GroupKind{Group: aiGatewayGV.Group, Kind: "AIGatewayRoute"}
 	route := ctrlTestPlatform + "-gateway"

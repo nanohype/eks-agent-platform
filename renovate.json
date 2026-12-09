@@ -27,14 +27,10 @@
       "groupName": "eval-runner-tools"
     },
     {
-      "description": "The data plane the ModelGateway reconciler renders for travels in its own PR, the three together: Envoy AI Gateway builds on an Envoy Gateway release, whose chart installs a Gateway API release. Each bump leaves the CRDs `make gateway-crds` copies into operators/test/gatewaycontract/testdata at the previous release, so the vendored-CRD drift check fails until the target is re-run, and the gatewaycontract suite then says whether the operator still fits the new CRDs. The docs that name the AI Gateway version move in the same PR.",
+      "description": "Envoy AI Gateway travels in its own PR rather than the all-non-major group. Its pin decides the CRDs `make gateway-crds` copies into operators/test/gatewaycontract/testdata, with those of the Envoy Gateway and Gateway API it runs on, so a bump leaves them at the previous release and the vendored-CRD drift check fails until the target is re-run. The gatewaycontract suite then says whether the operator still fits the new CRDs, and the doc-contract gate fails until the prose that names the AI Gateway version names the new one. That failure has to hold back only this PR.",
       "matchManagers": ["custom.regex"],
       "matchFileNames": ["operators/Makefile"],
-      "matchDepNames": [
-        "github.com/envoyproxy/ai-gateway",
-        "github.com/envoyproxy/gateway",
-        "sigs.k8s.io/gateway-api"
-      ],
+      "matchDepNames": ["github.com/envoyproxy/ai-gateway"],
       "groupName": "gateway-data-plane"
     },
     {
@@ -152,27 +148,11 @@
       "extractVersionTemplate": "^v?(?<version>\\d+\\.\\d+)"
     },
     {
-      "description": "The Envoy AI Gateway release the ModelGateway reconciler renders for. The gatewaycontract suite installs its AIGatewayRoute, AIServiceBackend and BackendSecurityPolicy CRDs, copied out of this module by `make gateway-crds`.",
+      "description": "The Envoy AI Gateway release the ModelGateway reconciler renders for. `make gateway-crds` copies its CRDs, and those of the Envoy Gateway and Gateway API releases it names, into the gatewaycontract suite.",
       "customType": "regex",
       "managerFilePatterns": ["/^operators/Makefile$/"],
       "matchStrings": ["AI_GATEWAY_VERSION \\?= (?<currentValue>v\\S+)"],
       "depNameTemplate": "github.com/envoyproxy/ai-gateway",
-      "datasourceTemplate": "go"
-    },
-    {
-      "description": "The Envoy Gateway release that Envoy AI Gateway builds on. The gatewaycontract suite installs its EnvoyProxy, ClientTrafficPolicy, Backend and BackendTrafficPolicy CRDs, copied out of this module by `make gateway-crds`.",
-      "customType": "regex",
-      "managerFilePatterns": ["/^operators/Makefile$/"],
-      "matchStrings": ["ENVOY_GATEWAY_VERSION \\?= (?<currentValue>v\\S+)"],
-      "depNameTemplate": "github.com/envoyproxy/gateway",
-      "datasourceTemplate": "go"
-    },
-    {
-      "description": "The Gateway API release Envoy Gateway's chart installs. The gatewaycontract suite installs its standard-channel Gateway and BackendTLSPolicy CRDs, copied out of this module by `make gateway-crds`.",
-      "customType": "regex",
-      "managerFilePatterns": ["/^operators/Makefile$/"],
-      "matchStrings": ["GATEWAY_API_VERSION \\?= (?<currentValue>v\\S+)"],
-      "depNameTemplate": "sigs.k8s.io/gateway-api",
       "datasourceTemplate": "go"
     },
     {

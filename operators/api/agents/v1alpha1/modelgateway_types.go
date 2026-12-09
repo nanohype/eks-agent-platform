@@ -234,11 +234,13 @@ type ModelGatewayStatus struct {
 	// re-checked every two minutes and returns to Provisioning when the Gateway
 	// stops being Programmed or a Ready Envoy pod without a ready extproc
 	// appears. Failed means the API server refused one of the gateway's
-	// resources as rendered, for a field its CRD does not define or a value its
-	// schema does not admit, so the Envoy Gateway, Envoy AI Gateway or Gateway
-	// API installed is not the version the operator renders for;
-	// RoutesReconciled names the resource and the refusal. A Failed gateway is
-	// retried, and moves on once the API server takes every resource.
+	// resources as rendered, and RoutesReconciled names the resource and the
+	// refusal. A field its CRD does not define means the Envoy Gateway, Envoy AI
+	// Gateway or Gateway API installed is not the release the operator renders
+	// for. A value its schema does not admit is the ModelGateway asking for more
+	// than that release holds, such as more routes than one AIGatewayRoute
+	// takes. A Failed gateway is retried, and moves on once the API server takes
+	// every resource.
 	// +optional
 	Phase string `json:"phase,omitempty"`
 

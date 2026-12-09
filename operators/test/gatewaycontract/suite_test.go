@@ -28,7 +28,6 @@ import (
 	"path/filepath"
 	"testing"
 
-	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
@@ -48,7 +47,7 @@ var (
 // plane's. Without the control-plane binaries it skips, as the conformance
 // suite does, so `go test ./...` passes on a clean checkout. This suite adds
 // too little coverage for the coverage floor to notice it skipping, so CI sets
-// REQUIRE_ENVTEST, which turns the skip into a failure.
+// REQUIRE_ENVTEST, which turns the skip into a failure in every envtest suite.
 func TestMain(m *testing.M) {
 	if os.Getenv("KUBEBUILDER_ASSETS") == "" {
 		if os.Getenv("REQUIRE_ENVTEST") != "" {
@@ -63,7 +62,6 @@ func TestMain(m *testing.M) {
 
 	scheme = runtime.NewScheme()
 	utilruntime.Must(clientgoscheme.AddToScheme(scheme))
-	utilruntime.Must(apiextensionsv1.AddToScheme(scheme))
 	utilruntime.Must(platformv1alpha1.AddToScheme(scheme))
 	utilruntime.Must(agentsv1alpha1.AddToScheme(scheme))
 

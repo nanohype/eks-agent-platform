@@ -929,9 +929,11 @@ type gatewayReconcileResult struct {
 }
 
 // refusedByAPIServer reports whether a write failed because the API server
-// refused the object itself: BadRequest is strict field validation refusing a
-// field the CRD does not define, and Invalid is schema validation refusing a
-// value. Sending the same object again cannot change either answer.
+// refused the object itself. Strict field validation answers a field the CRD
+// does not define with BadRequest. Schema validation answers a value, a list
+// longer than its maxItems or a broken CEL rule with Invalid. An admission
+// webhook's denial is BadRequest unless the webhook names another status.
+// Sending the same object again changes none of those answers.
 func refusedByAPIServer(err error) bool {
 	return apierrors.IsBadRequest(err) || apierrors.IsInvalid(err)
 }

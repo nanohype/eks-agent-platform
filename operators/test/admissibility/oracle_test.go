@@ -72,6 +72,12 @@ var (
 
 func TestMain(m *testing.M) {
 	if os.Getenv("KUBEBUILDER_ASSETS") == "" {
+		// CI sets REQUIRE_ENVTEST, under which a missing API server fails the
+		// suite rather than skipping it.
+		if os.Getenv("REQUIRE_ENVTEST") != "" {
+			fmt.Fprintln(os.Stderr, "admissibility: REQUIRE_ENVTEST is set and KUBEBUILDER_ASSETS is not, so the suite cannot run.")
+			os.Exit(1)
+		}
 		fmt.Fprintln(os.Stderr,
 			"admissibility: KUBEBUILDER_ASSETS is unset, so there is no API server to be the authority — skipping.\n"+
 				"Run `make test`, which resolves the control-plane binaries via setup-envtest.")

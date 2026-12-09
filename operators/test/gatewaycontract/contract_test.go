@@ -13,11 +13,11 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
-	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -88,12 +88,12 @@ func TestEveryRouteFitsTheDataPlaneCRDs(t *testing.T) {
 }
 
 // TestADataPlaneWithoutBodyMutationFailsTheGateway is what strict validation is
-// for. On an Envoy AI Gateway whose AIGatewayRoute has no bodyMutation, the API
-// server used to drop the field from every route and store the rest, and the
-// gateway went on reporting every route guarded. Here the gateway renders
-// against the full CRD and reports every route guarded; the CRD then loses the
-// field, and the next pass is refused, names the field, and withdraws the
-// claim.
+// for. Written without it, a route carrying bodyMutation on an Envoy AI Gateway
+// whose AIGatewayRoute has no such field is stored without the field, and the
+// gateway goes on reporting every route guarded. Here the gateway renders
+// against the full CRD and reports every route guarded. The CRD then loses the
+// field, and the next pass must be refused, name the field and withdraw the
+// claim. With the field back, the pass after that must recover.
 func TestADataPlaneWithoutBodyMutationFailsTheGateway(t *testing.T) {
 	ctx := context.Background()
 	ref := &agentsv1alpha1.GuardrailRef{Name: "routegr", Version: 7}
@@ -108,7 +108,7 @@ func TestADataPlaneWithoutBodyMutationFailsTheGateway(t *testing.T) {
 		t.Fatalf("before the CRD changes, GuardrailUnenforced %s/%s, want False", c.Status, c.Reason)
 	}
 
-	serveRoutesWithoutBodyMutation(ctx, t)
+	restore := serveRoutesWithoutBodyMutation(ctx, t)
 
 	err := pass(ctx, mg)
 	if !apierrors.IsBadRequest(err) || !strings.Contains(err.Error(), "bodyMutation") {
@@ -131,6 +131,17 @@ func TestADataPlaneWithoutBodyMutationFailsTheGateway(t *testing.T) {
 	}
 	if msg := condition(got, "RoutesReconciled").Message; !strings.Contains(msg, "AIGatewayRoute") || !strings.Contains(msg, "bodyMutation") {
 		t.Errorf("RoutesReconciled message %q does not name the resource and the field", msg)
+	}
+
+	// The data plane moves back to a release with the field.
+	restore()
+	if err := pass(ctx, mg); err != nil {
+		t.Fatalf("pass after the CRD regained bodyMutation: %v", err)
+	}
+	got = fetch(ctx, t, mg)
+	if c := condition(got, "GuardrailUnenforced"); got.Status.Phase != "Provisioning" || c.Status != metav1.ConditionFalse {
+		t.Errorf("after the CRD regained the field: phase %q, GuardrailUnenforced %s/%s; want Provisioning with every route guarded",
+			got.Status.Phase, c.Status, c.Reason)
 	}
 }
 
@@ -252,7 +263,9 @@ func storedBackendRefs(ctx context.Context, t *testing.T, mg *agentsv1alpha1.Mod
 	route := &unstructured.Unstructured{}
 	route.SetAPIVersion("aigateway.envoyproxy.io/v1beta1")
 	route.SetKind("AIGatewayRoute")
-	key := types.NamespacedName{Namespace: "tenants-" + mg.Spec.PlatformRef.Name, Name: mg.Spec.PlatformRef.Name + "-gateway"}
+	platform := &platformv1alpha1.Platform{ObjectMeta: metav1.ObjectMeta{Name: mg.Spec.PlatformRef.Name}}
+	// The reconciler names the route after the Platform's gateway.
+	key := types.NamespacedName{Namespace: controller.PlatformNamespace(platform), Name: platform.Name + "-gateway"}
 	if err := k8sClient.Get(ctx, key, route); err != nil {
 		t.Fatalf("get AIGatewayRoute: %v", err)
 	}
@@ -275,41 +288,75 @@ func storedBackendRefs(ctx context.Context, t *testing.T, mg *agentsv1alpha1.Mod
 	return refs
 }
 
+// crdGVK is the CustomResourceDefinition kind, read and written as
+// unstructured so the suite needs no typed apiextensions client.
+var crdGVK = schema.GroupVersionKind{Group: "apiextensions.k8s.io", Version: "v1", Kind: "CustomResourceDefinition"}
+
+// backendRefProperties is where a CRD version's schema lists an AIGatewayRoute
+// backend reference's fields.
+var backendRefProperties = []string{"schema", "openAPIV3Schema", "properties", "spec", "properties", "rules", "items", "properties", "backendRefs", "items", "properties"}
+
 // serveRoutesWithoutBodyMutation serves the AIGatewayRoute CRD without the
 // backend reference's bodyMutation, as an Envoy AI Gateway that predates the
-// field does, and restores it when the test ends.
-func serveRoutesWithoutBodyMutation(ctx context.Context, t *testing.T) {
+// field does. It returns a function that restores the CRD and waits for the API
+// server to serve the field again; the test's cleanup calls it too, so a test
+// that stops early still leaves the CRD whole.
+func serveRoutesWithoutBodyMutation(ctx context.Context, t *testing.T) func() {
 	t.Helper()
-	crd := &apiextensionsv1.CustomResourceDefinition{}
+	crd := &unstructured.Unstructured{}
+	crd.SetGroupVersionKind(crdGVK)
 	if err := k8sClient.Get(ctx, client.ObjectKey{Name: routeCRD}, crd); err != nil {
 		t.Fatalf("get CRD: %v", err)
 	}
-	original := crd.Spec.DeepCopy()
-	for _, v := range crd.Spec.Versions {
-		backendRef := v.Schema.OpenAPIV3Schema.Properties["spec"].Properties["rules"].Items.Schema.Properties["backendRefs"].Items.Schema
-		if _, ok := backendRef.Properties["bodyMutation"]; !ok {
-			t.Fatalf("version %s of %s has no bodyMutation to remove", v.Name, routeCRD)
+	original, _, _ := unstructured.NestedFieldCopy(crd.Object, "spec")
+	versions, _, _ := unstructured.NestedSlice(crd.Object, "spec", "versions")
+	for _, v := range versions {
+		version := v.(map[string]any)
+		props, found, err := unstructured.NestedMap(version, backendRefProperties...)
+		if err != nil || !found {
+			t.Fatalf("version %v of %s lists no backend reference fields: %v", version["name"], routeCRD, err)
 		}
-		delete(backendRef.Properties, "bodyMutation")
+		if _, ok := props["bodyMutation"]; !ok {
+			t.Fatalf("version %v of %s has no bodyMutation to remove", version["name"], routeCRD)
+		}
+		delete(props, "bodyMutation")
+		if err := unstructured.SetNestedMap(version, props, backendRefProperties...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := unstructured.SetNestedSlice(crd.Object, versions, "spec", "versions"); err != nil {
+		t.Fatal(err)
 	}
 	if err := k8sClient.Update(ctx, crd); err != nil {
 		t.Fatalf("update CRD: %v", err)
 	}
-	t.Cleanup(func() {
+	awaitBodyMutation(ctx, t, false)
+
+	restored := false
+	restore := func() {
+		if restored {
+			return
+		}
+		restored = true
 		ctx := context.Background()
-		crd := &apiextensionsv1.CustomResourceDefinition{}
+		crd := &unstructured.Unstructured{}
+		crd.SetGroupVersionKind(crdGVK)
 		if err := k8sClient.Get(ctx, client.ObjectKey{Name: routeCRD}, crd); err != nil {
 			t.Errorf("get CRD to restore it: %v", err)
 			return
 		}
-		crd.Spec = *original
+		if err := unstructured.SetNestedField(crd.Object, original, "spec"); err != nil {
+			t.Errorf("restore CRD spec: %v", err)
+			return
+		}
 		if err := k8sClient.Update(ctx, crd); err != nil {
 			t.Errorf("restore CRD: %v", err)
 			return
 		}
 		awaitBodyMutation(ctx, t, true)
-	})
-	awaitBodyMutation(ctx, t, false)
+	}
+	t.Cleanup(restore)
+	return restore
 }
 
 // awaitBodyMutation waits until the API server takes, or refuses, a strict

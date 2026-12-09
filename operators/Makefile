@@ -8,13 +8,11 @@ ENVTEST ?= go tool setup-envtest
 CRD_REF_DOCS ?= go tool crd-ref-docs
 ENVTEST_K8S_VERSION ?= 1.37
 
-# The data plane the ModelGateway reconciler renders for, whose CRDs the
-# gatewaycontract suite installs. Envoy AI Gateway v1.3.0 builds on Envoy
-# Gateway v1.10.0, whose chart installs Gateway API v1.6.1. Gateway API's
-# standard channel is taken: every channel serves its fields.
+# The Envoy AI Gateway the ModelGateway reconciler renders for. The
+# gatewaycontract suite installs its CRDs and those of the Envoy Gateway and
+# Gateway API it runs on, which `make gateway-crds` reads from it rather than
+# pinning them here.
 AI_GATEWAY_VERSION ?= v1.3.0
-ENVOY_GATEWAY_VERSION ?= v1.10.0
-GATEWAY_API_VERSION ?= v1.6.1
 GATEWAY_CRDS := test/gatewaycontract/testdata/crds
 
 .PHONY: help
@@ -66,21 +64,39 @@ coverage-check: test ## Enforce per-package + security-critical coverage floors
 	go run ./hack/coverage-check cover.out
 
 .PHONY: gateway-crds
+# The Envoy Gateway is the release Envoy AI Gateway's go.mod requires, and the
+# Gateway API is the release that Envoy Gateway's chart installs, which its
+# bundle-version annotation names. Gateway API's standard channel is taken:
+# every channel serves its fields.
+#
 # Each file is copied unchanged out of its module, which the go command checks
-# against the checksum database as it downloads. CI runs this and fails on any
-# difference, so a vendored CRD cannot be edited to let a rendered field pass.
+# against the checksum database as it downloads. The target refuses a directory
+# holding any file it does not copy, since envtest would install that file too.
+# CI runs it and fails on any difference, so a vendored CRD cannot be edited, or
+# shadowed by another, to let a rendered field through.
 gateway-crds: ## Copy the data-plane CRDs the gatewaycontract suite installs out of their modules
-	go mod download github.com/envoyproxy/ai-gateway@$(AI_GATEWAY_VERSION) \
-	  github.com/envoyproxy/gateway@$(ENVOY_GATEWAY_VERSION) sigs.k8s.io/gateway-api@$(GATEWAY_API_VERSION)
-	mkdir -p $(GATEWAY_CRDS)
 	@set -euo pipefail; mods="$$(go env GOMODCACHE)"; \
-	  aig="$$mods/github.com/envoyproxy/ai-gateway@$(AI_GATEWAY_VERSION)/manifests/charts/ai-gateway-crds-helm/templates"; \
-	  eg="$$mods/github.com/envoyproxy/gateway@$(ENVOY_GATEWAY_VERSION)/charts/gateway-helm/charts/crds/crds/generated"; \
-	  gapi="$$mods/sigs.k8s.io/gateway-api@$(GATEWAY_API_VERSION)/config/crd/standard"; \
-	  cp "$$aig"/aigateway.envoyproxy.io_{aigatewayroutes,aiservicebackends,backendsecuritypolicies}.yaml \
-	     "$$eg"/gateway.envoyproxy.io_{envoyproxies,clienttrafficpolicies,backends,backendtrafficpolicies}.yaml \
-	     "$$gapi"/gateway.networking.k8s.io_{gateways,backendtlspolicies}.yaml \
-	     $(GATEWAY_CRDS)/; \
+	  go mod download github.com/envoyproxy/ai-gateway@$(AI_GATEWAY_VERSION); \
+	  aig="$$mods/github.com/envoyproxy/ai-gateway@$(AI_GATEWAY_VERSION)"; \
+	  eg_version="$$(awk '$$1 == "github.com/envoyproxy/gateway" { print $$2; exit }' "$$aig/go.mod")"; \
+	  [ -n "$$eg_version" ] || { echo "Envoy AI Gateway $(AI_GATEWAY_VERSION)'s go.mod requires no Envoy Gateway" >&2; exit 1; }; \
+	  go mod download "github.com/envoyproxy/gateway@$$eg_version"; \
+	  eg="$$mods/github.com/envoyproxy/gateway@$$eg_version"; \
+	  gapi_version="$$(sed -n 's/^ *gateway.networking.k8s.io\/bundle-version: *//p' "$$eg/charts/gateway-helm/charts/crds/crds/gatewayapi-crds.yaml" | sort -u)"; \
+	  case "$$gapi_version" in v[0-9]*) ;; *) echo "Envoy Gateway $$eg_version's chart names no single Gateway API release: '$$gapi_version'" >&2; exit 1;; esac; \
+	  go mod download "sigs.k8s.io/gateway-api@$$gapi_version"; \
+	  gapi="$$mods/sigs.k8s.io/gateway-api@$$gapi_version"; \
+	  echo "Envoy AI Gateway $(AI_GATEWAY_VERSION), Envoy Gateway $$eg_version, Gateway API $$gapi_version"; \
+	  crds=( "$$aig"/manifests/charts/ai-gateway-crds-helm/templates/aigateway.envoyproxy.io_{aigatewayroutes,aiservicebackends,backendsecuritypolicies}.yaml \
+	         "$$eg"/charts/gateway-helm/charts/crds/crds/generated/gateway.envoyproxy.io_{envoyproxies,clienttrafficpolicies,backends,backendtrafficpolicies}.yaml \
+	         "$$gapi"/config/crd/standard/gateway.networking.k8s.io_{gateways,backendtlspolicies}.yaml ); \
+	  mkdir -p $(GATEWAY_CRDS); \
+	  shopt -s nullglob dotglob; \
+	  for f in $(GATEWAY_CRDS)/*; do \
+	    known=; for c in "$${crds[@]}"; do [ "$${c##*/}" = "$${f##*/}" ] && known=1; done; \
+	    [ -n "$$known" ] || { echo "$$f is not a CRD this target copies: take it out, or copy it here" >&2; exit 1; }; \
+	  done; \
+	  cp "$${crds[@]}" $(GATEWAY_CRDS)/; \
 	  chmod 0644 $(GATEWAY_CRDS)/*.yaml
 
 .PHONY: test-conformance

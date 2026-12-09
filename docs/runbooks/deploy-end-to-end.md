@@ -283,10 +283,13 @@ no Ready, non-terminating Envoy pod of the Gateway was found, and
 request yet. `Unknown`/`EnvoyPodsUnreadable` means the operator could not read
 those pods at all — check its pods `get`/`list` grant and its log — and holds
 `Provisioning`, with nothing published, until a read succeeds. A ModelGateway at
-`Failed` had a resource refused by the API server, which `RoutesReconciled`
-names with the field or value it refused: the Envoy Gateway, Envoy AI Gateway or
-Gateway API installed is not the version the operator renders for. Tenant
-`/readyz` green.
+`Failed` had a resource refused by the API server, and `RoutesReconciled` names
+it with the field or value refused. A field the CRD does not define means the
+Envoy Gateway, Envoy AI Gateway or Gateway API installed is not the release the
+operator renders for. A value it does not admit is the ModelGateway asking for
+more than that release holds, such as more than 15 routes on one gateway, the
+most an `AIGatewayRoute` takes in Envoy AI Gateway v1.3.0. Tenant `/readyz`
+green.
 
 `ExtProcNotInjected` for a minute or so on a new gateway is usually expected,
 not a fault. Envoy AI Gateway injects the extproc only when a pod is created, and

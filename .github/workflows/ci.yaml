@@ -1144,9 +1144,10 @@ jobs:
       # python3 is absent into a failure: that test runs the splice gate's tag
       # grammar beside the step harness's. The runner image ships python3, and
       # the comparison needs no package beyond it.
-      # REQUIRE_ENVTEST does the same for the gatewaycontract suite, which skips
-      # without an API server and adds too little coverage for the floors to
-      # notice it gone.
+      # REQUIRE_ENVTEST does the same for the envtest suites (conformance,
+      # admissibility and gatewaycontract), which skip without an API server.
+      # The coverage floors would notice the conformance suite gone; the other
+      # two add too little coverage for that.
       - name: go test with envtest + coverage floors
         env:
           REQUIRE_PROMTOOL: "1"
@@ -1174,8 +1175,9 @@ jobs:
   #
   # The data-plane CRDs the gatewaycontract suite installs are not generated
   # here but copied from their upstream modules (make gateway-crds). They are
-  # held to those modules the same way, so a CRD edited to let a rendered field
-  # through fails here instead of hiding the field from the suite.
+  # held to those modules the same way: a CRD edited to let a rendered field
+  # through shows as a difference, and a file beside them that the target does
+  # not copy, which envtest would also install, fails the target itself.
   crd-docs:
     name: crd reference in sync
     runs-on: ubuntu-latest
