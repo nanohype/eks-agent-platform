@@ -58,9 +58,8 @@ import (
 // NetworkPolicy or a CiliumNetworkPolicy — belongs here; one that only reads
 // them, or deletes one by name, does not. Each network policy renderer sits in
 // a file of its own beside the reconciler that calls it, so an entry holds the
-// renderers without the reconcilers around them. metrics_scrapers.go also holds
-// the scraper list's parser, and cilium_egress.go the collector constants the
-// OTLP exporter's address is built from, both at the same floor.
+// renderers without the reconcilers around them, and metrics_scrapers.go also
+// the scraper list's parser, at the same floor.
 // TestAuthorizationRenderersCarryTheFileFloor parses internal/ and fails when a
 // file it detects rendering one has no entry at 100.
 //

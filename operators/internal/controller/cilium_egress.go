@@ -18,22 +18,6 @@ import (
 // "cilium" — the CNI on every cluster this operator runs on).
 const NetworkEngineCilium = "cilium"
 
-// collectorNamespace is where the OTel collector gateway runs, and therefore
-// the only namespace a workload's OTLP egress rule may name.
-//
-// It is a constant shared by every policy that opens OTLP rather than a
-// literal repeated per rule: telemetry failing is silent by construction —
-// pods stay healthy, the collector stays healthy, and nothing arrives — so a
-// single rule naming the wrong namespace has no symptom to notice. One
-// definition is checkable against the catalog; four literals are not.
-const collectorNamespace = "monitoring"
-
-// OTLP receiver ports on that collector: gRPC and HTTP.
-const (
-	otlpGRPCPort = 4317
-	otlpHTTPPort = 4318
-)
-
 // The wire ports of the datastore kinds that speak their own protocol.
 //
 // A tenant declares its stateful substrate in spec.datastores, the

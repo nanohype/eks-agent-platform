@@ -256,13 +256,13 @@ fi
 # silent-absence failure this gate exists to catch. Let the variable come back
 # empty and let the explicit branches below say which side went missing.
 collector_ns=$(grep -oE 'collectorNamespace = "[a-z0-9-]+"' \
-  operators/internal/controller/cilium_egress.go 2>/dev/null | head -1 \
+  operators/internal/controller/otel.go 2>/dev/null | head -1 \
   | sed 's/.*"\(.*\)"/\1/' || true)
 chart_ns=$(grep -oE '^[[:space:]]*observabilityNamespace: [a-z0-9-]+' \
   charts/bedrock-egress/values.yaml 2>/dev/null | head -1 | awk '{print $2}' || true)
 
 if [ -z "$collector_ns" ]; then
-  echo "cilium_egress.go declares no collectorNamespace; this gate cannot compare anything"
+  echo "otel.go declares no collectorNamespace; this gate cannot compare anything"
   fail=1
 elif [ -z "$chart_ns" ]; then
   echo "charts/bedrock-egress/values.yaml declares no observabilityNamespace"
@@ -285,7 +285,7 @@ fi
 # opening 4319 to a collector listening on 4317 is a valid NetworkPolicy, admits
 # nothing, and looks exactly like a collector that is simply quiet.
 go_ports=$(grep -oE 'otlp(GRPC|HTTP)Port = [0-9]+' \
-  operators/internal/controller/cilium_egress.go 2>/dev/null \
+  operators/internal/controller/otel.go 2>/dev/null \
   | grep -oE '[0-9]+' | sort -n | tr '\n' ' ' | sed 's/ $//' || true)
 
 # Only the ports inside the rule that names the observability namespace. The
@@ -300,7 +300,7 @@ ref_ports=$(awk '
   | sort -n | tr '\n' ' ' | sed 's/ $//' || true)
 
 if [ -z "$go_ports" ]; then
-  echo "cilium_egress.go declares no otlpGRPCPort/otlpHTTPPort; this gate cannot compare anything"
+  echo "otel.go declares no otlpGRPCPort/otlpHTTPPort; this gate cannot compare anything"
   fail=1
 elif [ -z "$ref_ports" ]; then
   echo "charts/bedrock-egress/templates/networkpolicy-template.yaml opens no port toward the"
@@ -323,7 +323,7 @@ fi
 # reader is most likely to act on.
 arch_line=$(grep -oE 'agent pod → OTLP \([^)]*\)' ARCHITECTURE.md 2>/dev/null | head -1 || true)
 grpc_port=$(grep -oE 'otlpGRPCPort = [0-9]+' \
-  operators/internal/controller/cilium_egress.go 2>/dev/null | grep -oE '[0-9]+' || true)
+  operators/internal/controller/otel.go 2>/dev/null | grep -oE '[0-9]+' || true)
 
 if [ -z "$arch_line" ]; then
   echo "ARCHITECTURE.md no longer states the OTLP destination; this gate cannot compare it"

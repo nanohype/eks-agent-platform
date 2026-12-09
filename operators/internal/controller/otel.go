@@ -22,6 +22,22 @@ import (
 // so its own workloads honor the same contract it holds tenants to.
 const otelResourceAttrsEnvName = "OTEL_RESOURCE_ATTRIBUTES"
 
+// collectorNamespace is where the OTel collector gateway runs, and therefore
+// the only namespace a workload's OTLP egress rule may name.
+//
+// It is a constant shared by every policy that opens OTLP rather than a
+// literal repeated per rule: telemetry failing is silent by construction —
+// pods stay healthy, the collector stays healthy, and nothing arrives — so a
+// single rule naming the wrong namespace has no symptom to notice. One
+// definition is checkable against the catalog; four literals are not.
+const collectorNamespace = "monitoring"
+
+// OTLP receiver ports on that collector: gRPC and HTTP.
+const (
+	otlpGRPCPort = 4317
+	otlpHTTPPort = 4318
+)
+
 // The OTLP export destination, stamped on every pod the operator builds.
 //
 // Without it an OTel SDK falls back to localhost:4317, where nothing listens —
