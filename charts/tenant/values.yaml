@@ -84,8 +84,8 @@ identity:
   # twice). The grant is GetSecretValue/DescribeSecret on exactly these names —
   # no wildcard. This is how the tenant's pods read its own application
   # secrets: its Applications may write no External Secrets kind, which the
-  # Platform's AppProject denies, since each reads with the External Secrets
-  # controller's own identity, past the tenant's secrets. Leaving this empty
+  # Platform's AppProject denies, since each reaches Secrets Manager with the
+  # External Secrets controller's own identity. Leaving this empty
   # leaves the tenant role no grant on an application secret; each relational
   # datastore below still grants read on its own RDS-managed master secret.
   # At most 16.

@@ -18,8 +18,8 @@ import (
 // access to the specific application secrets its pods resolve directly through
 // the pod role, declared in spec.identity.directSecretReads. It is a tenant's
 // one path to its own application secrets: the Platform's AppProject denies
-// every External Secrets kind, since each reads with the External Secrets
-// controller's own identity, past the tenant's secrets (ADR 0003). This policy
+// every External Secrets kind, since each reaches Secrets Manager with the
+// External Secrets controller's own identity (ADR 0003). This policy
 // covers the secrets a pod reads itself via the AWS SDK (rotation-sensitive
 // values cached by VersionId, or config bulk-loaded at startup). Each declared
 // name scopes to the tenant's own <platform>/<env>/<name> secret, so this

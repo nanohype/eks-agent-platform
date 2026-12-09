@@ -44,11 +44,11 @@ rules: []
 #     a bare Pod it ships is created and deleted, not changed in place;
 #   - DaemonSets, which would place a tenant pod on every node;
 #   - ResourceQuota and LimitRange, which the operator owns;
-#   - the gateway and Cilium groups, which the AppProject denies outright;
-#   - the External Secrets group. The External Secrets controller reads
-#     Secrets Manager with its own role, and the catalog's ClusterSecretStore
-#     admits every namespace, so a tenant's ExternalSecret could read any
-#     secret that role can, another tenant's included.
+#   - the groups the AppProject denies outright: the gateway's, Cilium's, and
+#     every External Secrets group. Each External Secrets kind reaches Secrets
+#     Manager with the External Secrets controller's own role, so a tenant's
+#     ExternalSecret, a SecretStore of its own with no auth, or a generator
+#     could read another tenant's secrets.
 # What these grants cannot hold, because RBAC grants a kind and a verb and not
 # what an object says, eks-gitops' admission policy refuses in a tenant
 # namespace (ADR 0003, Planned hardening):

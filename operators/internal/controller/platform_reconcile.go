@@ -628,12 +628,12 @@ func (r *PlatformReconciler) ensureAppProject(ctx context.Context, p *platformv1
 // ahead of any allow, narrows them, and could cut a workload's telemetry off. No
 // tenant contract ships a Cilium kind.
 //
-// Every External Secrets kind reads with the External Secrets controller's
-// own Pod Identity role, which reads Secrets Manager past the tenant's own
-// secrets: an ExternalSecret naming a store that admits the namespace, a
-// SecretStore of the tenant's own with an AWS provider and no auth, which falls
-// back to that role, a PushSecret, and a generator, which asks that role for a
-// credential. Any of them reads what the controller can, another tenant's
+// Every External Secrets kind reaches Secrets Manager with the External
+// Secrets controller's own Pod Identity role, past the tenant's own secrets: an
+// ExternalSecret naming a store that admits the namespace, a SecretStore of the
+// tenant's own with an AWS provider and no auth, which falls back to that role,
+// a PushSecret, which writes with it, and a generator, which can ask it for a
+// credential. Any of them reaches what the controller can, another tenant's
 // secrets included. The generators sit in groups of their own under the same
 // domain, so the domain's groups are denied as two entries: the group itself,
 // and every group under it. No store reads as a tenant's own role, so a tenant

@@ -95,6 +95,7 @@ vcluster tier's exact grants are scripts/check-vcluster-chart.py's to hold.
 Exits non-zero and names every uncovered permission.
 """
 import argparse
+import fnmatch
 import re
 import subprocess
 import sys
@@ -123,10 +124,9 @@ ANY_NAME = "*"
 # What a tenant's sync identity never holds, in either tier.
 NEVER_VERBS = {"*", "escalate", "bind", "impersonate"}
 OPERATOR_OWNED = {("", "resourcequotas"), ("", "limitranges")}
-# The External Secrets controller reads with its own role, and the catalog's
-# ClusterSecretStore admits every namespace, so any of its kinds in a tenant's
-# hands reaches secrets outside the tenant's own. Its generators sit in groups
-# under the same domain.
+# Each External Secrets kind reaches Secrets Manager with the External Secrets
+# controller's own role, so any of them in a tenant's hands reaches secrets
+# outside the tenant's own. Its generators sit in groups under the same domain.
 EXTERNAL_SECRETS = "external-secrets.io"
 # What the namespace tier never holds: a way into another pod.
 INTO_ANOTHER_POD = {("", "pods/exec"), ("", "pods/attach"), ("", "pods/portforward"),
@@ -303,7 +303,9 @@ def go_constant(name):
 
 
 def denied_groups():
-    """The API groups tenantDeniedNamespacedKinds has the AppProject deny."""
+    """The API group patterns tenantDeniedNamespacedKinds has the AppProject
+    deny. Argo CD matches each as a glob, so "*.example.io" denies every group
+    under example.io and not example.io itself."""
     m = re.search(r"^func tenantDeniedNamespacedKinds\(\) \[\]interface\{\} \{\n(.*?)^\}",
                   RECONCILE_GO.read_text(), re.M | re.S)
     groups = set(re.findall(r'"group":\s*"([^"]+)"', m.group(1))) if m else set()
@@ -335,12 +337,12 @@ def left_out(group, resource, verb, denied, namespace_tier):
         return f"{verb} lets a sync grant or act past the role"
     if "*" in (group, resource):
         return "a wildcard grants kinds the role does not list"
-    if group in denied:
+    if any(fnmatch.fnmatchcase(group, pattern) for pattern in denied):
         return "the AppProject denies this group"
     if (group, resource) in OPERATOR_OWNED:
         return "the operator owns it"
     if group == EXTERNAL_SECRETS or group.endswith("." + EXTERNAL_SECRETS):
-        return "the External Secrets controller reads with its own role, past the tenant's secrets"
+        return "the External Secrets controller reaches Secrets Manager with its own role, past the tenant's secrets"
     if (group, resource) == ("apps", "daemonsets"):
         return "it places a tenant pod on every node"
     if namespace_tier and (group, resource) in INTO_ANOTHER_POD:

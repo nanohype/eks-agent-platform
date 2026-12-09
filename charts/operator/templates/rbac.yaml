@@ -56,12 +56,11 @@ rules:
   - apiGroups: [""]
     resources: ["namespaces", "resourcequotas", "limitranges", "events", "configmaps", "serviceaccounts", "services", "pods"]
     verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
-  # Secrets: read tool-credential Secrets, which are created out of band, and
-  # the vcluster kubeconfig Secret; WRITE the ArgoCD cluster-registration Secret
-  # the vcluster tier creates in the argocd namespace
-  # (argocd.argoproj.io/secret-type: cluster). The operator never mutates a
-  # tenant credential Secret's DATA, but the vcluster cluster-registration
-  # Secret is operator-owned, so the verb set includes writes.
+  # Secrets: read the vcluster kubeconfig Secret, and WRITE the ArgoCD
+  # cluster-registration Secret the vcluster tier creates in the argocd
+  # namespace (argocd.argoproj.io/secret-type: cluster), which the operator
+  # owns. A SandboxPool's key Secrets are named in its pods' environment, never
+  # read.
   - apiGroups: [""]
     resources: ["secrets"]
     verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]

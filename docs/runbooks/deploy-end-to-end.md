@@ -237,8 +237,9 @@ The order:
    carrying its aggregation label, as the chart's README describes, though never with
    an External Secrets kind: the External Secrets controller reads with its own role,
    so a tenant's ExternalSecret reaches secrets that are not the tenant's. A tenant
-   chart that ships an ExternalSecret fails to sync whatever the role holds, since the
-   Platform's AppProject denies it. Its pods read those secrets through the Platform's
+   chart that ships an ExternalSecret through its Platform's own project fails to sync
+   whatever the role holds, since that project denies it; through a shared project, the
+   role refuses it. Its pods read those secrets through the Platform's
    `spec.identity.directSecretReads` instead: by the AWS SDK, through the tenant role,
    from the tenant's own prefix.
 6. Confirm eks-gitops' admission policy enforces every rule ADR 0003's Planned

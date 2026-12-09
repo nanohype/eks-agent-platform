@@ -127,7 +127,7 @@ Six threat categories, evaluated per architecture component.
 | Threat                                                      | STRIDE                     | Mitigation                                                                                                                                                                       |
 | ----------------------------------------------------------- | -------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Tenant A reads Tenant B's S3 prefix                         | **I**nformation Disclosure | The operator's per-tenant bucket-policy statement scopes object access to `tenants/<own-platform-id>/*`, and no other policy the operator generates grants a tenant role access to that bucket, so a cross-tenant read is an implicit deny at S3. This is the ONLY control on that path — KMS cannot discriminate there, because S3's SSE-KMS encryption context is `aws:s3:arn` (the bucket ARN, under a Bucket Key) and every tenant role holds the same `kms:Decrypt` via the baseline. A managed policy attached through `spec.identity.extraPolicyArns` is outside that guarantee: the boundary allows `s3:GetObject` and `kms:Decrypt` on `*`, so whoever writes that field decides whether it opens another tenant's prefix or key. A tenant's own key is separate: its `tenant-key-access` policy names that one key ARN, and the key's policy defers to IAM, so the key isolates tenants as far as the policies on the other tenants' roles do. |
-| Tenant A ships an External Secrets kind → reads Tenant B's secrets with the External Secrets controller's role | **I**nformation Disclosure / **T** | Every External Secrets kind reaches Secrets Manager with the External Secrets controller's own Pod Identity role, which reaches past any one tenant's secrets: an ExternalSecret naming eks-gitops' `aws-secrets-manager` ClusterSecretStore, which admits every namespace until its `conditions` leave the tenant namespaces out; a SecretStore of the tenant's own with an AWS provider and no auth, which falls back to that role; a PushSecret, which writes to Secrets Manager with that role; and a generator, which can ask that role for a credential. The Platform's `AppProject` denies `external-secrets.io` and every group under it, such as `generators.external-secrets.io`, whole (`tenantDeniedNamespacedKinds`), so no tenant Application writes one, with Argo CD's sync impersonation on or off, whichever destination it syncs to. The tenant-sync ClusterRoles grant none of them either (`scripts/check-chart-rbac.py` holds them to that), so once impersonation is on an Application syncing through a shared project, which the `AppProject`'s deny does not reach, is held as well. Unmitigated until eks-gitops' admission policy refuses these kinds in a tenant namespace and its store's `conditions` leave the tenant namespaces out (Planned hardening below): before impersonation a tenant's Application can grant its own workloads these kinds through a Role, or a binding to `edit` or `admin`, into which the External Secrets chart aggregates them by default, and either outlasts the switch; a write made directly through the API is not an Application's. Scoping the store is the precondition that holds an ExternalSecret to nothing, whatever writes it. A tenant's pods read their own secrets through `spec.identity.directSecretReads`, held to the tenant's own prefix. |
+| Tenant A ships an External Secrets kind → reads Tenant B's secrets with the External Secrets controller's role | **I** / **T** | Every External Secrets kind reaches Secrets Manager with the External Secrets controller's own Pod Identity role, which reaches past any one tenant's secrets: an ExternalSecret naming eks-gitops' `aws-secrets-manager` ClusterSecretStore, which admits every namespace until its `conditions` leave the tenant namespaces out; a SecretStore of the tenant's own with an AWS provider and no auth, which falls back to that role; a PushSecret, which writes to Secrets Manager with that role; and a generator, which can ask that role for a credential. The Platform's `AppProject` denies `external-secrets.io` and every group under it, such as `generators.external-secrets.io`, whole (`tenantDeniedNamespacedKinds`), so no Application in a Platform's own project writes one, with Argo CD's sync impersonation on or off, whichever destination it syncs to. The tenant-sync ClusterRoles grant none of them either (`scripts/check-chart-rbac.py` holds them to that), so once impersonation is on an Application syncing through a shared project, which the `AppProject`'s deny does not reach, is held as well. Unmitigated until eks-gitops' admission policy refuses these kinds in a tenant namespace and its store's `conditions` leave the tenant namespaces out (Planned hardening below): before impersonation a tenant's Application can grant its own workloads these kinds through a Role, or a binding to a ClusterRole that grants them: the External Secrets chart's own, or `edit` or `admin`, into which that chart aggregates them by default. Either outlasts the switch; a write made directly through the API is not an Application's. Scoping the store is the precondition that holds an ExternalSecret naming it to nothing, whatever writes it. A tenant's pods read their own secrets through `spec.identity.directSecretReads`, held to the tenant's own prefix. |
 | Tenant A invokes Bedrock with Tenant B's model-access ARNs  | **E**levation of Privilege | Per-tenant roles only attach the Bedrock policies generated for their own Platform. Cross-tenant ARNs aren't in the policy.                                                      |
 | Tenant A reads Tenant B's CloudWatch logs                   | **I**nformation Disclosure | Per-tenant log groups namespaced by `/eks-agent-platform/<cluster>/tenants/<platform-id>/*`. Tenant role only has `logs:PutLogEvents` on its own path.                           |
 | Tenant A's eval run reads or rewrites Tenant B's reports    | **T**ampering              | Each Platform's eval runs hold that Platform's own eval role, whose only S3 grants are read on `<platform>/manifests/*` and write on `<platform>/runs/*` in the shared eval-reports bucket. The bucket is shared, so the role is the only boundary inside it. Its ServiceAccount lives in the eval runtime namespace, which no tenant's AppProject reaches, and the operator replaces any association that binds the account to another role. |
@@ -217,14 +217,17 @@ Planned hardening:
 - [ ] A component tag published through `release.yaml`, so GHCR holds each image as a Sigstore bundle signature and SPDX attestation on its digest
 - [ ] eks-gitops `verify-images` ImageValidatingPolicy on the Kyverno 3.9.2 chart, landing together with the bundle-format signing in `release.yaml`: release-workflow signer and SPDX attestation required, Deny on staging and production, Audit on development
 - [ ] **eks-gitops' tenant admission policy.** This list is its specification, which landing-zone's
-      runbooks and eks-gitops' policies point to. In a tenant namespace (`tenants-*`) it refuses each
-      of these, whether the write creates the object or changes it:
+      runbooks and eks-gitops' policies are to point to. In a tenant namespace (`tenants-*`) it refuses
+      each of these, whether the write creates the object or changes it:
       - **A pod under another account.** A Pod, or a workload's pod template, naming any
         ServiceAccount but the namespace's tenant runtime account, the Platform's `argocd-sync` and
         its gateway's `<platform>-gateway` among them, unless the operator, Envoy Gateway for its
-        proxy, Kubernetes' workload controllers or, on the vcluster tier, its syncer wrote it.
-      - **A token Secret.** A Secret of type `kubernetes.io/service-account-token`, unless the
-        operator, Kubernetes' own controllers or, on the vcluster tier, its syncer wrote it.
+        proxy, Kubernetes' workload controllers or, on the vcluster tier, its syncer wrote it, or the
+        vcluster Application installed the vcluster's control plane as an identity of its own. That
+        identity must not be the tenant's: a rule that admitted the tenant's sync identity would
+        admit every tenant Application.
+      - **A token Secret.** A Secret of type `kubernetes.io/service-account-token`, unless Kubernetes'
+        own controllers or, on the vcluster tier, its syncer wrote it.
       - **A RoleBinding reaching outside the namespace.** One naming a User, a Group other than the
         namespace's own `system:serviceaccounts:<namespace>`, or a ServiceAccount of another
         namespace.
@@ -242,15 +245,16 @@ Planned hardening:
       - **External Secrets.** Any kind in `external-secrets.io` or a group under it, such as
         `generators.external-secrets.io`: an ExternalSecret, a SecretStore, a PushSecret or a
         generator, each of which reaches Secrets Manager with the External Secrets controller's
-        role. Nothing the platform ships writes one there.
+        role, from any identity but that controller's own, which updates and finalizes what is
+        already there. Nothing the platform ships writes one there.
 
       The Platform's `AppProject` already refuses a tenant Application the gateway's, Cilium's and
       External Secrets' groups. The policy holds a write made directly through the API to the same
       rules, and the rules RBAC and the `AppProject` cannot state, since they match kinds and verbs,
       not what an object says
-- [ ] eks-gitops' `aws-secrets-manager` ClusterSecretStore admits no tenant namespace: its `conditions`
-      leave out every namespace the operator labels as a tenant's, so no ExternalSecret in one reads
-      with the External Secrets controller's role, whatever wrote it
+- [ ] eks-gitops' `aws-secrets-manager` ClusterSecretStore admits no tenant namespace (`tenants-*`):
+      its `conditions` leave them out, so no ExternalSecret in one reads through that store, whatever
+      wrote it
 - [ ] Drop from agent-iam the actions no interface in `operators/internal/awsclients/` declares —
       `iam:UntagRole`, `iam:UpdateRole` and `eks:UpdatePodIdentityAssociation` — which takes away
       the operator's path to lifting a suspension

@@ -318,8 +318,9 @@ func TestEnsureAppProjectDeniesTheSameKindsOnTheVClusterTier(t *testing.T) {
 // assertTenantDenyList holds a Platform AppProject's namespaceResourceBlacklist
 // to the groups a tenant's Application may not write, whole, and to
 // nothing else. Then it reads the list as Argo CD does, so what it promises is
-// held directly: the gateway's kinds and Cilium's are refused, and a
-// NetworkPolicy, the ingress a tenant chart ships, stays creatable.
+// held directly: the gateway's kinds, Cilium's and External Secrets' are
+// refused, and a NetworkPolicy, the ingress a tenant chart ships, and a
+// tenant's own Secret stay creatable.
 func assertTenantDenyList(t *testing.T, ap *unstructured.Unstructured) {
 	t.Helper()
 	denied, _, _ := unstructured.NestedSlice(ap.Object, "spec", "namespaceResourceBlacklist")
@@ -337,7 +338,7 @@ func assertTenantDenyList(t *testing.T, ap *unstructured.Unstructured) {
 	}
 
 	routes := "a tenant Application could create a route naming another tenant's Gateway as parentRef"
-	secrets := "it reads with the External Secrets controller's role, another tenant's secrets included"
+	secrets := "it reaches Secrets Manager with the External Secrets controller's role, another tenant's secrets included"
 	for _, c := range []struct {
 		group, kind string
 		refused     bool
