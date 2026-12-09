@@ -374,18 +374,18 @@ func (r *PlatformReconciler) ensureTenantIngressPolicy(ctx context.Context, p *p
 	}
 	tcp := corev1.ProtocolTCP
 	gatewayPort := intstr.FromInt(8080)
-	ingress := []networkingv1.NetworkPolicyIngressRule{{
-		// The gateway, from this namespace only. A peer with no
-		// NamespaceSelector means "this namespace".
+	// The gateway, from this namespace only. A peer with no NamespaceSelector
+	// means "this namespace".
+	gateway := networkingv1.NetworkPolicyIngressRule{
 		From: []networkingv1.NetworkPolicyPeer{{
 			PodSelector: &metav1.LabelSelector{},
 		}},
 		Ports: []networkingv1.NetworkPolicyPort{
 			{Protocol: &tcp, Port: &gatewayPort},
 		},
-	}}
-	// Metrics scrapes, from the pods TenantMetricsScrapers names.
-	ingress = append(ingress, scraperRules(r.TenantMetricsScrapers)...)
+	}
+	// Then the metrics scrapes, from the pods TenantMetricsScrapers names.
+	ingress := append([]networkingv1.NetworkPolicyIngressRule{gateway}, scraperRules(r.TenantMetricsScrapers)...)
 	_, err := controllerutil.CreateOrUpdate(ctx, r.Client, np, func() error {
 		np.Labels = r.labelsForPlatform(p)
 		np.Spec = networkingv1.NetworkPolicySpec{

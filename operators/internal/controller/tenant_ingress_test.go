@@ -128,7 +128,7 @@ func TestTenantIngressPolicyHoldsAScraperToItsPorts(t *testing.T) {
 	if got := scrapersAdmitted(t, rule); !reflect.DeepEqual(got, want) {
 		t.Errorf("the ports rule admits %+v, want %+v alone", got, want)
 	}
-	var ports []string
+	ports := make([]string, 0, len(rule.Ports))
 	for _, p := range rule.Ports {
 		if p.Protocol == nil || *p.Protocol != corev1.ProtocolTCP || p.Port == nil || p.EndPort != nil {
 			t.Fatalf("port %+v is not one TCP port", p)
