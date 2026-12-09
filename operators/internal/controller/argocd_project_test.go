@@ -171,6 +171,30 @@ func TestDeleteOwnedProject(t *testing.T) {
 		t.Errorf("with no Argo CD: %v, want nil", err)
 	}
 
+	// A project rewritten between the read and the delete, here relabelled for
+	// another Platform, is not the one read, so the delete is refused and the
+	// project stays.
+	t.Run("a project rewritten after the read is not deleted", func(t *testing.T) {
+		cl := fake.NewClientBuilder().WithScheme(s).WithObjects(heldProject(p.Name, map[string]string{LabelPlatform: p.Name})).
+			WithInterceptorFuncs(interceptor.Funcs{
+				Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+					if err := c.Get(ctx, key, obj, opts...); err != nil {
+						return err
+					}
+					rewritten := obj.DeepCopyObject().(client.Object)
+					rewritten.SetLabels(map[string]string{LabelPlatform: "another"})
+					return c.Update(ctx, rewritten)
+				},
+			}).Build()
+		r := &PlatformReconciler{Client: cl, Scheme: s}
+		if err := r.deleteOwnedProject(ctx, p, p.Name); err == nil {
+			t.Error("deleting a project rewritten after the read: nil, want the delete refused")
+		}
+		if got := readProject(ctx, t, cl, p.Name).GetLabels()[LabelPlatform]; got != "another" {
+			t.Errorf("the rewritten project's label is %q, want it left as %q", got, "another")
+		}
+	})
+
 	unread := errors.New("unread")
 	r = &PlatformReconciler{Client: fake.NewClientBuilder().WithScheme(s).WithInterceptorFuncs(interceptor.Funcs{
 		Get: func(context.Context, client.WithWatch, client.ObjectKey, client.Object, ...client.GetOption) error {

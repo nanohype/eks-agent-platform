@@ -41,8 +41,10 @@ func projectHeldByAnother(ap *unstructured.Unstructured, p *platformv1alpha1.Pla
 }
 
 // deleteOwnedProject deletes the AppProject name when the operator wrote it for
-// p, and leaves one another writer holds. The UID precondition refuses the
-// delete if the project was replaced between the read and the delete.
+// p, and leaves one another writer holds. The delete is held to the object read:
+// its UID and resourceVersion preconditions refuse it if the project was
+// replaced or rewritten between the read and the delete, by another Platform's
+// reconcile or by hand, and the next pass reads it again.
 func (r *PlatformReconciler) deleteOwnedProject(ctx context.Context, p *platformv1alpha1.Platform, name string) error {
 	ap := &unstructured.Unstructured{}
 	ap.SetGroupVersionKind(appProjectGVK)
@@ -56,8 +58,8 @@ func (r *PlatformReconciler) deleteOwnedProject(ctx context.Context, p *platform
 		logf.FromContext(ctx).Info("leaving an AppProject the operator did not write for this Platform", "reason", err.Error())
 		return nil
 	}
-	uid := ap.GetUID()
-	if err := r.Delete(ctx, ap, client.Preconditions{UID: &uid}); err != nil && !apierrors.IsNotFound(err) {
+	uid, rv := ap.GetUID(), ap.GetResourceVersion()
+	if err := r.Delete(ctx, ap, client.Preconditions{UID: &uid, ResourceVersion: &rv}); err != nil && !apierrors.IsNotFound(err) {
 		return err
 	}
 	return nil
