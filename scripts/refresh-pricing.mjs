@@ -39,7 +39,7 @@
  *
  *   node scripts/refresh-pricing.mjs
  *   node scripts/gen-lambda-pricing.mjs   # keep the Lambda table in sync
- *   pnpm --filter @eks-agent/pricing build && pnpm --filter @eks-agent/pricing test
+ *   pnpm --filter @nanohype/eks-agent-pricing build && pnpm --filter @nanohype/eks-agent-pricing test
  *
  * The CI drift gate then verifies the generated Lambda table matches the JSON.
  * Renovate cannot do this — it watches package-manager manifests, not price

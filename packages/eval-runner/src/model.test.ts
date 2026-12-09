@@ -1,4 +1,4 @@
-import { AgentError } from '@eks-agent/core';
+import { AgentError } from '@nanohype/eks-agent-core';
 import { describe, expect, it, vi } from 'vitest';
 
 import { asAgentError, classifyStatus, GatewayBackend } from './model.js';

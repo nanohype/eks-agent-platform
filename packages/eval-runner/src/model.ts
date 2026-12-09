@@ -1,5 +1,5 @@
-import { AgentError, type ErrorClass } from '@eks-agent/core';
-import { priceModel } from '@eks-agent/pricing';
+import { AgentError, type ErrorClass } from '@nanohype/eks-agent-core';
+import { priceModel } from '@nanohype/eks-agent-pricing';
 
 import type { InvocationResult, ModelBackend, StopReason } from './types.js';
 
@@ -16,7 +16,7 @@ import type { InvocationResult, ModelBackend, StopReason } from './types.js';
  * No type system spans this seam — the value crosses a JSON boundary between two
  * languages — so scripts/check-route-api-parity.py holds the declarations
  * together instead, comparing this union against the generated CRD enum, the Go
- * marker behind it, and the zod enum in `@eks-agent/core`.
+ * marker behind it, and the zod enum in `@nanohype/eks-agent-core`.
  */
 export type RouteAPI = 'Anthropic' | 'OpenAI';
 

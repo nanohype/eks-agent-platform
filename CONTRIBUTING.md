@@ -52,10 +52,12 @@ The operator's own eval-runtime rides inside `charts/operator` behind the `evalR
 
 ## Adding a TS package
 
-1. `mkdir packages/<name>` with `package.json` (scope `@eks-agent/`), `tsconfig.json`, `src/index.ts`.
+1. `mkdir packages/<name>` with `package.json` (named `@nanohype/eks-agent-<name>`), `tsconfig.json`, `src/index.ts`.
 2. Add to `pnpm-workspace.yaml` packages list if it's outside the existing globs.
 3. Resolve all dep versions via `pnpm view`, never hand-pin.
 4. A package published to npm needs `repository` with this repository's `url` and the package's `directory`, and `publishConfig` with `access: public` and `registry: https://registry.npmjs.org/`, as `packages/core/package.json` has. `scripts/check-npm-packages.py` checks both on every pull request. A package that stays in the workspace sets `"private": true` instead.
+
+The examples under `examples/` are named `@eks-agent-example/<name>` and set `"private": true`. They are never published, so they stay out of the `@nanohype` scope, which names what npm carries.
 
 ## Releases
 

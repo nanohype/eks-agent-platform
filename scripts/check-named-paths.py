@@ -19,12 +19,12 @@ WHAT COUNTS AS A NAMED PATH
     repository's top-level directories.
 
 The second rule is deliberately narrow, and the narrowness is the design. A
-permissive detector reported 172 candidates here, almost all of them npm scopes
-(`@eks-agent/core`), branch prefixes (`feat/`), SSM parameter paths and bare
-filenames whose directory the prose left implicit — and a gate whose output is
-mostly noise is a gate people stop reading, which is a slower way of not having
-one. Keying on the repo's real top-level directories separates a claim about
-this tree from a token that merely looks like a path.
+permissive detector reported 172 candidates here, almost all of them npm package
+names (`@nanohype/eks-agent-core`), branch prefixes (`feat/`), SSM parameter
+paths and bare filenames whose directory the prose left implicit — and a gate
+whose output is mostly noise is a gate people stop reading, which is a slower
+way of not having one. Keying on the repo's real top-level directories separates
+a claim about this tree from a token that merely looks like a path.
 
 The failure direction here is a false ALARM rather than a false pass, which is
 why the exclusions are permitted to be broad: a missed reference is a reference a
@@ -61,9 +61,10 @@ BACKTICK = re.compile(r"`([^`\n]+)`")
 
 # The repository's own top-level directories. A backticked token counts as a
 # claim about THIS repo only when it starts with one of these — which is what
-# separates `charts/tenant/values.yaml` from an npm scope (`@eks-agent/core`), a
-# branch prefix (`feat/`), an SSM path (`/eks-agent-platform/...`) and a bare
-# filename whose directory the prose left implicit (`main.tf`).
+# separates `charts/tenant/values.yaml` from an npm package name
+# (`@nanohype/eks-agent-core`), a branch prefix (`feat/`), an SSM path
+# (`/eks-agent-platform/...`) and a bare filename whose directory the prose
+# left implicit (`main.tf`).
 #
 # Derived from the tree rather than listed, so a new top-level directory is
 # covered without editing this file — and an empty result fails below, because a

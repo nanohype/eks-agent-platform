@@ -1,5 +1,5 @@
 {
-  "name": "@eks-agent/eval-runner",
+  "name": "@nanohype/eks-agent-eval-runner",
   "version": "0.1.0",
   "type": "module",
   "private": true,
@@ -30,8 +30,8 @@
     "test:coverage": "vitest run src --coverage"
   },
   "dependencies": {
-    "@eks-agent/core": "workspace:*",
-    "@eks-agent/pricing": "workspace:*",
+    "@nanohype/eks-agent-core": "workspace:*",
+    "@nanohype/eks-agent-pricing": "workspace:*",
     "zod": "^4.4.3"
   },
   "devDependencies": {

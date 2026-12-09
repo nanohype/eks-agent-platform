@@ -1,4 +1,4 @@
-import type { TokenUsage } from '@eks-agent/core';
+import type { TokenUsage } from '@nanohype/eks-agent-core';
 
 import bedrockPricing from './data/bedrock-pricing.json' with { type: 'json' };
 

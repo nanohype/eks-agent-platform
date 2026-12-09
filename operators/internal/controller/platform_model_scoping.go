@@ -74,12 +74,12 @@ type modelFamilyExpansion struct {
 }
 
 // modelFamilyExpansions is the authoritative family → ARN-prefix table. Keys
-// mirror the ModelFamily vocabulary shared with @eks-agent/core (schemas.ts)
-// and the CRD enum on IdentitySpec.AllowedModelFamilies. The ARN shapes match
-// how landing-zone's agent-iam component writes them: foundation-model
-// ARNs region-wildcarded with no account (cross-region inference profiles fan
-// out to foundation models in sibling regions), inference-profile ARNs
-// region+account scoped.
+// mirror the ModelFamily vocabulary shared with @nanohype/eks-agent-core
+// (schemas.ts) and the CRD enum on IdentitySpec.AllowedModelFamilies. The ARN
+// shapes match how landing-zone's agent-iam component writes them:
+// foundation-model ARNs region-wildcarded with no account (cross-region
+// inference profiles fan out to foundation models in sibling regions),
+// inference-profile ARNs region+account scoped.
 var modelFamilyExpansions = map[string]modelFamilyExpansion{
 	"anthropic":    {FoundationModelPrefix: "anthropic.", InferenceProfilePrefix: "us.anthropic."},
 	"amazon-nova":  {FoundationModelPrefix: "amazon.nova-", InferenceProfilePrefix: "us.amazon.nova-"},
