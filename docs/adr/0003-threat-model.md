@@ -209,10 +209,11 @@ Planned hardening:
 
 - [ ] CEL `x-kubernetes-validations` cross-field rules on `BudgetPolicy` + `ModelGateway` (CRD schema is the floor; `Platform` + `EvalSuite` already enforce theirs)
 - [ ] landing-zone turns on Argo CD's `application.sync.impersonation.enabled` in `cluster-bootstrap`, once an
-      operator release that renders every Platform's sync ServiceAccount has reconciled them all,
-      every other project an Application syncs through names its own, and the two eks-gitops
-      admission policies below that hold a tenant namespace's NetworkPolicies, pods, token Secrets
-      and RoleBindings are enforcing (`docs/runbooks/deploy-end-to-end.md`, B2b)
+      operator release that renders every Platform's sync ServiceAccount has reconciled them all
+      and every other project an Application syncs through names its own
+      (`docs/runbooks/deploy-end-to-end.md`, B2b). It does not wait on the eks-gitops admission
+      policies below: it only narrows what a sync may write, and what they close is open with it on
+      or off
 - [ ] A component tag published through `release.yaml`, so GHCR holds each image as a Sigstore bundle signature and SPDX attestation on its digest
 - [ ] eks-gitops `verify-images` ImageValidatingPolicy on the Kyverno 3.9.2 chart, landing together with the bundle-format signing in `release.yaml`: release-workflow signer and SPDX attestation required, Deny on staging and production, Audit on development
 - [ ] An eks-gitops admission policy refusing, in a tenant namespace, a `NetworkPolicy` that declares
