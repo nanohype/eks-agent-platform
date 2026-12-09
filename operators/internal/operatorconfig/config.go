@@ -5,10 +5,12 @@ Licensed under the Apache License, Version 2.0 (the "License");
 */
 
 // Package operatorconfig loads runtime configuration from SSM Parameter
-// Store at operator startup. The components that build the platform, in
-// terraform/components here and in landing-zone, publish their outputs to
-// /eks-agent-platform/<cluster-name>/<component>/<key>; this package fetches
-// them once and caches them in the Config struct.
+// Store. The components that build the platform, in terraform/components here
+// and in landing-zone, publish their outputs to
+// /eks-agent-platform/<cluster-name>/<component>/<key>. Load reads them all
+// once, at startup, into the Config struct. AMPEndpoint and BaselineGuardrail
+// read a key or two again while the operator runs, for the values that can
+// arrive or change after it started.
 package operatorconfig
 
 import (
@@ -257,7 +259,10 @@ var baselineGuardrailKeys = []string{"agent-iam/guardrail_id", "agent-iam/guardr
 //
 // A key not published reads as empty, as it does in Load: no baseline, which
 // the reconciler reports on every route it leaves unguarded. Any other failure
-// is an error, and says nothing about the guardrail.
+// is an error, and says nothing about the guardrail. The two keys are two
+// parameters, read one after the other, so a read that lands between
+// landing-zone's writes of the two pairs one's new value with the other's old
+// one until the next read.
 func BaselineGuardrail(ctx context.Context, ssmClient awsclients.SSM, clusterName string) (id, version string, err error) {
 	if clusterName == "" {
 		return "", "", fmt.Errorf("operatorconfig: cluster name is required")

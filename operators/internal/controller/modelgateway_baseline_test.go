@@ -9,13 +9,17 @@ package controller
 import (
 	"context"
 	"errors"
+	"fmt"
 	"reflect"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/go-logr/logr"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	clocktesting "k8s.io/utils/clock/testing"
+	"sigs.k8s.io/controller-runtime/pkg/log"
 )
 
 // baselineStart is when the baseline tests' fake clocks start.
@@ -51,6 +55,36 @@ func (b *baselineSource) count() int {
 	return b.reads
 }
 
+// baselineLog is a logr.LogSink that records each line baseline() logs, Info
+// and Error alike, as its level, message and key-value pairs.
+type baselineLog struct {
+	lines *[]string
+}
+
+func (s baselineLog) Init(logr.RuntimeInfo) {}
+func (s baselineLog) Enabled(int) bool      { return true }
+func (s baselineLog) Info(_ int, msg string, kv ...any) {
+	*s.lines = append(*s.lines, fmt.Sprintf("info: %s %v", msg, kv))
+}
+func (s baselineLog) Error(_ error, msg string, kv ...any) {
+	*s.lines = append(*s.lines, fmt.Sprintf("error: %s %v", msg, kv))
+}
+func (s baselineLog) WithValues(...any) logr.LogSink { return s }
+func (s baselineLog) WithName(string) logr.LogSink   { return s }
+
+// loggedContext is a context whose logger records into the returned lines.
+func loggedContext() (context.Context, *[]string) {
+	lines := []string{}
+	return log.IntoContext(context.Background(), logr.New(baselineLog{lines: &lines})), &lines
+}
+
+// changed is the line baseline() logs when a read finds a new baseline.
+func changed(id, version, previousID, previousVersion string) string {
+	return fmt.Sprintf("info: the cluster's baseline guardrail changed; each gateway takes it on its next pass "+
+		"[guardrailID %s guardrailVersion %s previousGuardrailID %s previousGuardrailVersion %s]",
+		id, version, previousID, previousVersion)
+}
+
 // TestBaselineWithoutAResolverIsTheStartupValue: with no SSM to read, as in
 // envtest, every pass serves the baseline the reconciler was given.
 func TestBaselineWithoutAResolverIsTheStartupValue(t *testing.T) {
@@ -65,12 +99,14 @@ func TestBaselineWithoutAResolverIsTheStartupValue(t *testing.T) {
 // TestBaselineIsReadOnTheFirstPassThenOncePerInterval: the first pass reads
 // SSM, since the startup value can be old by then, and the passes after serve
 // what it read until baselineRereadInterval is out. The first pass after that
-// reads again and takes what landing-zone published since.
+// reads again and takes what landing-zone published since. Each read that
+// finds a new baseline logs the change once, and one that finds the same
+// baseline logs nothing.
 func TestBaselineIsReadOnTheFirstPassThenOncePerInterval(t *testing.T) {
 	clk := clocktesting.NewFakeClock(baselineStart)
 	src := &baselineSource{id: "gr-1", version: "2"}
 	r := &ModelGatewayReconciler{GuardrailID: "gr-1", GuardrailVersion: "1", ResolveBaseline: src.resolve, Clock: clk}
-	ctx := context.Background()
+	ctx, lines := loggedContext()
 
 	if got := r.baseline(ctx); got != (guardrail{id: "gr-1", version: "2"}) || src.count() != 1 {
 		t.Fatalf("first pass: baseline %+v after %d reads, want version 2 after 1", got, src.count())
@@ -87,26 +123,77 @@ func TestBaselineIsReadOnTheFirstPassThenOncePerInterval(t *testing.T) {
 	if got := r.baseline(ctx); got != (guardrail{id: "gr-2", version: "1"}) || src.count() != 2 {
 		t.Fatalf("after the re-read: baseline %+v after %d reads, want gr-2 version 1, unread", got, src.count())
 	}
+	clk.Step(baselineRereadInterval)
+	if got := r.baseline(ctx); got != (guardrail{id: "gr-2", version: "1"}) || src.count() != 3 {
+		t.Fatalf("an unchanged read: baseline %+v after %d reads, want gr-2 version 1 after 3", got, src.count())
+	}
+
+	want := []string{changed("gr-1", "2", "gr-1", "1"), changed("gr-2", "1", "gr-1", "2")}
+	if !reflect.DeepEqual(*lines, want) {
+		t.Errorf("logged %q, want exactly %q", *lines, want)
+	}
 }
 
 // TestBaselineKeepsTheLastValueWhenAReadFails: a failed read serves the value
-// read last rather than failing the pass, does not put a read on every pass
-// after it, and is tried again an interval later.
+// read last rather than failing the pass, is logged and counted once, does not
+// put a read on every pass after it, and is tried again an interval later.
 func TestBaselineKeepsTheLastValueWhenAReadFails(t *testing.T) {
 	clk := clocktesting.NewFakeClock(baselineStart)
 	src := &baselineSource{err: errors.New("ThrottlingException")}
 	r := &ModelGatewayReconciler{GuardrailID: "gr-1", GuardrailVersion: "3", ResolveBaseline: src.resolve, Clock: clk}
-	ctx := context.Background()
+	ctx, lines := loggedContext()
+	before := testutil.ToFloat64(baselineGuardrailUnreadableTotal)
 
 	for range 2 {
 		if got := r.baseline(ctx); got != (guardrail{id: "gr-1", version: "3"}) || src.count() != 1 {
 			t.Fatalf("failed read: baseline %+v after %d reads, want the startup value after 1", got, src.count())
 		}
 	}
+	if got := testutil.ToFloat64(baselineGuardrailUnreadableTotal) - before; got != 1 {
+		t.Errorf("a failed read counted %v times, want once", got)
+	}
 	src.publish("gr-1", "4", nil)
 	clk.Step(baselineRereadInterval)
 	if got := r.baseline(ctx); got != (guardrail{id: "gr-1", version: "4"}) || src.count() != 2 {
 		t.Fatalf("next read: baseline %+v after %d reads, want version 4 after 2", got, src.count())
+	}
+	if got := testutil.ToFloat64(baselineGuardrailUnreadableTotal) - before; got != 1 {
+		t.Errorf("a read that succeeds was counted: %v failures counted, want 1", got)
+	}
+
+	want := []string{
+		"error: could not read the cluster's baseline guardrail; routes keep the one read last " +
+			"[guardrailID gr-1 guardrailVersion 3 retryAfter 5m0s]",
+		changed("gr-1", "4", "gr-1", "3"),
+	}
+	if !reflect.DeepEqual(*lines, want) {
+		t.Errorf("logged %q, want exactly %q", *lines, want)
+	}
+}
+
+// TestBaselineReadCutShortByShutdownIsNotAFailure: a read that fails because
+// the pass's own context ended, as it does when the operator stops, serves the
+// value read last and is neither logged nor counted. Nothing about SSM failed.
+func TestBaselineReadCutShortByShutdownIsNotAFailure(t *testing.T) {
+	ctx, lines := loggedContext()
+	ctx, stop := context.WithCancel(ctx)
+	r := &ModelGatewayReconciler{
+		GuardrailID: "gr-1", GuardrailVersion: "3", Clock: clocktesting.NewFakeClock(baselineStart),
+		ResolveBaseline: func(readCtx context.Context) (string, string, error) {
+			stop()
+			return "", "", readCtx.Err()
+		},
+	}
+	before := testutil.ToFloat64(baselineGuardrailUnreadableTotal)
+
+	if got := r.baseline(ctx); got != (guardrail{id: "gr-1", version: "3"}) {
+		t.Fatalf("baseline = %+v, want the value read last", got)
+	}
+	if got := testutil.ToFloat64(baselineGuardrailUnreadableTotal) - before; got != 0 {
+		t.Errorf("a read cut short by shutdown was counted %v times, want none", got)
+	}
+	if len(*lines) != 0 {
+		t.Errorf("a read cut short by shutdown logged %q, want nothing", *lines)
 	}
 }
 
@@ -131,8 +218,10 @@ func TestBaselineReadIsBounded(t *testing.T) {
 }
 
 // TestBaselineIsReadOnceByPassesRunningTogether: while one pass reads, the
-// passes running beside it serve the value they find and do not read, and
-// once the read is in, every pass serves what it read.
+// passes running beside it serve the value they find and do not read. Passes
+// still running while the read stores its answer serve the old value or the
+// new one, never anything else, which under -race also holds the store and
+// those reads to the lock. Once the read is in, every pass serves what it read.
 func TestBaselineIsReadOnceByPassesRunningTogether(t *testing.T) {
 	var reads atomic.Int32
 	reading, release := make(chan struct{}), make(chan struct{})
@@ -147,6 +236,7 @@ func TestBaselineIsReadOnceByPassesRunningTogether(t *testing.T) {
 		},
 	}
 	ctx := context.Background()
+	old, read := guardrail{id: "gr-1", version: "1"}, guardrail{id: "gr-1", version: "2"}
 
 	first := make(chan guardrail)
 	go func() { first <- r.baseline(ctx) }()
@@ -158,15 +248,43 @@ func TestBaselineIsReadOnceByPassesRunningTogether(t *testing.T) {
 	}
 	wg.Wait()
 	for i, got := range served {
-		if got != (guardrail{id: "gr-1", version: "1"}) {
+		if got != old {
 			t.Errorf("pass %d during the read: baseline %+v, want the value read last", i, got)
 		}
 	}
+
+	stop := make(chan struct{})
+	strays := make(chan guardrail, 1)
+	for range 8 {
+		wg.Go(func() {
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				if got := r.baseline(ctx); got != old && got != read {
+					select {
+					case strays <- got:
+					default:
+					}
+				}
+			}
+		})
+	}
 	close(release)
-	if got := <-first; got != (guardrail{id: "gr-1", version: "2"}) {
+	if got := <-first; got != read {
 		t.Errorf("the reading pass: baseline %+v, want version 2", got)
 	}
-	if got := r.baseline(ctx); got != (guardrail{id: "gr-1", version: "2"}) {
+	close(stop)
+	wg.Wait()
+	select {
+	case got := <-strays:
+		t.Errorf("a pass beside the store served %+v, neither the old baseline nor the one read", got)
+	default:
+	}
+
+	if got := r.baseline(ctx); got != read {
 		t.Errorf("after the read: baseline %+v, want version 2", got)
 	}
 	if n := reads.Load(); n != 1 {
@@ -176,7 +294,8 @@ func TestBaselineIsReadOnceByPassesRunningTogether(t *testing.T) {
 
 // TestAPassRendersTheBaselineItReads: a version landing-zone publishes after
 // startup reaches the routes on the pass that reads it, and a baseline it
-// withdraws leaves them, with each route then named on GuardrailUnenforced.
+// withdraws leaves them, each route then reported as one no guardrail resolves
+// for (gapNoGuardrail).
 func TestAPassRendersTheBaselineItReads(t *testing.T) {
 	s := mgwScheme(t)
 	cl := readyPlatform(t, s)

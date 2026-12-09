@@ -364,6 +364,7 @@ func main() {
 			Scheme:      mgr.GetScheme(),
 			Concurrency: gatewayWorkers,
 			Region:      region,
+			Clock:       clock.RealClock{},
 		}
 		if opConfig != nil {
 			gatewayReconciler.GuardrailID = opConfig.BaselineGuardrailID

@@ -159,6 +159,24 @@ var evalIdentityUnboundTotal = prometheus.NewCounterVec(
 	[]string{"namespace", "platform"},
 )
 
+// baselineGuardrailUnreadableTotal counts reads of the cluster's baseline
+// guardrail from SSM that failed, so every gateway kept the guardrail read last.
+//
+// It exists because the failure is otherwise invisible. The ModelGateway
+// reconciler keeps the value it read last rather than failing the pass, so the
+// failure never reaches controller_runtime_reconcile_errors_total, and no
+// gateway's status changes: its routes still carry a guardrail, the one read
+// before. A read that fails at every interval, after an IAM change for
+// instance, leaves every new version landing-zone publishes unapplied, and
+// before this the only evidence was a log line. A read cut short because the
+// operator is stopping is not counted. Zero is the healthy value.
+var baselineGuardrailUnreadableTotal = prometheus.NewCounter(
+	prometheus.CounterOpts{
+		Name: "agents_baseline_guardrail_unreadable_total",
+		Help: "Reads of the cluster's baseline guardrail from SSM that failed, so every gateway kept the guardrail read last.",
+	},
+)
+
 // forgetPlatformSeries drops every series a Platform owns. Called as the
 // Platform's finalizer is released, so a deleted Platform leaves no stale count
 // behind.
@@ -182,6 +200,6 @@ func init() {
 		killSwitchUnroutedTotal, fleetReadyAgents, evalSuiteScore,
 		sloBurnRate, sloHoldActive, sloHoldUnobservedTotal,
 		budgetSpendUnreadableTotal, scheduleGroupTagsUnconvergedTotal,
-		evalIdentityUnboundTotal,
+		evalIdentityUnboundTotal, baselineGuardrailUnreadableTotal,
 	)
 }

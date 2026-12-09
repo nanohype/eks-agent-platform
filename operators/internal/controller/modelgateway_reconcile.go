@@ -325,12 +325,13 @@ func refGuardrail(ref *agentsv1alpha1.GuardrailRef) guardrail {
 }
 
 // baselineRereadInterval is how long passes serve the baseline guardrail last
-// read before one reads it from SSM again. A new version that landing-zone
-// publishes, or a baseline published after the operator started, reaches a
-// Ready gateway within this plus readyRecheckInterval, with no restart. It
-// matches the AMP endpoint's re-resolve interval (promResolveBackoff), for the
-// same reason: it costs one read of each key per interval, however many
-// gateways the cluster runs.
+// read before one reads it from SSM again. The first pass after the interval
+// makes the read, and each gateway takes what it read on its first pass after
+// the read completes. A Ready gateway passes every readyRecheckInterval, so a
+// new version that landing-zone publishes, or a baseline published after the
+// operator started, reaches it within about this plus two of those, with no
+// restart. It costs one read of each key per interval, however many gateways
+// the cluster runs.
 const baselineRereadInterval = 5 * time.Minute
 
 // baselineReadTimeout bounds one read of the baseline guardrail. A read that
@@ -349,8 +350,10 @@ const baselineReadTimeout = 30 * time.Second
 // value they find. A key that is not published reads as empty, as it does at
 // startup, so a baseline landing-zone withdraws leaves the routes too, and
 // GuardrailUnenforced names each one. A read that fails keeps the value read
-// last instead of failing every gateway's pass on an SSM error, and the next
-// read is an interval later.
+// last instead of failing every gateway's pass on an SSM error. It is logged
+// and counted on agents_baseline_guardrail_unreadable_total, and the next read
+// is an interval later. A read cut short because the pass's own context ended,
+// as it does when the operator stops, is neither.
 func (r *ModelGatewayReconciler) baseline(ctx context.Context) guardrail {
 	r.baselineMu.Lock()
 	last := guardrail{id: r.GuardrailID, version: r.GuardrailVersion}
@@ -369,6 +372,10 @@ func (r *ModelGatewayReconciler) baseline(ctx context.Context) guardrail {
 	id, version, err := r.ResolveBaseline(readCtx)
 	logger := log.FromContext(ctx)
 	if err != nil {
+		if ctx.Err() != nil {
+			return last
+		}
+		baselineGuardrailUnreadableTotal.Inc()
 		logger.Error(err, "could not read the cluster's baseline guardrail; routes keep the one read last",
 			"guardrailID", last.id, "guardrailVersion", last.version, "retryAfter", baselineRereadInterval)
 		return last

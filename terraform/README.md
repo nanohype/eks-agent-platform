@@ -24,12 +24,17 @@ There is no guardrail component in this tree either. A model route that names no
 back to the cluster's baseline guardrail, which is the environment's: landing-zone's
 `bedrock-guardrail`, one per environment. landing-zone's `agent-iam` publishes its id and numbered
 version at `/eks-agent-platform/<cluster>/agent-iam/guardrail_id` and `guardrail_version`. The
-operator reads them at startup and again every five minutes while it runs. A new version, or a
-baseline published after the operator started, reaches every Ready gateway within about seven
-minutes (the five-minute re-read plus a Ready gateway's two-minute recheck), with no restart. A
-read that fails keeps the version read last, and the operator logs the failure. A baseline
-withdrawn from SSM is withdrawn from the routes too, and each gateway's `GuardrailUnenforced`
-condition names them.
+operator reads them at startup, and again on the first gateway pass once five minutes have passed
+since its last read. A new version, or a baseline published after the operator started, reaches
+every Ready gateway within about nine minutes, with no restart: five until a read is due, up to
+two for a gateway's pass to make it, and up to two for each Ready gateway's next pass to take what
+it read. A restart reads them at once:
+`kubectl --context <cluster> rollout restart deployment -n eks-agent-platform -l app.kubernetes.io/name=operator`.
+A read that fails keeps the version read last; the operator logs it and counts it on
+`agents_baseline_guardrail_unreadable_total`, and
+[baseline-guardrail.md](../docs/runbooks/baseline-guardrail.md) covers it. A baseline withdrawn
+from SSM is withdrawn from the routes too, and each gateway's `GuardrailUnenforced` condition
+names them.
 
 ## Dependency graph
 
@@ -97,8 +102,9 @@ Consumers:
     republishes, and `eval-runtime.runner_namespace` and `eval-runtime.eval_reports_bucket`.
 
   It reads three of them again while it runs: `agent-iam.guardrail_id` and
-  `agent-iam.guardrail_version` every five minutes, and `managed-monitoring.amp_endpoint` at most
-  every five minutes until it has one.
+  `agent-iam.guardrail_version` at most every five minutes, on a gateway's pass, and
+  `managed-monitoring.amp_endpoint` at most every five minutes, on an SLOPolicy's pass, until it
+  has one.
 
 ## Backends
 
