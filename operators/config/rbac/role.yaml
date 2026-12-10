@@ -274,6 +274,32 @@ rules:
   - update
   - watch
 - apiGroups:
+  - rbac.authorization.k8s.io
+  resourceNames:
+  - eks-agent-platform-tenant-sync
+  - eks-agent-platform-vcluster-sync
+  resources:
+  - clusterroles
+  verbs:
+  - bind
+- apiGroups:
+  - rbac.authorization.k8s.io
+  resources:
+  - rolebindings
+  verbs:
+  - create
+- apiGroups:
+  - rbac.authorization.k8s.io
+  resourceNames:
+  - argocd-sync
+  - argocd-vcluster-sync
+  resources:
+  - rolebindings
+  verbs:
+  - delete
+  - get
+  - update
+- apiGroups:
   - resource.k8s.io
   resources:
   - resourceclaimtemplates

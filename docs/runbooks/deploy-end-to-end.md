@@ -181,6 +181,86 @@ helm upgrade --install eks-agent-platform eks-agent-platform/charts/operator \
   --set networkPolicy.engine=cilium --wait
 ```
 
+### B2b. Argo CD sync impersonation, after the operator that renders it
+
+From the operator release that carries it, every Platform's AppProject names an Argo
+CD sync ServiceAccount for each destination it allows (`destinationServiceAccounts`),
+and the operator writes and binds it ("Tenant sync identity" in
+`charts/operator/README.md`). Argo CD ignores them until its sync impersonation is on,
+and turning it on is what holds a tenant's Applications to what they may write.
+
+The switch covers every Application in the cluster, not only the tenants'. Once it is
+on, with enforcement at its default, Argo CD fails a sync whose project names no
+ServiceAccount for the Application's destination. So every project an Application
+syncs through needs entries first, the platform's own included: landing-zone's
+`platform` project, and the `default` project its app-of-apps syncs through, name
+none of their own.
+
+A tenant whose Applications sync through a shared project, as the default
+ApplicationSet path does through `platform`, syncs as whatever that project names for
+its namespace. An entry for `tenants-*` naming `argocd-sync`, listed before any
+catch-all, makes that the Platform's own identity: Argo CD takes a ServiceAccount named
+without a namespace from the Application's destination namespace, and the first entry
+that matches wins.
+
+The order:
+
+1. Upgrade the operator chart to a release that renders the sync identity. The chart
+   carries the tenant-sync ClusterRoles and the operator's right to bind them. Let the
+   operator reconcile every Platform.
+2. Give every other project an Application syncs through its `destinationServiceAccounts`.
+3. Check that every project an Application syncs through names at least one. This
+   prints each project that does not, so it prints nothing when the cluster is ready:
+
+   ```bash
+   kubectl --context <cluster> get applications.argoproj.io,appprojects.argoproj.io -A -o json \
+     | jq -r '[.items[] | select(.kind == "AppProject" and ((.spec.destinationServiceAccounts // []) | length > 0)) | .metadata.name] as $named
+       | [.items[] | select(.kind == "Application") | .spec.project] | unique - $named | .[]'
+   ```
+
+   It checks projects, not destinations. Each Platform's project names one for every
+   destination it allows, which the operator's tests hold. Give any other project an
+   entry for each destination its Applications use, or a catch-all as its last entry.
+4. In landing-zone's `cluster-bootstrap`, set Argo CD's
+   `configs.cm."application.sync.impersonation.enabled"` to `"true"` and apply it. The
+   switch only narrows what a sync may write, so it waits on nothing past step 3. For
+   every tenant Application it closes:
+   - binding itself `edit` or `admin`, or any role whose grants it does not hold, since
+     Kubernetes' escalation check holds every Role and RoleBinding a sync writes within
+     the tenant-sync grants;
+   - writing an External Secrets kind through a project that admits one, such as a
+     shared `platform`, since those grants hold none. A Platform's own AppProject
+     denies them with the switch on or off.
+5. Sync a tenant's Application and a platform add-on's, and confirm both succeed. A
+   tenant Application that writes a kind outside the tenant-sync ClusterRole now
+   fails with a forbidden error naming the kind. Widen the role with a ClusterRole
+   carrying its aggregation label, as the chart's README describes, though never with
+   an External Secrets kind: the External Secrets controller reads with its own role,
+   so a tenant's ExternalSecret reaches secrets that are not the tenant's. A tenant
+   chart that ships an ExternalSecret through its Platform's own project fails to sync
+   whatever the role holds, since that project denies it; through a shared project, the
+   role refuses it. Its pods read those secrets through the Platform's
+   `spec.identity.directSecretReads` instead: by the AWS SDK, through the tenant role,
+   from the tenant's own prefix.
+6. Confirm eks-gitops' admission policy enforces every rule ADR 0003's Planned
+   hardening lists for a tenant namespace, and that its `aws-secrets-manager` store's
+   `conditions` leave the tenant namespaces out. RBAC grants a kind and a verb, not
+   what an object says, so these stay open with the switch on or off until the policy
+   is enforcing. It closes a tenant's:
+   - pod run under any ServiceAccount but the namespace's tenant runtime account,
+     `argocd-sync` and the gateway's `<platform>-gateway` among them, and a
+     `kubernetes.io/service-account-token` Secret minted for one;
+   - binding of its grants to a subject outside the namespace, such as
+     `system:authenticated`;
+   - `NetworkPolicy` that declares egress, and update or delete of one the operator
+     wrote;
+   - pod wearing Envoy Gateway's proxy labels outside Envoy Gateway's own chain;
+   - Cilium or External Secrets kind written directly through the API, which the
+     Platform's AppProject already refuses its Applications.
+
+To back out the switch, set it to `"false"`, and Argo CD syncs with its controller's
+rights again.
+
 ### B3. Deploy tenants through the portal
 
 **Prereq:** the `eks-pod-identity-agent` EKS addon must be installed. The

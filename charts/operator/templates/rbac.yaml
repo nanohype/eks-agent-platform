@@ -56,12 +56,11 @@ rules:
   - apiGroups: [""]
     resources: ["namespaces", "resourcequotas", "limitranges", "events", "configmaps", "serviceaccounts", "services", "pods"]
     verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
-  # Secrets: read tool-credential Secrets (ExternalSecretsOperator owns tenant
-  # credential writes) and the vcluster kubeconfig Secret; WRITE the ArgoCD
-  # cluster-registration Secret the vcluster tier creates in the argocd namespace
-  # (argocd.argoproj.io/secret-type: cluster). The operator still never mutates
-  # tenant credential Secret DATA — that flows through ESO — but the vcluster
-  # cluster-registration Secret is operator-owned, so the verb set includes writes.
+  # Secrets: read the vcluster kubeconfig Secret, and WRITE the ArgoCD
+  # cluster-registration Secret the vcluster tier creates in the argocd
+  # namespace (argocd.argoproj.io/secret-type: cluster), which the operator
+  # owns. A SandboxPool's key Secrets are named in its pods' environment, never
+  # read.
   - apiGroups: [""]
     resources: ["secrets"]
     verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
@@ -119,14 +118,38 @@ rules:
   # `escalate` verb, which would let it mint a ClusterRole carrying ANY permission —
   # a blank cheque. Holding `impersonate` lets it grant only a SUBSET of what it
   # holds, and the controller only ever writes resourceNames=<the named operators>,
-  # never `impersonate *`. Binding needs no `bind` verb for the same reason: the
-  # operator holds a superset of the role it binds.
+  # never `impersonate *`. Binding those roles needs no `bind` verb for the same
+  # reason: the operator holds a superset of each role it binds. The tenant-sync
+  # roles below are the exception.
   - apiGroups: [""]
     resources: ["users"]
     verbs: ["impersonate"]
   - apiGroups: ["rbac.authorization.k8s.io"]
     resources: ["clusterroles", "clusterrolebindings"]
     verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  # Each Platform's Argo CD sync identities are RoleBindings in its namespace,
+  # named after their ServiceAccounts: argocd-sync, the tenant's, and on the
+  # vcluster tier argocd-vcluster-sync, the vcluster Application's, each to its
+  # ClusterRole in tenant-sync-rbac.yaml. The operator reads them past its cache
+  # and replaces one bound elsewhere, so it neither lists, watches nor patches
+  # RoleBindings, and reads, replaces and deletes those two names alone. Creating
+  # cannot be held to a name: Kubernetes authorizes a create before the object
+  # has one to match.
+  - apiGroups: ["rbac.authorization.k8s.io"]
+    resources: ["rolebindings"]
+    verbs: ["create"]
+  - apiGroups: ["rbac.authorization.k8s.io"]
+    resources: ["rolebindings"]
+    resourceNames: ["argocd-sync", "argocd-vcluster-sync"]
+    verbs: ["get", "update", "delete"]
+  # Binding a role takes its grants or bind on it. The operator does not hold the
+  # two roles' grants, so it holds bind on those two names alone. With
+  # clusterrolebindings above, that bind reaches every namespace and the cluster
+  # scope as well (ADR 0003, "What full operator compromise gets you").
+  - apiGroups: ["rbac.authorization.k8s.io"]
+    resources: ["clusterroles"]
+    resourceNames: ["eks-agent-platform-tenant-sync", "eks-agent-platform-vcluster-sync"]
+    verbs: ["bind"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding

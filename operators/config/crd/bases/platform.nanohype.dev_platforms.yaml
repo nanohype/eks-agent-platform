@@ -675,14 +675,16 @@ spec:
                       tenant's own <platform>/<env>/ prefix in Secrets Manager (e.g.
                       "grafana/oncall-webhook-hmac"). The controller grants
                       secretsmanager:GetSecretValue/DescribeSecret on exactly those secrets in
-                      the tenant-secrets inline policy — no prefix wildcard. Secret material
-                      projected into the pod by the chart's ExternalSecret is resolved by the
-                      External Secrets controller's own identity and needs no entry here.
-                      Leaving this empty means the tenant role holds no grant on any *application*
-                      secret. It is not the whole Secrets Manager story: a relational datastore
-                      separately grants read on the one RDS-managed master secret its own Aurora
-                      cluster owns, resolved from the ARN the tenant-substrate component publishes
-                      — never a prefix, since every Aurora master secret in the account shares one.
+                      the tenant-secrets inline policy — no prefix wildcard. This is how a
+                      tenant's pods read its own application secrets: from operator 0.8.2 its
+                      Applications may write no External Secrets kind, since each reaches
+                      Secrets Manager with the External Secrets controller's own identity.
+                      Leaving this empty means the tenant role holds no grant on any
+                      *application* secret. It is not the whole Secrets Manager story: a
+                      relational datastore separately grants read on the one RDS-managed master
+                      secret its own Aurora cluster owns, resolved from the ARN the
+                      tenant-substrate component publishes — never a prefix, since every Aurora
+                      master secret in the account shares one.
                     items:
                       maxLength: 256
                       pattern: ^[A-Za-z0-9][A-Za-z0-9/_+=.@-]*$

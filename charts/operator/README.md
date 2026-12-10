@@ -58,6 +58,29 @@ than by a prometheus-operator in-cluster. The `slo:` key that does exist here is
 `reconcilers.slo`, which toggles the SLOPolicy reconciler in the binary and is
 unrelated.
 
+## Tenant sync identity
+
+`templates/tenant-sync-rbac.yaml` ships the grants Argo CD's syncs hold in each Platform's tenant namespace, once Argo CD's sync impersonation is on (`application.sync.impersonation.enabled`, set where Argo CD is installed: landing-zone's `cluster-bootstrap`). From operator 0.8.2, the operator writes two identities in the namespace, names each in the project its syncs go through (`destinationServiceAccounts`), and binds it by name, below. Operator 0.8.1, which this chart version runs, writes none of them, so keep the switch off while the chart runs it:
+
+| ServiceAccount | Syncs | Through project | Bound to |
+|---|---|---|---|
+| `argocd-sync` | a tenant's Applications, on the namespace tier | the Platform's | `eks-agent-platform-tenant-sync`, aggregating the ClusterRoles labelled `agents.nanohype.dev/aggregate-to-tenant-sync: "true"` |
+| `argocd-vcluster-sync` | the operator's vcluster Application, on the vcluster tier | its own, `tenants-<platform>-vcluster`, admitting the vcluster chart's repository alone | `eks-agent-platform-vcluster-sync` |
+
+- `eks-agent-platform-tenant-sync-base`, labelled into the tenant role, is what a tenant chart may write.
+  - It leaves out every way into another pod: exec, attach, port-forward, ephemeral containers, and updating or patching a Pod, which could replace its image. A tenant chart's pods come from its Deployments, StatefulSets and Jobs, and a bare Pod it ships is created and deleted, not changed in place.
+  - It also leaves out DaemonSets, the operator's ResourceQuota and LimitRange, and the groups the AppProject denies: the gateway's, and from operator 0.8.2 Cilium's and every External Secrets kind. An External Secrets kind reaches Secrets Manager with the External Secrets controller's own role, so a tenant's ExternalSecret, a SecretStore of its own with no auth, or a generator could read another tenant's secrets.
+  - `scripts/check-chart-rbac.py` holds the tenant role, as its aggregation selects it, to that list.
+- `eks-agent-platform-vcluster-sync` is what the vcluster Application writes: the verbs a sync sends on the vcluster chart's objects, and its host Role's grants, exec on pods among them, which Kubernetes requires of the Role's writer. It is not aggregated, and `scripts/check-vcluster-chart.py` fails if it becomes so.
+  - `scripts/check-vcluster-chart.py` holds it to exactly the pinned chart's render.
+  - Its own project keeps those grants from every tenant Application.
+
+Kubernetes' escalation check holds every Role and RoleBinding a sync writes within these grants, so the tenant role is also what a tenant's own Roles may grant. A platform whose tenants ship another kind (Argo Rollouts, cert-manager) widens it with a ClusterRole of its own carrying the label, with no operator release, though never with an External Secrets kind, for the reason above.
+
+RBAC grants a kind and a verb, not what an object says, so some writes these grants allow are eks-gitops' admission policy's to refuse in a tenant namespace: a pod run under any ServiceAccount but the namespace's tenant runtime account, `argocd-sync` and the gateway's among them, a ServiceAccount token Secret, a RoleBinding to a subject outside the namespace, an egress `NetworkPolicy`, and an update or delete of the operator's policies (ADR 0003, Planned hardening). The template's own comment lists them. On the vcluster tier a tenant's Applications sync into the vcluster alone, as `kube-system:argocd-sync` inside it, bound to the vcluster's `cluster-admin`; from operator 0.8.2 the Platform's project there names no destination on the host. The namespace holds two accounts bound to exec on pods, the vcluster chart's `vc-vcluster`, with the StatefulSet that runs as it, and from operator 0.8.2 the vcluster Application's `argocd-vcluster-sync`, and no tenant Application writes beside them (ADR 0003).
+
+From operator 0.8.2, the operator reads each binding past its cache, and replaces one that a sync has rebound to anything else, since a RoleBinding's roleRef cannot change. It writes the bindings on every pass, before any AWS step, and raises a `SyncBindingRewritten` Warning event on the Platform when it had to write one again, so a subject a sync adds is gone at the next pass. A pass follows about a minute after the last one completes while AWS clients are wired, which they are unless the operator runs with `--disable-aws`; one that fails is retried on the controller's backoff, which grows to about 17 minutes. It reads, replaces and deletes no RoleBinding but `argocd-sync` and `argocd-vcluster-sync`. The switch itself covers every Application in the cluster, so every project an Application syncs through needs its own `destinationServiceAccounts` before it goes on (`docs/runbooks/deploy-end-to-end.md`, B2b). The admission policy above is a step of its own: the switch only narrows what a sync may write, so it does not wait for the policy.
+
 ## Required cluster capabilities
 
 - Kubernetes 1.32+ (structured authentication config)

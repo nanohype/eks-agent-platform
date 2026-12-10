@@ -58,8 +58,10 @@ re-deriving it. The comparison is strictly greater-than.
 **The hold is a deny `syncWindow` on the tenant's `AppProject`, authored by the
 Platform reconciler.** The SLO reconciler decides and records `HoldEngagedAt`; the
 Platform reconciler renders the window from that state, keeping the AppProject
-single-writer. A watch on `SLOPolicy` makes the decision reach the writer without
-waiting for a resync.
+single-writer. On the vcluster tier the operator's vcluster Application syncs through a
+project of its own, which the same reconciler renders with the same window from the
+same state, so a hold reaches the virtual cluster's own install too. A watch on
+`SLOPolicy` makes the decision reach the writer without waiting for a resync.
 
 **The event is the routing and audit path, not the action path.** `BurnRateBreach`
 carries a distinct source and detail-type from `BudgetBreach`, so the two rule
@@ -69,7 +71,8 @@ Publishing and acting are independent, so a cluster with no bus configured still
 holds — only paging degrades.
 
 **Engaging a hold is not holding.** The SLO reconciler reads the window back every
-tick. An engaged hold whose window never appears past a grace window raises
+tick, from the Platform's project and, on the vcluster tier, from the vcluster
+Application's, since each is a write of its own. An engaged hold whose window never appears past a grace window raises
 `agents_slo_hold_unobserved_total` and a `RolloutHeld=False/HoldNotObserved`
 condition, the same effect-verification the budget kill-switch applies to its own
 suspension.

@@ -8,6 +8,7 @@ package controller
 
 import (
 	"context"
+	"maps"
 	"sort"
 	"strconv"
 	"testing"
@@ -244,9 +245,15 @@ func TestEnsureGatewayCiliumEgress_GatedByEngine(t *testing.T) {
 	}
 	cnp := getCNP(t, cl, PlatformNamespace(p), "gateway-egress")
 	sel, _, _ := unstructured.NestedMap(cnp.Object, "spec", "endpointSelector", "matchLabels")
-	// Selecting anything broader would grant outbound TLS to tenant workloads.
-	if sel["k8s:app.kubernetes.io/name"] != "envoy" {
-		t.Errorf("gateway-egress must select only the Envoy proxy pods, got %v", sel)
+	// Selecting anything broader would grant outbound TLS to tenant workloads. It
+	// is the standard policy's three proxy labels, as Cilium reads a pod's labels.
+	want := map[string]interface{}{
+		"k8s:app.kubernetes.io/name":       "envoy",
+		"k8s:app.kubernetes.io/component":  "proxy",
+		"k8s:app.kubernetes.io/managed-by": "envoy-gateway",
+	}
+	if !maps.Equal(sel, want) {
+		t.Errorf("gateway-egress selects %v, want the Envoy proxy pods' three labels alone, %v", sel, want)
 	}
 }
 

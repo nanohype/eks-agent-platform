@@ -675,11 +675,11 @@ CONTROLS = [
     Control(
         gate="check-chart-rbac.py",
         path="charts/operator/templates/rbac.yaml",
-        before='    resources: ["clusterroles", "clusterrolebindings"]\n'
-        '    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]\n'
+        before='    resourceNames: ["eks-agent-platform-tenant-sync", "eks-agent-platform-vcluster-sync"]\n'
+        '    verbs: ["bind"]\n'
         "---\n",
-        after='    resources: ["clusterroles", "clusterrolebindings"]\n'
-        '    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]\n'
+        after='    resourceNames: ["eks-agent-platform-tenant-sync", "eks-agent-platform-vcluster-sync"]\n'
+        '    verbs: ["bind"]\n'
         "---\n"
         "apiVersion: rbac.authorization.k8s.io/v1\n"
         "kind: ClusterRole\n"
@@ -696,6 +696,93 @@ CONTROLS = [
         "sorting ahead of the real role would be read in its place, blaming the real file for every "
         "permission it does carry",
         expect_output="manager-vcluster",
+    ),
+    Control(
+        gate="check-chart-rbac.py",
+        path="charts/operator/templates/rbac.yaml",
+        before='    resourceNames: ["eks-agent-platform-tenant-sync", "eks-agent-platform-vcluster-sync"]\n'
+        '    verbs: ["bind"]\n',
+        after='    resourceNames: []\n    verbs: ["bind"]\n',
+        catches="the operator's bind on the two sync ClusterRoles widened to every ClusterRole, "
+        "cluster-admin included, here by an empty resourceNames, which Kubernetes reads as every name. "
+        "Compared without resourceNames, bind on two names and bind on all of them read as the same "
+        "grant, so the widening passed",
+        expect_output="clusterroles",
+    ),
+    Control(
+        gate="check-chart-rbac.py",
+        path="charts/operator/templates/rbac.yaml",
+        before='    resources: ["rolebindings"]\n    resourceNames: ["argocd-sync", "argocd-vcluster-sync"]\n'
+        '    verbs: ["get", "update", "delete"]',
+        after='    resources: ["rolebindings"]\n    verbs: ["get", "update", "delete"]',
+        catches="the operator's read, replace and delete of RoleBindings widened from its own two sync "
+        "bindings to every RoleBinding in the cluster, so a compromised operator could rewrite or remove "
+        "any namespace's bindings, not only the ones it writes",
+        expect_output="rolebindings",
+    ),
+    Control(
+        gate="check-chart-rbac.py",
+        path="charts/operator/templates/tenant-sync-rbac.yaml",
+        before='    resources: ["pods"]\n    verbs: ["get", "list", "watch", "create", "delete"]',
+        after='    resources: ["pods", "pods/exec"]\n    verbs: ["get", "list", "watch", "create", "delete"]',
+        catches="the tenant sync role granting exec into pods. Every Role a tenant ships "
+        "is held within that role once Argo CD's sync impersonation is on, so a tenant could then grant "
+        "itself a shell in another pod, the gateway's among them",
+        expect_output="pods/exec",
+    ),
+    Control(
+        gate="check-chart-rbac.py",
+        path="charts/operator/templates/tenant-sync-rbac.yaml",
+        before='    resources: ["servicemonitors", "podmonitors", "prometheusrules"]\n'
+        '    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]\n',
+        after='    resources: ["servicemonitors", "podmonitors", "prometheusrules"]\n'
+        '    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]\n'
+        '  - apiGroups: ["external-secrets.io"]\n    resources: ["externalsecrets"]\n'
+        '    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]\n',
+        catches="the tenant sync role granting ExternalSecrets. The External Secrets controller reads "
+        "Secrets Manager with its own role, and the catalog's ClusterSecretStore admits every namespace, "
+        "so a tenant's ExternalSecret could read any secret that role can, another tenant's included",
+        expect_output="external-secrets.io",
+    ),
+    Control(
+        gate="check-chart-rbac.py",
+        path="charts/operator/templates/tenant-sync-rbac.yaml",
+        before='    resources: ["servicemonitors", "podmonitors", "prometheusrules"]\n'
+        '    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]\n',
+        after='    resources: ["servicemonitors", "podmonitors", "prometheusrules"]\n'
+        '    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]\n'
+        '  - apiGroups: ["generators.external-secrets.io"]\n    resources: ["ecrauthorizationtokens"]\n'
+        '    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]\n',
+        catches="the tenant sync role granting an External Secrets generator, which sits in a group of "
+        "its own under the same domain. A check of the one group would pass it, and a generator asks "
+        "the External Secrets controller's identity for a credential",
+        expect_output="generators.external-secrets.io",
+    ),
+    Control(
+        gate="check-chart-rbac.py",
+        path="charts/operator/templates/tenant-sync-rbac.yaml",
+        before='    resources: ["servicemonitors", "podmonitors", "prometheusrules"]\n'
+        '    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]\n',
+        after='    resources: ["servicemonitors", "podmonitors", "prometheusrules"]\n'
+        '    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]\n'
+        '  - apiGroups: ["generators.external-secrets.io"]\n    resources: ["passwords"]\n'
+        '    verbs: ["create"]\n',
+        catches="the tenant sync role granting a group the AppProject denies only through a glob, "
+        "*.external-secrets.io. Argo CD matches each deny entry as a glob, and a gate that compared "
+        "them as literal strings would hold the role out of no group a glob names",
+        expect_output="generators.external-secrets.io passwords create: the AppProject denies this group",
+    ),
+    Control(
+        gate="check-chart-rbac.py",
+        path="charts/operator/templates/tenant-sync-rbac.yaml",
+        before='  name: eks-agent-platform-vcluster-sync\n  labels: {{- include "operator.labels" . | nindent 4 }}\n',
+        after='  name: eks-agent-platform-vcluster-sync\n  labels:\n'
+        '    {{- include "operator.labels" . | nindent 4 }}\n'
+        '    agents.nanohype.dev/aggregate-to-tenant-sync: "true"\n',
+        catches="the vcluster Application's ClusterRole labelled into the tenant sync role. The base role "
+        "is unchanged, so a check of that role alone passes, while every tenant's sync identity, on both "
+        "tiers, gains exec, attach and port-forward on pods through aggregation",
+        expect_output="the tenant sync role",
     ),
     Control(
         gate="check-image-refs.py",
@@ -1127,6 +1214,79 @@ CONTROLS = [
         catches="the recorded vcluster render inventory drifting from what the pinned chart actually "
         "renders for the values the operator emits",
         expect_output='vcluster',
+    ),
+    Control(
+        gate="check-vcluster-chart.py",
+        path="charts/operator/templates/tenant-sync-rbac.yaml",
+        before='"pods/portforward", "pods/exec", "persistentvolumeclaims"]',
+        after='"pods/portforward", "persistentvolumeclaims"]',
+        catches="the vcluster Application's Argo CD sync identity losing a grant the vcluster chart's host Role "
+        "carries. Once sync impersonation is on, Kubernetes refuses a Role that grants more than its "
+        "writer holds, so the Platform's vcluster Application would never install",
+        expect_output="pods/exec",
+    ),
+    Control(
+        gate="check-vcluster-chart.py",
+        path="charts/operator/templates/tenant-sync-rbac.yaml",
+        before='    resources: ["serviceaccounts"]\n'
+        '    verbs: ["create", "delete", "patch", "update", "get", "list", "watch"]',
+        after='    resources: ["serviceaccounts"]\n'
+        '    verbs: ["create", "delete", "patch", "update", "get", "list", "watch"]\n'
+        '  - apiGroups: [""]\n    resources: ["nodes"]\n    verbs: ["get", "list"]',
+        catches="the vcluster Application's sync role granting more than the vcluster chart needs. "
+        "The vcluster Application's identity holds it in the tenant namespace, and a check that asks "
+        "only whether the needed grants are there passes any addition",
+        expect_output="adds grants",
+    ),
+    Control(
+        gate="check-vcluster-chart.py",
+        path="renovate.json",
+        # Derived: the range moves with the cluster version target. 1.34
+        # renders the pinned chart's host Role without pods/resize, which it
+        # grants from 1.35, so the planted range is a defect while the target
+        # is 1.35 or later. Below that the gate would pass it, and the harness
+        # would report this control as failing open.
+        anchor=r'"allowedVersions": "/\^v\d+\\\\\.\d+\\\\\./"',
+        rewrite=lambda m: '"allowedVersions": "/^v1\\\\.34\\\\./"',
+        catches="the vcluster chart rendered for a Kubernetes other than the cluster version target. "
+        "Its host Role differs by minor, so a render at helm's own default could hold the vcluster "
+        "tier's sync identity to grants the cluster's chart never asks for, or miss ones it does",
+        expect_output="pods/resize",
+    ),
+    Control(
+        gate="check-vcluster-chart.py",
+        path="charts/operator/templates/tenant-sync-rbac.yaml",
+        before='  - apiGroups: ["apps"]\n    resources: ["statefulsets"]\n'
+        '    verbs: ["get", "create", "update", "patch", "delete"]',
+        after='  - apiGroups: ["apps"]\n    resources: ["statefulsets"]\n'
+        '    verbs: ["get", "update", "patch"]',
+        catches="the vcluster Application's sync identity unable to create or prune the chart's "
+        "StatefulSet. The host Role it also holds grants StatefulSets every verb but those two, so a "
+        "check of the host Role's grants alone passes while the vcluster never installs",
+        expect_output="statefulsets create",
+    ),
+    Control(
+        gate="check-vcluster-chart.py",
+        path="charts/operator/templates/tenant-sync-rbac.yaml",
+        before="  name: eks-agent-platform-vcluster-sync\n"
+        '  labels: {{- include "operator.labels" . | nindent 4 }}\n',
+        after="  name: eks-agent-platform-vcluster-sync\n"
+        '  labels: {{- include "operator.labels" . | nindent 4 }}\n'
+        "aggregationRule:\n  clusterRoleSelectors:\n"
+        '    - matchLabels:\n        agents.nanohype.dev/aggregate-to-vcluster-sync: "true"\n',
+        catches="the vcluster Application's sync role made aggregated. The API server then replaces its "
+        "rules with those of every ClusterRole the selector matches, so a check of the template's rules "
+        "passes while any chart that labels a ClusterRole widens the identity",
+        expect_output="aggregationRule",
+    ),
+    Control(
+        gate="check-vcluster-chart.py",
+        path="scripts/check-vcluster-chart.py",
+        before='    "StatefulSet": "statefulsets",\n',
+        after="",
+        catches="a kind the vcluster chart renders that the gate cannot name the resource of. The gate "
+        "would otherwise leave that kind out of the verbs the installing identity must hold, and pass",
+        expect_output="renders a StatefulSet",
     ),
     Control(
         gate="check-chart-version-bump.py",

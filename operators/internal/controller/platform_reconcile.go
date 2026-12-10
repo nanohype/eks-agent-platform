@@ -39,6 +39,11 @@ const (
 	// Platform is created here. Hardcoded to match the eks-gitops
 	// convention rather than threading another config knob.
 	argoCDNamespace = "argocd"
+
+	// hostClusterServer is how Argo CD names the cluster it runs in: an
+	// Application's destination, a project's destination and its
+	// destinationServiceAccounts all match on it.
+	hostClusterServer = "https://kubernetes.default.svc"
 )
 
 // PlatformNamespace returns the tenant workload namespace for a Platform.
@@ -414,6 +419,17 @@ func (r *PlatformReconciler) ensureTenantIngressPolicy(ctx context.Context, p *p
 // applications to prefer it. Widening the tenant list instead would hand every
 // pod a direct path to Bedrock.
 //
+// The selector is the three labels Envoy Gateway puts on its proxy pods, and any
+// pod in the namespace can carry labels. So the policy selects the gateway alone
+// only while an admission policy holds those labels to Envoy Gateway's own
+// chain, on create and on update, in an object's labels and in its pod template:
+// in a tenant namespace, a Deployment carrying them only from Envoy Gateway's
+// ServiceAccount, a ReplicaSet only from the deployment controller, and a Pod
+// only from the ReplicaSet controller. Without one, a pod a tenant ships wearing
+// them takes this policy's TCP 443, and with the tenant's role a direct path to
+// Bedrock past the gateway's guardrail and rate limits. ADR 0003 tracks that
+// policy.
+//
 // Emitted on non-cilium clusters only; ensureGatewayCiliumEgress is the twin.
 func (r *PlatformReconciler) ensureGatewayEgressPolicy(ctx context.Context, p *platformv1alpha1.Platform) error {
 	if r.NetworkEngine == NetworkEngineCilium {
@@ -511,6 +527,9 @@ func (r *PlatformReconciler) ensureAppProject(ctx context.Context, p *platformv1
 	ap.SetName(p.Name)
 	ap.SetNamespace(argoCDNamespace)
 	_, err := controllerutil.CreateOrUpdate(ctx, r.Client, ap, func() error {
+		if err := checkProjectOwner(ap, p); err != nil {
+			return err
+		}
 		labels := r.labelsForPlatform(p)
 		ap.SetLabels(labels)
 		sourceRepos := []interface{}{
@@ -520,35 +539,19 @@ func (r *PlatformReconciler) ensureAppProject(ctx context.Context, p *platformv1
 			"https://github.com/nanohype/*",
 			"oci://ghcr.io/nanohype/eks-agent-platform/charts/*",
 		}
-		destinations := []interface{}{
-			map[string]interface{}{
-				"namespace": PlatformNamespace(p),
-				"server":    "https://kubernetes.default.svc",
-			},
-		}
-		// The namespace tier grants no cluster-scoped resource rights — tenant apps
-		// are namespaced-only.
+		// No tier grants a cluster-scoped kind. Argo CD checks one against the
+		// project's list, not the Application's destination, so on the namespace
+		// tier an entry here would let a tenant Application write it on the host
+		// cluster. On the vcluster tier the only destination is the tenant's own
+		// vcluster (tenantDestinations).
 		clusterResourceWhitelist := []interface{}{}
-		// vcluster tier: the operator-declared vcluster Application pulls the
-		// upstream vcluster chart, so its repo must be allow-listed here; and the
-		// tenant's own app targets the registered vcluster destination, scoped so
-		// this AppProject can deploy only into its own virtual cluster.
-		if p.Spec.Isolation == isolationVCluster && r.VClusterCfg.ChartRepoURL != "" {
-			sourceRepos = append(sourceRepos, r.VClusterCfg.ChartRepoURL)
-			destinations = append(destinations, map[string]interface{}{
-				"namespace": "*",
-				"server":    vclusterInClusterServer(p),
-			})
-			// The vcluster chart's only cluster-scoped resources are the syncer's
-			// ClusterRole + ClusterRoleBinding; the AppProject must permit exactly
-			// those two kinds or ArgoCD refuses the sync ("not permitted in
-			// project"). Deliberately narrow — no CRDs, no other cluster-scoped
-			// kinds — so the tier grants the minimum the vcluster install needs.
-			clusterResourceWhitelist = []interface{}{
-				map[string]interface{}{"group": "rbac.authorization.k8s.io", "kind": "ClusterRole"},
-				map[string]interface{}{"group": "rbac.authorization.k8s.io", "kind": "ClusterRoleBinding"},
-			}
-		}
+		// The tenant namespace on the host, or on the vcluster tier the registered
+		// vcluster alone, each with the identity its syncs run as once Argo CD's
+		// sync impersonation is on (platform_sync_identity.go). The vcluster chart
+		// syncs through a project of its own (vcluster_sync_project.go), so this
+		// one admits neither the chart's repository nor a kind the chart alone
+		// needs.
+		destinations, accounts := r.tenantDestinations(p)
 		spec := map[string]interface{}{
 			"description":                fmt.Sprintf("AppProject for Platform %s (tenant %s)", p.Name, p.Spec.Tenant),
 			"sourceRepos":                sourceRepos,
@@ -556,6 +559,7 @@ func (r *PlatformReconciler) ensureAppProject(ctx context.Context, p *platformv1
 			"clusterResourceWhitelist":   clusterResourceWhitelist,
 			"namespaceResourceWhitelist": []interface{}{map[string]interface{}{"group": "*", "kind": "*"}},
 			"namespaceResourceBlacklist": tenantDeniedNamespacedKinds(),
+			"destinationServiceAccounts": accounts,
 		}
 		// Rollout holds. This write replaces the whole spec — SetNestedField
 		// assigns wholesale at the leaf — so any syncWindow written here by a
@@ -575,7 +579,7 @@ func (r *PlatformReconciler) ensureAppProject(ctx context.Context, p *platformv1
 		}
 		return unstructured.SetNestedField(ap.Object, spec, "spec")
 	})
-	return err
+	return r.warnIfProjectNotOwned(p, err)
 }
 
 // tenantDeniedNamespacedKinds is the deny half of the tenant's namespaced
@@ -584,24 +588,55 @@ func (r *PlatformReconciler) ensureAppProject(ctx context.Context, p *platformv1
 // so an allow-list of kinds would fail at admission naming a kind rather than a
 // policy, for workloads that were never the concern.
 //
-// The concern is the gateway data plane. A tenant declares a ModelGateway CR and
-// the operator renders the Gateway, its AIGatewayRoute, the AIServiceBackends
-// and the policies; nothing a tenant ships creates those kinds directly. With
-// {*, *} alone a tenant's Application could create an HTTPRoute or
-// AIGatewayRoute in its OWN namespace naming another tenant's Gateway as
-// parentRef — Gateway API permits a cross-namespace parent, and the destination
-// scoping does not stop it because the object never leaves the tenant's
-// namespace. The listener's allowedRoutes: Same closes that today, and this
-// closes the step before it: with no route kind creatable, there is nothing to
-// attach.
+// The concerns are the gateway data plane, Cilium's policy and External
+// Secrets.
 //
-// Denied by group rather than by kind. Every kind in these three groups is
-// operator-owned — the data plane, its backends and its traffic policies — so
-// the group is the honest boundary, and it does not have to be revisited when
-// Gateway API adds a route type.
+// A tenant declares a ModelGateway CR and the operator renders the Gateway, its
+// AIGatewayRoute, the AIServiceBackends and the policies; nothing a tenant ships
+// creates those kinds directly. With {*, *} alone a tenant's Application could
+// create an HTTPRoute or AIGatewayRoute in its OWN namespace naming another
+// tenant's Gateway as parentRef — Gateway API permits a cross-namespace parent,
+// and the destination scoping does not stop it because the object never leaves
+// the tenant's namespace. The listener's allowedRoutes: Same closes that, and
+// this closes the step before it: with no route kind creatable, there is
+// nothing to attach.
 //
-// This constrains ArgoCD Applications in the tenant's project. The operator
-// writes these objects through its own ClusterRole and is unaffected.
+// The operator's network policies select every pod in the tenant namespace, in
+// both directions, and a CiliumNetworkPolicy a tenant ships is evaluated with
+// them. An allow rule widens them: one allowing every egress destination would
+// let a model call leave without passing the tenant's gateway, so neither its
+// guardrail nor its attribution sees it, and would lift the sandbox pods'
+// exclusion of the instance metadata endpoint. A deny rule, which Cilium applies
+// ahead of any allow, narrows them, and could cut a workload's telemetry off. No
+// tenant contract ships a Cilium kind.
+//
+// Every External Secrets kind reaches Secrets Manager with the External
+// Secrets controller's own Pod Identity role, past the tenant's own secrets: an
+// ExternalSecret naming a store that admits the namespace, a SecretStore of the
+// tenant's own with an AWS provider and no auth, which falls back to that role,
+// a PushSecret, which writes with it, and a generator, which can ask it for a
+// credential. Any of them reaches what the controller can, another tenant's
+// secrets included. The generators sit in groups of their own under the same
+// domain, so the domain's groups are denied as two entries: the group itself,
+// and every group under it. No store reads as a tenant's own role, so a tenant
+// has none to point an ExternalSecret at: its pods read their own secrets
+// through spec.identity.directSecretReads.
+//
+// NetworkPolicy stays creatable: the tenant chart ships its own, declaring the
+// ingress its application serves (see ensureTenantIngressPolicy). One that
+// declares egress widens the boundary as a Cilium allow rule would, but this
+// list matches kinds, not content, so refusing it is admission control's job.
+//
+// Each group is denied whole: every kind in them is the operator's or the
+// cluster's — the data plane, its backends and traffic policies, Cilium's
+// policies and the network configuration it reads, and the External Secrets
+// controller's stores and requests — so the group is the honest boundary, and
+// it does not have to be revisited when one of them adds a kind.
+//
+// This constrains ArgoCD Applications in the tenant's project, whichever
+// destination they sync to. The operator writes these objects through its own
+// ClusterRole and is unaffected. A write made directly through the API is not
+// an Application's, and only admission control refuses it.
 func tenantDeniedNamespacedKinds() []interface{} {
 	return []interface{}{
 		// Gateway API itself: HTTPRoute, GRPCRoute, TCPRoute, TLSRoute,
@@ -615,6 +650,15 @@ func tenantDeniedNamespacedKinds() []interface{} {
 		// tenant restyle the proxy its own Gateway runs, and BackendTrafficPolicy
 		// the one that would let it rewrite a rate limit.
 		map[string]interface{}{"group": "gateway.envoyproxy.io", "kind": "*"},
+		// Cilium: CiliumNetworkPolicy, and the Envoy, local-redirect and node
+		// configuration beside it.
+		map[string]interface{}{"group": "cilium.io", "kind": "*"},
+		// External Secrets: ExternalSecret, SecretStore, PushSecret, and the
+		// generators under generators.external-secrets.io. Argo CD matches a
+		// group as a glob, and "*.external-secrets.io" does not match the bare
+		// domain, hence both.
+		map[string]interface{}{"group": "external-secrets.io", "kind": "*"},
+		map[string]interface{}{"group": "*.external-secrets.io", "kind": "*"},
 	}
 }
 
@@ -657,21 +701,10 @@ func (r *PlatformReconciler) cleanupTenantResources(ctx context.Context, p *plat
 		return fmt.Errorf("delete tenant namespace: %w", err)
 	}
 
-	// Delete the AppProject.
-	ap := &unstructured.Unstructured{}
-	ap.SetGroupVersionKind(schema.GroupVersionKind{
-		Group:   "argoproj.io",
-		Version: "v1alpha1",
-		Kind:    "AppProject",
-	})
-	ap.SetName(p.Name)
-	ap.SetNamespace(argoCDNamespace)
-	if err := r.Delete(ctx, ap); err != nil && !apierrors.IsNotFound(err) {
-		// AppProject CRD may not be installed (no Argo CD on this cluster).
-		// Tolerate NoKindMatch in addition to NotFound.
-		if !isNoKindMatch(err) {
-			return fmt.Errorf("delete AppProject: %w", err)
-		}
+	// Delete the AppProject, if the operator wrote it for this Platform. A
+	// cluster without Argo CD has no AppProject kind, which counts as gone.
+	if err := r.deleteOwnedProject(ctx, p, p.Name); err != nil {
+		return fmt.Errorf("delete AppProject: %w", err)
 	}
 	return nil
 }

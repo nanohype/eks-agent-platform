@@ -112,28 +112,47 @@ type holdObservation struct {
 	unverifiable bool
 }
 
-// observeHold reads the tenant's AppProject and reports whether the deny window
-// is present. Read-only by design — see the file comment.
+// observeHold reads the tenant's AppProjects and reports whether the deny window
+// is present: on the Platform's project, and on the vcluster Application's
+// project wherever that one exists, since the Platform reconciler renders the
+// window onto each in a write of its own. Read-only by design — see the file
+// comment.
 func (r *SLOReconciler) observeHold(ctx context.Context, platform *platformv1alpha1.Platform) (holdObservation, error) {
+	present, found, err := r.projectHoldsWindow(ctx, platform.Name)
+	if err != nil || !found {
+		return holdObservation{unverifiable: !found}, err
+	}
+	if !present {
+		return holdObservation{}, nil
+	}
+	present, found, err = r.projectHoldsWindow(ctx, vclusterProjectName(platform))
+	if err != nil {
+		return holdObservation{}, err
+	}
+	return holdObservation{present: present || !found}, nil
+}
+
+// projectHoldsWindow reports whether the named AppProject exists, and whether it
+// carries the SLO hold's deny window.
+func (r *SLOReconciler) projectHoldsWindow(ctx context.Context, name string) (present, found bool, err error) {
 	ap := &unstructured.Unstructured{}
 	ap.SetGroupVersionKind(appProjectGVK)
-	key := client.ObjectKey{Namespace: argoCDNamespace, Name: platform.Name}
-	if err := r.Get(ctx, key, ap); err != nil {
+	if err := r.Get(ctx, client.ObjectKey{Namespace: argoCDNamespace, Name: name}, ap); err != nil {
 		if isNoKindMatch(err) || apierrors.IsNotFound(err) {
-			return holdObservation{unverifiable: true}, nil
+			return false, false, nil
 		}
-		return holdObservation{}, fmt.Errorf("get AppProject %s/%s: %w", argoCDNamespace, platform.Name, err)
+		return false, false, fmt.Errorf("get AppProject %s/%s: %w", argoCDNamespace, name, err)
 	}
 	windows, _, err := unstructured.NestedSlice(ap.Object, "spec", "syncWindows")
 	if err != nil {
-		return holdObservation{}, fmt.Errorf("read AppProject %s syncWindows: %w", platform.Name, err)
+		return false, true, fmt.Errorf("read AppProject %s syncWindows: %w", name, err)
 	}
 	for _, raw := range windows {
 		if w, ok := raw.(map[string]interface{}); ok && isSLOHoldWindow(w) {
-			return holdObservation{present: true}, nil
+			return true, true, nil
 		}
 	}
-	return holdObservation{}, nil
+	return false, true, nil
 }
 
 // holdGraceWindow is how long after engaging a hold the reconciler waits before
