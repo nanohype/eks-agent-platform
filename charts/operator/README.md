@@ -60,7 +60,7 @@ unrelated.
 
 ## Tenant sync identity
 
-`templates/tenant-sync-rbac.yaml` ships the grants Argo CD's syncs hold in each Platform's tenant namespace, once Argo CD's sync impersonation is on (`application.sync.impersonation.enabled`, set where Argo CD is installed: landing-zone's `cluster-bootstrap`). From operator 0.8.2, the operator writes two identities in the namespace, names each in the project its syncs go through (`destinationServiceAccounts`), and binds it by name, below. Operator 0.8.1, which this chart version runs, writes none of them, so keep the switch off while the chart runs it:
+`templates/tenant-sync-rbac.yaml` ships the grants Argo CD's syncs hold in each Platform's tenant namespace, once Argo CD's sync impersonation is on (`application.sync.impersonation.enabled`, set where Argo CD is installed: landing-zone's `cluster-bootstrap`). From operator 0.8.2, which this chart version runs, the operator writes two identities in the namespace, names each in the project its syncs go through (`destinationServiceAccounts`), and binds it by name, below. Turn the switch on only once every project an Application syncs through names its ServiceAccounts (`docs/runbooks/deploy-end-to-end.md`, B2b):
 
 | ServiceAccount | Syncs | Through project | Bound to |
 |---|---|---|---|
