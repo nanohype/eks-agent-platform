@@ -125,7 +125,7 @@
     {
       "path": "/eks-agent-platform/{cluster}/{platform}/ses/domain",
       "shape": "/eks-agent-platform/*/*/ses/domain",
-      "component": null,
+      "component": "tenant-substrate",
       "readers": [
         "operators/internal/controller/platform_capability_policy.go (sesDomainParamPath)"
       ]

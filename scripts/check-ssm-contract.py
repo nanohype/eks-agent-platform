@@ -477,8 +477,8 @@ PRODUCER = re.compile(r"//\s*ssm-producer:\s*(?P<who>.+?)\s*$", re.M)
 # The same claim on a Terraform read, as a hash comment above the data block.
 TF_PRODUCER = re.compile(r"#\s*ssm-producer:\s*(?P<who>.+?)\s*$", re.M)
 # A claim opens with the repository that publishes the key, and names the
-# component when one does: "landing-zone's agent-iam component, …", or
-# "landing-zone owns SES identities …" where none publishes it yet.
+# component when one does: "landing-zone's agent-iam component, …", or just
+# "landing-zone …" where a claim names none.
 CLAIM = re.compile(r"^(?P<repo>[a-z][a-z0-9-]*)(?:'s\s+(?P<component>[a-z0-9-]+)\s+component\b)?")
 
 # The list landing-zone's CI checks (see THE LIST LANDING-ZONE CHECKS above).
