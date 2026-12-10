@@ -232,7 +232,7 @@ The order:
      shared `platform`, since those grants hold none. A Platform's own AppProject
      denies them with the switch on or off.
 5. Sync a tenant's Application and a platform add-on's, and confirm both succeed. A
-   tenant Application that writes a kind outside its tier's tenant-sync ClusterRole now
+   tenant Application that writes a kind outside the tenant-sync ClusterRole now
    fails with a forbidden error naming the kind. Widen the role with a ClusterRole
    carrying its aggregation label, as the chart's README describes, though never with
    an External Secrets kind: the External Secrets controller reads with its own role,

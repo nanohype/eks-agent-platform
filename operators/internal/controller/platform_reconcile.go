@@ -529,6 +529,9 @@ func (r *PlatformReconciler) ensureAppProject(ctx context.Context, p *platformv1
 	ap.SetName(p.Name)
 	ap.SetNamespace(argoCDNamespace)
 	_, err := controllerutil.CreateOrUpdate(ctx, r.Client, ap, func() error {
+		if err := checkProjectOwner(ap, p); err != nil {
+			return err
+		}
 		labels := r.labelsForPlatform(p)
 		ap.SetLabels(labels)
 		sourceRepos := []interface{}{
@@ -538,36 +541,19 @@ func (r *PlatformReconciler) ensureAppProject(ctx context.Context, p *platformv1
 			"https://github.com/nanohype/*",
 			"oci://ghcr.io/nanohype/eks-agent-platform/charts/*",
 		}
-		destinations := []interface{}{
-			map[string]interface{}{
-				"namespace": PlatformNamespace(p),
-				"server":    hostClusterServer,
-			},
-		}
-		// The namespace tier grants no cluster-scoped resource rights — tenant apps
-		// are namespaced-only.
+		// No tier grants a cluster-scoped kind. Argo CD checks one against the
+		// project's list, not the Application's destination, so on the namespace
+		// tier an entry here would let a tenant Application write it on the host
+		// cluster. On the vcluster tier the only destination is the tenant's own
+		// vcluster (tenantDestinations).
 		clusterResourceWhitelist := []interface{}{}
-		// vcluster tier: the operator-declared vcluster Application pulls the
-		// upstream vcluster chart, so its repo must be allow-listed here; and the
-		// tenant's own app targets the registered vcluster destination, scoped so
-		// this AppProject can deploy only into its own virtual cluster.
-		vclusterDestination := p.Spec.Isolation == isolationVCluster && r.VClusterCfg.ChartRepoURL != ""
-		if vclusterDestination {
-			sourceRepos = append(sourceRepos, r.VClusterCfg.ChartRepoURL)
-			destinations = append(destinations, map[string]interface{}{
-				"namespace": "*",
-				"server":    vclusterInClusterServer(p),
-			})
-			// The vcluster chart's only cluster-scoped resources are the syncer's
-			// ClusterRole + ClusterRoleBinding; the AppProject must permit exactly
-			// those two kinds or ArgoCD refuses the sync ("not permitted in
-			// project"). Deliberately narrow — no CRDs, no other cluster-scoped
-			// kinds — so the tier grants the minimum the vcluster install needs.
-			clusterResourceWhitelist = []interface{}{
-				map[string]interface{}{"group": "rbac.authorization.k8s.io", "kind": "ClusterRole"},
-				map[string]interface{}{"group": "rbac.authorization.k8s.io", "kind": "ClusterRoleBinding"},
-			}
-		}
+		// The tenant namespace on the host, or on the vcluster tier the registered
+		// vcluster alone, each with the identity its syncs run as once Argo CD's
+		// sync impersonation is on (platform_sync_identity.go). The vcluster chart
+		// syncs through a project of its own (vcluster_sync_project.go), so this
+		// one admits neither the chart's repository nor a kind the chart alone
+		// needs.
+		destinations, accounts := r.tenantDestinations(p)
 		spec := map[string]interface{}{
 			"description":                fmt.Sprintf("AppProject for Platform %s (tenant %s)", p.Name, p.Spec.Tenant),
 			"sourceRepos":                sourceRepos,
@@ -575,9 +561,7 @@ func (r *PlatformReconciler) ensureAppProject(ctx context.Context, p *platformv1
 			"clusterResourceWhitelist":   clusterResourceWhitelist,
 			"namespaceResourceWhitelist": []interface{}{map[string]interface{}{"group": "*", "kind": "*"}},
 			"namespaceResourceBlacklist": tenantDeniedNamespacedKinds(),
-			// The identity each destination's syncs run as once Argo CD's sync
-			// impersonation is on; see platform_sync_identity.go.
-			"destinationServiceAccounts": tenantDestinationServiceAccounts(p, vclusterDestination),
+			"destinationServiceAccounts": accounts,
 		}
 		// Rollout holds. This write replaces the whole spec — SetNestedField
 		// assigns wholesale at the leaf — so any syncWindow written here by a
@@ -597,7 +581,7 @@ func (r *PlatformReconciler) ensureAppProject(ctx context.Context, p *platformv1
 		}
 		return unstructured.SetNestedField(ap.Object, spec, "spec")
 	})
-	return err
+	return r.warnIfProjectNotOwned(p, err)
 }
 
 // tenantDeniedNamespacedKinds is the deny half of the tenant's namespaced
@@ -719,21 +703,10 @@ func (r *PlatformReconciler) cleanupTenantResources(ctx context.Context, p *plat
 		return fmt.Errorf("delete tenant namespace: %w", err)
 	}
 
-	// Delete the AppProject.
-	ap := &unstructured.Unstructured{}
-	ap.SetGroupVersionKind(schema.GroupVersionKind{
-		Group:   "argoproj.io",
-		Version: "v1alpha1",
-		Kind:    "AppProject",
-	})
-	ap.SetName(p.Name)
-	ap.SetNamespace(argoCDNamespace)
-	if err := r.Delete(ctx, ap); err != nil && !apierrors.IsNotFound(err) {
-		// AppProject CRD may not be installed (no Argo CD on this cluster).
-		// Tolerate NoKindMatch in addition to NotFound.
-		if !isNoKindMatch(err) {
-			return fmt.Errorf("delete AppProject: %w", err)
-		}
+	// Delete the AppProject, if the operator wrote it for this Platform. A
+	// cluster without Argo CD has no AppProject kind, which counts as gone.
+	if err := r.deleteOwnedProject(ctx, p, p.Name); err != nil {
+		return fmt.Errorf("delete AppProject: %w", err)
 	}
 	return nil
 }

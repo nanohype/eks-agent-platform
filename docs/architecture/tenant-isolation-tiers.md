@@ -67,15 +67,18 @@ per-Platform virtual cluster on top of the unchanged host-side provisioning:
   targets the virtual cluster like any other destination — the platform-tenant
   contract is unchanged.
 - **Teardown.** Finalizer-first, reverse order: delete tenant Applications → the
-  ArgoCD cluster Secret → the vcluster Application → the synced-SA Pod Identity
-  association (AWS-side state a namespace delete won't reap) → then host cleanup. The
-  finalizer will not drop until the vcluster and every host object its syncer created
-  are confirmed gone.
+  ArgoCD cluster Secret → the vcluster Application, whose Argo CD finalizer uninstalls
+  the release → the synced-SA Pod Identity association (AWS-side state a namespace
+  delete won't reap) → the vcluster Application's project, once the Application is
+  gone → then host cleanup. The finalizer will not drop until the vcluster Application
+  and every host object its syncer created are confirmed gone.
 
 **What it buys, and what it doesn't.** vcluster adds **API-server-level** isolation:
-tenant code with a Kubernetes token can no longer see the host API at all — a control
-distinct from namespace RBAC/network policy, which mediate access to the host API
-rather than removing it. It is **not** kernel or node isolation — synced pods share
+tenant code with a Kubernetes token inside the virtual cluster talks to its own API
+server, not the host's — a control distinct from namespace RBAC/network policy, which
+mediate access to the host API rather than removing it. The tenant's Argo CD
+Applications reach that virtual cluster alone: the Platform's project names no
+destination on the host (ADR 0008). It is **not** kernel or node isolation — synced pods share
 the same nodes and kernel as every other tenant's, so a container escape is exactly as
 available as in the namespace tier. For compute isolation, pair it with the tainted
 `AgentSandbox` node pool (an orthogonal dial) or climb to a dedicated cluster. Full
