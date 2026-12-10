@@ -97,20 +97,33 @@ kubectl -n "$NS" get rolebinding argocd-vcluster-sync -o jsonpath='{.roleRef.nam
    outlives the Service carries no reference to it: confirm the label, then delete it
    by hand.
 
-### A release orphaned by operator 0.8.1 or earlier
+### A release nothing will uninstall
 
-Operators up to 0.8.1 wrote the vcluster Application without Argo CD's resources
-finalizer, so deleting a vcluster-tier Platform under one of them removed the
-Application at once and left the release running. Its teardown then holds on the
-first gate forever: the release's syncer keeps its host objects, and nothing
-uninstalls it. A later operator readies an Application that is still there before
-deleting it, but cannot uninstall through one already gone. The signs: the Platform
-held in deletion, no vcluster Application, and the release's objects still in the
-namespace, under the names the pinned chart renders
-(`scripts/vcluster-render-inventory.txt`).
+Argo CD uninstalls a vcluster release only when the vcluster Application carries its
+resources finalizer at the moment it is deleted. Two states leave a release running that
+nothing will uninstall. The teardown then holds on its first gate forever, since the
+release's syncer keeps its host objects:
+
+- **The Application is gone.** Operators up to 0.8.1 wrote it without the finalizer,
+  so deleting a vcluster-tier Platform under one of them removed the Application at once.
+  A later operator readies an Application that is still there before deleting it, but it
+  cannot uninstall through one that is already gone.
+- **The Application is being deleted without the finalizer.** Kubernetes adds no finalizer
+  to an object that is being deleted. An Application already deleting, held by some other
+  finalizer, keeps what it has. When that other finalizer clears, the Application goes and
+  the release stays.
+
+The signs:
+- The Platform is held in deletion.
+- The release's objects are still in the namespace, under the names the pinned chart
+  renders (`scripts/vcluster-render-inventory.txt`).
+- Either there is no vcluster Application, or there is one with a `deletionTimestamp`
+  whose finalizers do not include `resources-finalizer.argocd.argoproj.io`.
 
 ```bash
-kubectl -n argocd get application <name>-vcluster   # NotFound
+# NotFound, or a deletionTimestamp with finalizers that leave out resources-finalizer.argocd.argoproj.io
+kubectl -n argocd get application <name>-vcluster \
+  -o jsonpath='{.metadata.deletionTimestamp} {.metadata.finalizers}{"\n"}'
 kubectl -n "$NS" get statefulset/vcluster service/vcluster service/vcluster-headless \
   role/vc-vcluster rolebinding/vc-vcluster secret/vc-config-vcluster \
   serviceaccount/vc-vcluster serviceaccount/vc-workload-vcluster
@@ -118,7 +131,8 @@ kubectl -n "$NS" get statefulset/vcluster service/vcluster service/vcluster-head
 
 Delete them by hand. The vcluster's Service owns the objects its syncer created, so
 the garbage collector removes those with it, and the drain gate clears on a
-following pass.
+following pass. An Application still held by another finalizer goes once that
+finalizer's owner clears it. Leave that finalizer to its owner.
 
 ```bash
 kubectl -n "$NS" delete statefulset vcluster
@@ -129,7 +143,7 @@ kubectl -n "$NS" delete secret vc-config-vcluster
 kubectl -n "$NS" delete serviceaccount vc-vcluster vc-workload-vcluster
 ```
 
-Never remove the `Platform`'s own finalizer to unstick it: the host cleanup after the
+Never remove the `Platform`'s own finalizer to unstick it. The host cleanup after the
 gates deletes the namespace, the IAM role and the Pod Identity associations, and a
 dropped finalizer leaves them behind.
 

@@ -541,29 +541,19 @@ func (r *PlatformReconciler) ensureAppProject(ctx context.Context, p *platformv1
 			"https://github.com/nanohype/*",
 			"oci://ghcr.io/nanohype/eks-agent-platform/charts/*",
 		}
-		destinations := []interface{}{
-			map[string]interface{}{
-				"namespace": PlatformNamespace(p),
-				"server":    hostClusterServer,
-			},
-		}
 		// No tier grants a cluster-scoped kind. Argo CD checks one against the
-		// project's list, not the Application's destination, so an entry here
-		// would let a tenant Application write it on the host cluster as well as
-		// in a vcluster.
+		// project's list, not the Application's destination, so on the namespace
+		// tier an entry here would let a tenant Application write it on the host
+		// cluster. On the vcluster tier the only destination is the tenant's own
+		// vcluster (tenantDestinations).
 		clusterResourceWhitelist := []interface{}{}
-		// vcluster tier: the tenant's own Applications also target the registered
-		// vcluster destination, scoped so this project deploys only into its own
-		// virtual cluster. The vcluster chart syncs through a project of its own
-		// (vcluster_sync_project.go), so this one admits neither the chart's
-		// repository nor a kind the chart alone needs.
-		vclusterDestination := p.Spec.Isolation == isolationVCluster && r.VClusterCfg.ChartRepoURL != ""
-		if vclusterDestination {
-			destinations = append(destinations, map[string]interface{}{
-				"namespace": "*",
-				"server":    vclusterInClusterServer(p),
-			})
-		}
+		// The tenant namespace on the host, or on the vcluster tier the registered
+		// vcluster alone, each with the identity its syncs run as once Argo CD's
+		// sync impersonation is on (platform_sync_identity.go). The vcluster chart
+		// syncs through a project of its own (vcluster_sync_project.go), so this
+		// one admits neither the chart's repository nor a kind the chart alone
+		// needs.
+		destinations, accounts := r.tenantDestinations(p)
 		spec := map[string]interface{}{
 			"description":                fmt.Sprintf("AppProject for Platform %s (tenant %s)", p.Name, p.Spec.Tenant),
 			"sourceRepos":                sourceRepos,
@@ -571,9 +561,7 @@ func (r *PlatformReconciler) ensureAppProject(ctx context.Context, p *platformv1
 			"clusterResourceWhitelist":   clusterResourceWhitelist,
 			"namespaceResourceWhitelist": []interface{}{map[string]interface{}{"group": "*", "kind": "*"}},
 			"namespaceResourceBlacklist": tenantDeniedNamespacedKinds(),
-			// The identity each destination's syncs run as once Argo CD's sync
-			// impersonation is on; see platform_sync_identity.go.
-			"destinationServiceAccounts": tenantDestinationServiceAccounts(p, vclusterDestination),
+			"destinationServiceAccounts": accounts,
 		}
 		// Rollout holds. This write replaces the whole spec — SetNestedField
 		// assigns wholesale at the leaf — so any syncWindow written here by a

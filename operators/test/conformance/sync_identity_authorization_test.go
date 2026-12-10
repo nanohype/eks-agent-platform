@@ -522,9 +522,10 @@ func vclusterAuthorizationPlatform(ctx context.Context, t *testing.T, suffix str
 // TestSyncIdentity_VClusterTierUnderTheAPIServersAuthorization: on the vcluster
 // tier, the operator, holding only the role its markers generate, binds the
 // vcluster Application's sync identity to eks-agent-platform-vcluster-sync by
-// its bind on that name, writes the project that names it, and binds the
-// tenant's to the base grants. Without that bind, Kubernetes refuses the
-// binding, since the operator does not hold the role's grants.
+// its bind on that name, and writes the project that names it. It binds no
+// tenant identity on the host, whose Applications sync into the vcluster alone.
+// Without that bind, Kubernetes refuses the binding, since the operator does
+// not hold the role's grants.
 func TestSyncIdentity_VClusterTierUnderTheAPIServersAuthorization(t *testing.T) {
 	ctx := context.Background()
 	ensureNs(ctx, t)
@@ -545,18 +546,18 @@ func TestSyncIdentity_VClusterTierUnderTheAPIServersAuthorization(t *testing.T) 
 	operator := actingAs(t, boundServiceAccount(ctx, t, uniqueName(t, "vcoperator"), operatorRules))
 	reconcileVCluster(ctx, t, reconciler(operator), p)
 
-	for name, role := range map[string]string{
-		"argocd-vcluster-sync": "eks-agent-platform-vcluster-sync",
-		"argocd-sync":          "eks-agent-platform-tenant-sync",
-	} {
-		var rb rbacv1.RoleBinding
-		if err := k8sClient.Get(ctx, types.NamespacedName{Name: name, Namespace: tenantNS}, &rb); err != nil {
-			t.Fatalf("the operator did not write the %s RoleBinding: %v", name, err)
-		}
-		want := []rbacv1.Subject{{Kind: rbacv1.ServiceAccountKind, Name: name, Namespace: tenantNS}}
-		if rb.RoleRef.Name != role || !slices.Equal(rb.Subjects, want) {
-			t.Errorf("the %s RoleBinding binds %+v to %+v, want ClusterRole %s to %+v", name, rb.Subjects, rb.RoleRef, role, want)
-		}
+	var rb rbacv1.RoleBinding
+	if err := k8sClient.Get(ctx, types.NamespacedName{Name: "argocd-vcluster-sync", Namespace: tenantNS}, &rb); err != nil {
+		t.Fatalf("the operator did not write the argocd-vcluster-sync RoleBinding: %v", err)
+	}
+	want := []rbacv1.Subject{{Kind: rbacv1.ServiceAccountKind, Name: "argocd-vcluster-sync", Namespace: tenantNS}}
+	if rb.RoleRef.Name != "eks-agent-platform-vcluster-sync" || !slices.Equal(rb.Subjects, want) {
+		t.Errorf("the argocd-vcluster-sync RoleBinding binds %+v to %+v, want ClusterRole eks-agent-platform-vcluster-sync to %+v", rb.Subjects, rb.RoleRef, want)
+	}
+	// The tenant's Applications sync into the vcluster alone, so the host holds
+	// no binding of theirs.
+	if err := k8sClient.Get(ctx, types.NamespacedName{Name: "argocd-sync", Namespace: tenantNS}, &rbacv1.RoleBinding{}); !apierrors.IsNotFound(err) {
+		t.Errorf("the argocd-sync RoleBinding on the vcluster tier's host namespace: %v, want none", err)
 	}
 	projects := &unstructured.UnstructuredList{}
 	projects.SetGroupVersionKind(schema.GroupVersionKind{Group: "argoproj.io", Version: "v1alpha1", Kind: "AppProjectList"})
