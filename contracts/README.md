@@ -35,9 +35,7 @@ It also fails on this repository's own side of each key, such as a parameter wri
 - **`placeholders`:** what each `{slot}` in a path stands for.
 - **`keys[].path`:** the parameter's name, with its slots named.
 - **`keys[].shape`:** the same name with each slot as `*`.
-- **`keys[].component`:** the landing-zone component the readers' claims name.
-  - It is `null` where a claim names landing-zone but no component.
-  - Today that is one key, `/eks-agent-platform/{cluster}/{platform}/ses/domain`, whose claim (`operators/internal/controller/platform_capability_policy.go`) records that nothing publishes it yet.
+- **`keys[].component`:** the landing-zone component the readers' claims name. It is `null` where a claim names landing-zone but no component.
 - **`keys[].readers`:** the code here that reads the key, so an unpublished key points at what it breaks.
 
 ### Checking it from landing-zone
