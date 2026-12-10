@@ -342,7 +342,7 @@
           "$ref": "#/$defs/metricsScrapers"
         },
         "tenantMetricsScrapers": {
-          "$ref": "#/$defs/metricsScrapers"
+          "$ref": "#/$defs/tenantMetricsScrapers"
         }
       }
     },
@@ -434,8 +434,34 @@
     }
   },
   "$defs": {
+    "scraperNamespace": {
+      "description": "A scraper's namespace, held to a DNS-1123 label, so a typo fails the render rather than the operator's start.",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 63,
+      "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$"
+    },
+    "scraperPodLabels": {
+      "description": "Labels every scraping pod must carry, held to Kubernetes' label syntax: a key is a name of at most 63 characters behind an optional DNS subdomain prefix of at most 253, and a value is at most 63.",
+      "type": "object",
+      "propertyNames": {
+        "allOf": [
+          {
+            "pattern": "^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?[A-Za-z0-9]([-A-Za-z0-9_.]*[A-Za-z0-9])?$"
+          },
+          {
+            "pattern": "^([^/]{1,253}/)?[^/]{1,63}$"
+          }
+        ]
+      },
+      "additionalProperties": {
+        "type": "string",
+        "maxLength": 63,
+        "pattern": "^(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])?$"
+      }
+    },
     "metricsScrapers": {
-      "description": "Pods admitted to scrape metrics: each entry admits the pods in its namespace that carry every label in podLabels. One definition for both lists, so neither can tighten without the other. Namespaces and pod labels are held to Kubernetes' own syntax, so a typo fails the render rather than the operator's start or the API server's write.",
+      "description": "Pods admitted to scrape the operator's metrics port: each entry admits the pods in its namespace that carry every label in podLabels. The namespace and pod labels share their definitions with tenantMetricsScrapers', so neither list can tighten them without the other.",
       "type": "array",
       "minItems": 1,
       "items": {
@@ -444,20 +470,56 @@
         "required": ["namespace"],
         "properties": {
           "namespace": {
-            "type": "string",
-            "minLength": 1,
-            "maxLength": 63,
-            "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$"
+            "$ref": "#/$defs/scraperNamespace"
           },
           "podLabels": {
-            "type": "object",
-            "propertyNames": {
-              "pattern": "^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?[A-Za-z0-9]([-A-Za-z0-9_.]*[A-Za-z0-9])?$"
-            },
-            "additionalProperties": {
-              "type": "string",
-              "maxLength": 63,
-              "pattern": "^(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])?$"
+            "$ref": "#/$defs/scraperPodLabels"
+          }
+        }
+      }
+    },
+    "tenantMetricsScrapers": {
+      "description": "Pods every Platform namespace admits metrics scrapes from: each entry admits the pods in its namespace that carry every label in podLabels, on the ports it lists, or on every port when it lists none. The operator decodes each entry with unknown fields refused, so the chart is published only with an operator release that decodes every field admitted here.",
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["namespace"],
+        "properties": {
+          "namespace": {
+            "$ref": "#/$defs/scraperNamespace"
+          },
+          "podLabels": {
+            "$ref": "#/$defs/scraperPodLabels"
+          },
+          "ports": {
+            "description": "TCP ports the entry's pods may scrape, by number or by IANA service name. Leave it out to admit every port; an empty list is refused, since a NetworkPolicy reads it as every port.",
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "oneOf": [
+                {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 65535
+                },
+                {
+                  "type": "string",
+                  "maxLength": 15,
+                  "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$",
+                  "not": {
+                    "anyOf": [
+                      {
+                        "pattern": "^[-0-9]*$"
+                      },
+                      {
+                        "pattern": "--"
+                      }
+                    ]
+                  }
+                }
+              ]
             }
           }
         }

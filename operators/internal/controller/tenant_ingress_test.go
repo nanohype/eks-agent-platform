@@ -11,8 +11,10 @@ import (
 	"reflect"
 	"testing"
 
+	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/intstr"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	platformv1alpha1 "github.com/nanohype/eks-agent-platform/operators/api/platform/v1alpha1"
@@ -99,6 +101,77 @@ func TestTenantIngressPolicyAdmitsEachScraperAsItIsListed(t *testing.T) {
 	// and naming one here would refuse every scrape of any other.
 	if len(scrape.Ports) != 0 {
 		t.Errorf("the scrape rule names ports %+v; the operator cannot know a tenant's metrics port", scrape.Ports)
+	}
+}
+
+// A scraper that lists ports is admitted on those alone, in a rule of its own:
+// folded into the rule of a scraper that lists none, its ports would narrow
+// that scraper too. The scrapers that list none keep one rule, on every port,
+// ahead of the rest whatever order the list gives.
+func TestTenantIngressPolicyHoldsAScraperToItsPorts(t *testing.T) {
+	everyPort := MetricsScraper{Namespace: "monitoring"}
+	held := MetricsScraper{
+		Namespace: "otel-agent",
+		PodLabels: map[string]string{"app.kubernetes.io/name": "otel-agent"},
+		Ports:     []intstr.IntOrString{intstr.FromInt32(19001), intstr.FromString("metrics")},
+	}
+	np := renderTenantIngress(t, &PlatformReconciler{TenantMetricsScrapers: []MetricsScraper{held, everyPort}})
+
+	if len(np.Spec.Ingress) != 3 {
+		t.Fatalf("tenant-ingress carries %d rules, want the gateway's, one on every port and one for the scraper that lists ports: %+v", len(np.Spec.Ingress), np.Spec.Ingress)
+	}
+	if got := scrapersAdmitted(t, np.Spec.Ingress[1]); !reflect.DeepEqual(got, []MetricsScraper{everyPort}) || len(np.Spec.Ingress[1].Ports) != 0 {
+		t.Errorf("the every-port rule admits %+v on ports %+v, want %+v on every port", got, np.Spec.Ingress[1].Ports, everyPort)
+	}
+	rule := np.Spec.Ingress[2]
+	want := []MetricsScraper{{Namespace: held.Namespace, PodLabels: held.PodLabels}}
+	if got := scrapersAdmitted(t, rule); !reflect.DeepEqual(got, want) {
+		t.Errorf("the ports rule admits %+v, want %+v alone", got, want)
+	}
+	ports := make([]string, 0, len(rule.Ports))
+	for _, p := range rule.Ports {
+		if p.Protocol == nil || *p.Protocol != corev1.ProtocolTCP || p.Port == nil || p.EndPort != nil {
+			t.Fatalf("port %+v is not one TCP port", p)
+		}
+		ports = append(ports, p.Port.String())
+	}
+	if !reflect.DeepEqual(ports, []string{"19001", "metrics"}) {
+		t.Errorf("the ports rule admits ports %v, want [19001 metrics]", ports)
+	}
+}
+
+// Two scrapers that list ports get a rule each. Folded into one rule, the
+// rule's ports would admit each of its peers, so each scraper would reach the
+// ports the other lists. With no scraper on every port, no every-port rule is
+// rendered either, since a rule with no source admits every source.
+func TestTenantIngressPolicyKeepsEachScraperToItsOwnPorts(t *testing.T) {
+	prometheus := MetricsScraper{Namespace: "monitoring", Ports: []intstr.IntOrString{intstr.FromInt32(9090)}}
+	otel := MetricsScraper{
+		Namespace: "otel-agent",
+		PodLabels: map[string]string{"app.kubernetes.io/name": "otel-agent"},
+		Ports:     []intstr.IntOrString{intstr.FromString("metrics")},
+	}
+	np := renderTenantIngress(t, &PlatformReconciler{TenantMetricsScrapers: []MetricsScraper{prometheus, otel}})
+
+	if len(np.Spec.Ingress) != 3 {
+		t.Fatalf("tenant-ingress carries %d rules, want the gateway's and one for each scraper: %+v", len(np.Spec.Ingress), np.Spec.Ingress)
+	}
+	for i, s := range []MetricsScraper{prometheus, otel} {
+		rule := np.Spec.Ingress[1+i]
+		want := []MetricsScraper{{Namespace: s.Namespace, PodLabels: s.PodLabels}}
+		if got := scrapersAdmitted(t, rule); !reflect.DeepEqual(got, want) {
+			t.Errorf("rule %d admits %+v, want %+v alone", 1+i, got, want)
+		}
+		ports := make([]string, 0, len(rule.Ports))
+		for _, p := range rule.Ports {
+			if p.Port == nil {
+				t.Fatalf("rule %d carries a port with no number or name: %+v", 1+i, p)
+			}
+			ports = append(ports, p.Port.String())
+		}
+		if want := []string{s.Ports[0].String()}; !reflect.DeepEqual(ports, want) {
+			t.Errorf("rule %d admits ports %v, want %v alone", 1+i, ports, want)
+		}
 	}
 }
 

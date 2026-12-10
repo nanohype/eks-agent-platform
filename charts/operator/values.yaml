@@ -168,17 +168,21 @@ networkPolicy:
   metricsScrapers:
     - namespace: monitoring
       podLabels: {}
-  # The pods every Platform namespace admits metrics scrapes from, on any port
-  # and to every pod in it, AgentSandbox and SandboxPool pods included, in
-  # metricsScrapers' shape: an entry admits the pods in `namespace` that carry
-  # every label in `podLabels`, and one with no podLabels admits every pod in its
-  # namespace. The operator renders it into each Platform namespace's
-  # tenant-ingress policy, which it writes whatever `enabled` says, so the list
-  # is passed to it as --tenant-metrics-scrapers. The default admits the
-  # monitoring namespace. Name only the namespaces a scraper runs in: naming a
-  # Platform's own namespace admits its pods to every other Platform's. An empty
-  # list is refused, since every tenant's series would stop arriving, and the
-  # host-network caveat above holds here too.
+  # The pods every Platform namespace admits metrics scrapes from, to every pod
+  # in it, AgentSandbox and SandboxPool pods included: an entry admits the pods
+  # in `namespace` that carry every label in `podLabels`, on the TCP `ports` it
+  # lists by number or name. One with no podLabels admits every pod in its
+  # namespace, and one with no ports admits them on every port; list a
+  # scraper's metrics ports to keep it off the rest, as in
+  # `{namespace: otel-agent, ports: [19001, metrics]}`. The operator renders the
+  # list into each Platform namespace's tenant-ingress policy, which it writes
+  # whatever `enabled` says, so the list is passed to it as
+  # --tenant-metrics-scrapers. The default admits the monitoring namespace on
+  # every port. Name only the namespaces a scraper runs in: naming a Platform's
+  # own namespace admits its pods to every other Platform's. An empty list is
+  # refused, since every tenant's series would stop arriving, and so is an empty
+  # ports list, which a NetworkPolicy reads as every port. The host-network
+  # caveat above holds here too.
   tenantMetricsScrapers:
     - namespace: monitoring
       podLabels: {}

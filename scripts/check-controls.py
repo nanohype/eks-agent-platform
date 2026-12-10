@@ -378,13 +378,24 @@ CONTROLS = [
     ),
     Control(
         gate="check-npm-packages.py",
+        path="packages/client/package.json",
+        before='"name": "@nanohype/eks-agent-client"',
+        after='"name": "@nanohype/client"',
+        catches="a public package named outside @nanohype/eks-agent-*. The sdk-v publish takes "
+        "every public workspace member whatever it is named, so it would go out under that name, "
+        "a package this repository does not release",
+        expect_output="name is '@nanohype/client', not @nanohype/eks-agent-<name>",
+    ),
+    Control(
+        gate="check-npm-packages.py",
         path="examples/blank-tenant/package.json",
         before='"private": true',
         after='"private": false',
         catches="a workspace member outside packages/ made public. pnpm and changeset publish read "
         "every glob in pnpm-workspace.yaml, so an example published by mistake is held to the same "
-        "fields as the SDK packages",
-        expect_output="@eks-agent-example/blank-tenant (examples/blank-tenant)\n    repository is None",
+        "rules as the SDK packages, its name first: it would go out as @eks-agent-example/blank-tenant",
+        expect_output="@eks-agent-example/blank-tenant (examples/blank-tenant)\n"
+        "    name is '@eks-agent-example/blank-tenant', not @nanohype/eks-agent-<name>",
     ),
     # The scope gate's verdict is its exit status, as with `git diff --quiet`:
     # 1 means a changed path is an image input and the image has to be built. It
@@ -1053,6 +1064,31 @@ CONTROLS = [
         catches="an SSM read through a paginator, which reads with no GetParametersByPath call in "
         "sight. The operator's client satisfies the paginator, so a sweep can be built anywhere",
         expect_output="zzSyntheticSSMSweep reads through NewGetParametersByPathPaginator",
+    ),
+    Control(
+        gate="check-ssm-contract.py",
+        path="operators/internal/controller/platform_datastore_policy.go",
+        before="func (r *PlatformReconciler) readSSMParameter(",
+        after="func (r *PlatformReconciler) zzSyntheticSSMHistory(ctx context.Context, c *ssm.Client) {\n"
+        "\t_, _ = c.GetParameterHistory(ctx, &ssm.GetParameterHistoryInput{Name: aws.String(\"/eks-agent-platform/zz\")})\n"
+        "}\n\n"
+        "func (r *PlatformReconciler) readSSMParameter(",
+        catches="an SSM read through GetParameterHistory, which serves every version's value. The "
+        "operator's client does not declare it, so the read comes through a client of its own, and "
+        "its key reaches the list landing-zone checks no more than an inline GetParameter's does",
+        expect_output="zzSyntheticSSMHistory reads through GetParameterHistory",
+    ),
+    Control(
+        gate="check-ssm-contract.py",
+        path="operators/internal/controller/platform_datastore_policy.go",
+        before="func (r *PlatformReconciler) readSSMParameter(",
+        after="func (r *PlatformReconciler) zzSyntheticSSMHistoryPages(c *ssm.Client) *ssm.GetParameterHistoryPaginator {\n"
+        "\treturn ssm.NewGetParameterHistoryPaginator(c, &ssm.GetParameterHistoryInput{})\n"
+        "}\n\n"
+        "func (r *PlatformReconciler) readSSMParameter(",
+        catches="an SSM read through the paginator over GetParameterHistory, which reads with no "
+        "GetParameterHistory call in sight",
+        expect_output="zzSyntheticSSMHistoryPages reads through NewGetParameterHistoryPaginator",
     ),
     Control(
         gate="check-ssm-contract.py",

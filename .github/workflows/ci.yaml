@@ -954,12 +954,14 @@ jobs:
   # rather than a mispaired release.
   #
   # The CRD half of the contract — the chart's CRDs decoding the same fields as
-  # the binary's — and the flags the chart passes are reported here as a
-  # publication hold rather than failed: the chart's CRDs are generated from
-  # this tree's Go types and its flags are the ones this tree's binary defines,
-  # so a CRD change or a new flag always merges ahead of the release that
-  # carries it. release.yaml's charts-oci job runs the same gate with --release
-  # and holds the operator chart until appVersion names that release.
+  # the binary's — the flags the chart passes and the fields a
+  # tenantMetricsScrapers entry may carry are reported here as a publication
+  # hold rather than failed: the chart's CRDs are generated from this tree's Go
+  # types, its flags are the ones this tree's binary defines and its scraper
+  # fields the ones that binary decodes, so a CRD change, a new flag or a new
+  # scraper field always merges ahead of the release that carries it.
+  # release.yaml's charts-oci job runs the same gate with --release and holds
+  # the operator chart until appVersion names that release.
   #
   # fetch-depth: 0 because the check resolves appVersion to source through the
   # release tag, and a shallow checkout has no tags to resolve it with.
@@ -1098,7 +1100,12 @@ jobs:
               # the schema. Each leg is held to its own refuser's words, so a
               # schema that stopped refusing cannot pass on the template's
               # refusal. A namespace no namespace can have is refused by the
-              # schema too, as the operator refuses it at startup.
+              # schema too, as the operator refuses it at startup, and so is a
+              # label key over Kubernetes' limits: a name over 63 characters or
+              # a prefix over 253. helm reports a propertyNames failure at the
+              # wrong location, so a long key is held to the length pattern it
+              # fails rather than to its path, and a key at both limits must
+              # still render, so the caps cannot tighten past Kubernetes' own.
               for key in metricsScrapers tenantMetricsScrapers; do
                 for refused in "networkPolicy.$key=null" "networkPolicy.$key=[]"; do
                   for leg in schema template; do
@@ -1128,7 +1135,50 @@ jobs:
                   echo "::error::the operator chart refused networkPolicy.$key naming Bad_NS for another reason: $out"
                   exit 1
                 fi
+                name63=$(printf 'a%.0s' {1..63})
+                prefix253=$(printf 'a%.0s' {1..253})
+                helm template "$name" "$d" --set-json \
+                  "networkPolicy.$key=[{\"namespace\":\"otel-agent\",\"podLabels\":{\"$name63\":\"v\",\"$prefix253/n\":\"v\"}}]" >/dev/null
+                for long_key in "${name63}a" "${prefix253}a/n"; do
+                  if out=$(helm template "$name" "$d" --set-json \
+                    "networkPolicy.$key=[{\"namespace\":\"otel-agent\",\"podLabels\":{\"$long_key\":\"v\"}}]" 2>&1); then
+                    echo "::error::the operator chart rendered networkPolicy.$key with the ${#long_key}-character label key $long_key"
+                    exit 1
+                  fi
+                  if ! grep -qF -- "does not match pattern '^([^/]{1,253}/)?[^/]{1,63}\$'" <<<"$out"; then
+                    echo "::error::the operator chart refused networkPolicy.$key with a ${#long_key}-character label key for another reason: $out"
+                    exit 1
+                  fi
+                done
               done
+              # An entry's ports reach the operator as written, numbers and
+              # names alike, and the schema refuses what the operator refuses
+              # at startup: an empty list, which a NetworkPolicy reads as every
+              # port, a number outside 1-65535, and a name that is not an IANA
+              # service name. A port at either limit and a name of 15
+              # characters must still render, so the schema cannot tighten past
+              # what the operator admits.
+              want='- "--tenant-metrics-scrapers=[{\"namespace\":\"otel-agent\",\"ports\":[19001,\"metrics\"]}]"'
+              rendered=$(helm template "$name" "$d" --set-json \
+                'networkPolicy.tenantMetricsScrapers=[{"namespace":"otel-agent","ports":[19001,"metrics"]}]')
+              if ! grep -qF -- "$want" <<<"$rendered"; then
+                echo "::error::the operator chart does not pass a tenantMetricsScrapers entry's ports to the operator as written; want $want"
+                exit 1
+              fi
+              for ports in '[]' '[0]' '[65536]' '["Metrics"]' '["9090"]' '["a--b"]' '["-metrics"]' '["metrics-"]' \
+                '["prometheus-metrics"]'; do
+                if out=$(helm template "$name" "$d" --set-json \
+                  "networkPolicy.tenantMetricsScrapers=[{\"namespace\":\"otel-agent\",\"ports\":$ports}]" 2>&1); then
+                  echo "::error::the operator chart rendered a tenantMetricsScrapers entry with ports $ports"
+                  exit 1
+                fi
+                if ! grep -qF -- "/networkPolicy/tenantMetricsScrapers/0/ports" <<<"$out"; then
+                  echo "::error::the operator chart refused ports $ports for another reason: $out"
+                  exit 1
+                fi
+              done
+              helm template "$name" "$d" --set-json \
+                'networkPolicy.tenantMetricsScrapers=[{"namespace":"otel-agent","ports":[1,65535,"abcdefghijklmno"]}]' >/dev/null
             else
               helm template "$name" "$d" >/dev/null
             fi

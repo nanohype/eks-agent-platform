@@ -10,21 +10,27 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+
+	"k8s.io/apimachinery/pkg/util/intstr"
 )
 
-// The list reads back as written: order kept, pod labels kept, and an entry
-// with none left with none.
+// The list reads back as written: order kept, pod labels and ports kept, a
+// port by number or by name, and an entry with none left with none.
 func TestParseTenantMetricsScrapersReadsTheListAsWritten(t *testing.T) {
 	got, err := ParseTenantMetricsScrapers(` [
 		{"namespace": "monitoring", "podLabels": {}},
-		{"namespace": "otel-agent", "podLabels": {"app.kubernetes.io/name": "otel-agent", "tier": ""}}
+		{"namespace": "otel-agent", "podLabels": {"app.kubernetes.io/name": "otel-agent", "tier": ""}, "ports": [19001, "metrics"]}
 	] `)
 	if err != nil {
 		t.Fatalf("ParseTenantMetricsScrapers: %v", err)
 	}
 	want := []MetricsScraper{
 		{Namespace: "monitoring", PodLabels: map[string]string{}},
-		{Namespace: "otel-agent", PodLabels: map[string]string{"app.kubernetes.io/name": "otel-agent", "tier": ""}},
+		{
+			Namespace: "otel-agent",
+			PodLabels: map[string]string{"app.kubernetes.io/name": "otel-agent", "tier": ""},
+			Ports:     []intstr.IntOrString{intstr.FromInt32(19001), intstr.FromString("metrics")},
+		},
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Errorf("ParseTenantMetricsScrapers = %+v, want %+v", got, want)
@@ -50,6 +56,12 @@ func TestParseTenantMetricsScrapersRefusesWhatItCannotRenderAsWritten(t *testing
 		{"a namespace that is not a DNS-1123 label", `[{"namespace": "monitoring"}, {"namespace": "Otel_Agent"}]`, `tenantMetricsScrapers[1].namespace: Invalid value: "Otel_Agent"`},
 		{"a label value the API server refuses", `[{"namespace": "otel-agent", "podLabels": {"app": "otel agent"}}]`, `tenantMetricsScrapers[0].podLabels: Invalid value: "otel agent"`},
 		{"a label key the API server refuses", `[{"namespace": "otel-agent", "podLabels": {"app name": "otel-agent"}}]`, `Invalid value: "app name"`},
+		{"an empty ports list, which a NetworkPolicy reads as every port", `[{"namespace": "otel-agent", "ports": []}]`, "tenantMetricsScrapers[0].ports: Invalid value"},
+		{"port 0", `[{"namespace": "otel-agent", "ports": [9090, 0]}]`, `tenantMetricsScrapers[0].ports[1]: Invalid value: "0"`},
+		{"a port above 65535", `[{"namespace": "otel-agent", "ports": [65536]}]`, `tenantMetricsScrapers[0].ports[0]: Invalid value: "65536"`},
+		{"a port name with a capital", `[{"namespace": "otel-agent", "ports": ["Metrics"]}]`, `tenantMetricsScrapers[0].ports[0]: Invalid value: "Metrics"`},
+		{"a number written as a name", `[{"namespace": "otel-agent", "ports": ["9090"]}]`, `tenantMetricsScrapers[0].ports[0]: Invalid value: "9090"`},
+		{"a port name longer than 15 characters", `[{"namespace": "otel-agent", "ports": ["prometheus-metrics"]}]`, `Invalid value: "prometheus-metrics"`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got, err := ParseTenantMetricsScrapers(tc.raw)
