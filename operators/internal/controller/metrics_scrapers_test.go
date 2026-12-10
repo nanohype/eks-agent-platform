@@ -21,6 +21,9 @@ func TestParseTenantMetricsScrapersReadsTheListAsWritten(t *testing.T) {
 		{"namespace": "monitoring", "podLabels": {}},
 		{"namespace": "otel-agent", "podLabels": {"app.kubernetes.io/name": "otel-agent", "tier": ""}, "ports": [19001, "metrics"]}
 	] `)
+	if full, err := ParseTenantMetricsScrapers(`[{"namespace": "otel-agent", "ports": [9000, "p1", 9002, "p3", 9004, "p5", 9006, "p7", 9008, "p9", 9010, "p11", 9012, "p13", 9014, "p15"]}]`); err != nil || len(full[0].Ports) != maxScraperPorts {
+		t.Errorf("an entry with %d ports: %v, %v; want it read", maxScraperPorts, full, err)
+	}
 	if err != nil {
 		t.Fatalf("ParseTenantMetricsScrapers: %v", err)
 	}
@@ -57,6 +60,9 @@ func TestParseTenantMetricsScrapersRefusesWhatItCannotRenderAsWritten(t *testing
 		{"a label value the API server refuses", `[{"namespace": "otel-agent", "podLabels": {"app": "otel agent"}}]`, `tenantMetricsScrapers[0].podLabels: Invalid value: "otel agent"`},
 		{"a label key the API server refuses", `[{"namespace": "otel-agent", "podLabels": {"app name": "otel-agent"}}]`, `Invalid value: "app name"`},
 		{"an empty ports list, which a NetworkPolicy reads as every port", `[{"namespace": "otel-agent", "ports": []}]`, "tenantMetricsScrapers[0].ports: Invalid value"},
+		{"ports: null, which decodes as no list and so as every port", `[{"namespace": "otel-agent", "ports": null}]`, "tenantMetricsScrapers[0].ports: Invalid value: null"},
+		{"Ports: null, matched as encoding/json matches a field", `[{"namespace": "monitoring"}, {"namespace": "otel-agent", "Ports": null}]`, "tenantMetricsScrapers[1].ports: Invalid value: null"},
+		{"more than 16 ports", `[{"namespace": "otel-agent", "ports": [9000,9001,9002,9003,9004,9005,9006,9007,9008,9009,9010,9011,9012,9013,9014,9015,9016]}]`, "tenantMetricsScrapers[0].ports: Too many: 17: must have at most 16 items"},
 		{"port 0", `[{"namespace": "otel-agent", "ports": [9090, 0]}]`, `tenantMetricsScrapers[0].ports[1]: Invalid value: "0"`},
 		{"a port above 65535", `[{"namespace": "otel-agent", "ports": [65536]}]`, `tenantMetricsScrapers[0].ports[0]: Invalid value: "65536"`},
 		{"a port name with a capital", `[{"namespace": "otel-agent", "ports": ["Metrics"]}]`, `tenantMetricsScrapers[0].ports[0]: Invalid value: "Metrics"`},

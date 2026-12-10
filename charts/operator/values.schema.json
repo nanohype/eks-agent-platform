@@ -494,9 +494,10 @@
             "$ref": "#/$defs/scraperPodLabels"
           },
           "ports": {
-            "description": "TCP ports the entry's pods may scrape, by number or by IANA service name. Leave it out to admit every port; an empty list is refused, since a NetworkPolicy reads it as every port.",
+            "description": "TCP ports the entry's pods may scrape, by number or by IANA service name, at most 16. Leave it out to admit every port; an empty list is refused, since a NetworkPolicy reads it as every port.",
             "type": "array",
             "minItems": 1,
+            "maxItems": 16,
             "items": {
               "oneOf": [
                 {
