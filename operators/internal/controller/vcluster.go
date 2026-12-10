@@ -703,12 +703,14 @@ func (r *PlatformReconciler) hostHasVClusterManagedObjects(ctx context.Context, 
 // through the Application's project, deleting only the live objects that
 // project permits, and once sync impersonation is on as the identity the
 // project names. So the project and its identity are written first, which puts
-// back a binding a sync or a hand removed. An Application an earlier operator
-// wrote names the Platform's project and carries no resources finalizer, so
-// deleting it as it stands would leave the release running: it gets both. One
-// already being deleted keeps what it has, since Kubernetes adds no finalizer
-// to an object being deleted. A tenant namespace that is gone or terminating
-// takes the release with it, and needs no identity.
+// back a binding a sync or a hand removed. That write keeps the sync windows the
+// project carries and reads no SLOPolicy, so a teardown never waits on SLO
+// state. An Application an earlier operator wrote names the Platform's project
+// and carries no resources finalizer, so deleting it as it stands would leave
+// the release running: it gets both. One already being deleted keeps what it
+// has, since Kubernetes adds no finalizer to an object being deleted. A tenant
+// namespace that is gone or terminating takes the release with it, and needs
+// no identity.
 func (r *PlatformReconciler) prepareVClusterUninstall(ctx context.Context, p *platformv1alpha1.Platform) error {
 	app := &unstructured.Unstructured{}
 	app.SetGroupVersionKind(argoApplicationGVK)
@@ -718,7 +720,7 @@ func (r *PlatformReconciler) prepareVClusterUninstall(ctx context.Context, p *pl
 	case err != nil:
 		return fmt.Errorf("read the vcluster Application before its uninstall: %w", err)
 	}
-	if err := r.ensureVClusterSyncProject(ctx, p, r.VClusterCfg); err != nil &&
+	if err := r.ensureVClusterSyncProjectForUninstall(ctx, p, r.VClusterCfg); err != nil &&
 		!apierrors.IsNotFound(err) && !apierrors.HasStatusCause(err, corev1.NamespaceTerminatingCause) {
 		return err
 	}

@@ -53,7 +53,8 @@ auto-syncing into a burning SLO. This is the urgent case.
 ```bash
 # Is the AppProject there, and does it carry the window?
 kubectl get appproject <platform-name> -n argocd -o jsonpath='{.spec.syncWindows}' | jq
-# On the vcluster tier, the vcluster Application's project carries the same window
+# On the vcluster tier, the vcluster Application's project carries the same window,
+# and the SLO reconciler counts the hold unobserved until both projects carry it
 kubectl get appproject tenants-<platform-name>-vcluster -n argocd -o jsonpath='{.spec.syncWindows}' | jq
 # Is the Platform reconciler running and reconciling?
 kubectl logs -n eks-agent-platform deploy/eks-agent-platform-operator | grep -i platform

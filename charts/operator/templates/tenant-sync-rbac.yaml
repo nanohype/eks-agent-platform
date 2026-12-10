@@ -7,7 +7,8 @@ within them.
 The operator binds two of these by name:
   - eks-agent-platform-tenant-sync, on the namespace tier, to the identity a
     tenant's Applications sync as. On the vcluster tier they sync into the
-    vcluster alone, as an identity inside it, so nothing binds it on the host. It is aggregated, so a platform whose tenants ship
+    vcluster alone, as an identity inside it, so nothing binds it on the host.
+    It is aggregated, so a platform whose tenants ship
     another kind (Argo Rollouts, cert-manager) widens it with a ClusterRole of
     its own carrying the label, with no operator release. It is also what a
     tenant's own Roles may grant.

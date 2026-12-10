@@ -185,6 +185,86 @@ func TestVClusterSyncProjectCarriesTheSLOHold(t *testing.T) {
 			t.Errorf("ensureVClusterSyncProject: %v, want the refused read, wrapped as the project's", err)
 		}
 	})
+
+	t.Run("the uninstall's write reads no SLOPolicy and keeps the windows", func(t *testing.T) {
+		refuse := false
+		cl := fake.NewClientBuilder().WithScheme(s).WithObjects(p, sloPolicyWithHold("acme-slo", p.Name, true)).
+			WithStatusSubresource(&governancev1alpha1.SLOPolicy{}).WithInterceptorFuncs(interceptor.Funcs{
+			List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+				if _, ok := list.(*governancev1alpha1.SLOPolicyList); ok && refuse {
+					return errors.New("refused")
+				}
+				return c.List(ctx, list, opts...)
+			},
+		}).Build()
+		r := &PlatformReconciler{Client: cl, Scheme: s}
+		if err := r.ensureVClusterSyncProject(ctx, p, testVClusterCfg); err != nil {
+			t.Fatalf("ensureVClusterSyncProject: %v", err)
+		}
+		held := readSyncWindows(t, r, vclusterProjectName(p))
+		refuse = true
+		if err := r.ensureVClusterSyncProjectForUninstall(ctx, p, testVClusterCfg); err != nil {
+			t.Fatalf("the uninstall's project write with the SLOPolicies unreadable: %v, want it to read none", err)
+		}
+		if got := readSyncWindows(t, r, vclusterProjectName(p)); len(held) != 1 || !reflect.DeepEqual(got, held) {
+			t.Errorf("the vcluster project's windows after the uninstall's write are %v, want the ones it held, %v", got, held)
+		}
+	})
+}
+
+// TestObserveHoldReadsEveryProject: the Platform reconciler renders the hold
+// onto the Platform's project and, on the vcluster tier, the vcluster
+// Application's, each in a write of its own, so the SLO reconciler confirms it
+// on every one of the two that exists.
+func TestObserveHoldReadsEveryProject(t *testing.T) {
+	ctx := context.Background()
+	s := vclusterProjectScheme(t)
+	p := syncIdentityPlatform(isolationVCluster)
+	sp := sloPolicyWithHold("acme-slo", p.Name, true)
+	cl := fake.NewClientBuilder().WithScheme(s).WithObjects(p, sp).
+		WithStatusSubresource(&governancev1alpha1.SLOPolicy{}).Build()
+	pr := &PlatformReconciler{Client: cl, Scheme: s}
+	sr := &SLOReconciler{Client: cl}
+	observe := func(want holdObservation, when string) {
+		t.Helper()
+		if got, err := sr.observeHold(ctx, p); err != nil || got != want {
+			t.Errorf("observeHold %s: %+v, %v; want %+v", when, got, err, want)
+		}
+	}
+	observe(holdObservation{unverifiable: true}, "with no project written")
+	if err := pr.ensureAppProject(ctx, p); err != nil {
+		t.Fatalf("ensureAppProject: %v", err)
+	}
+	observe(holdObservation{present: true}, "with the Platform's project alone")
+	if err := pr.ensureVClusterSyncProject(ctx, p, testVClusterCfg); err != nil {
+		t.Fatalf("ensureVClusterSyncProject: %v", err)
+	}
+	observe(holdObservation{present: true}, "with both projects holding")
+	ap := getVClusterProject(ctx, t, cl, p)
+	unstructured.RemoveNestedField(ap.Object, "spec", "syncWindows")
+	if err := cl.Update(ctx, ap); err != nil {
+		t.Fatalf("take the window off the vcluster project: %v", err)
+	}
+	observe(holdObservation{}, "with the vcluster project's write missing the window")
+
+	t.Run("a refused read of the vcluster project is an error", func(t *testing.T) {
+		refused := errors.New("refused")
+		cl := fake.NewClientBuilder().WithScheme(s).WithObjects(p, sp).
+			WithStatusSubresource(&governancev1alpha1.SLOPolicy{}).WithInterceptorFuncs(interceptor.Funcs{
+			Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				if key.Name == vclusterProjectName(p) {
+					return refused
+				}
+				return c.Get(ctx, key, obj, opts...)
+			},
+		}).Build()
+		if err := (&PlatformReconciler{Client: cl, Scheme: s}).ensureAppProject(ctx, p); err != nil {
+			t.Fatalf("ensureAppProject: %v", err)
+		}
+		if _, err := (&SLOReconciler{Client: cl}).observeHold(ctx, p); !errors.Is(err, refused) {
+			t.Errorf("observeHold: %v, want the refused read", err)
+		}
+	})
 }
 
 // TestVClusterSyncProjectRepairsItsBinding: a sync that widens the vcluster
@@ -564,6 +644,25 @@ func TestVClusterTeardownReadiesAnEarlierApplication(t *testing.T) {
 		getVClusterProject(ctx, t, cl, p)
 		if err := cl.Get(ctx, client.ObjectKey{Namespace: PlatformNamespace(p), Name: vclusterSyncServiceAccount}, &rbacv1.RoleBinding{}); err != nil {
 			t.Errorf("the vcluster Application's binding: %v, want it written before the uninstall", err)
+		}
+	})
+
+	t.Run("the teardown reads no SLOPolicy", func(t *testing.T) {
+		cl := fake.NewClientBuilder().WithScheme(s).WithObjects(earlier()).WithInterceptorFuncs(interceptor.Funcs{
+			List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+				if _, ok := list.(*governancev1alpha1.SLOPolicyList); ok {
+					return errors.New("refused")
+				}
+				return c.List(ctx, list, opts...)
+			},
+		}).Build()
+		r := &PlatformReconciler{Client: cl, Scheme: s, VClusterCfg: testVClusterCfg}
+		if err := r.cleanupVClusterResources(ctx, p, IAMConfig{}); err == nil || !strings.Contains(err.Error(), "Argo CD is still uninstalling") {
+			t.Fatalf("cleanupVClusterResources with the SLOPolicies unreadable: %v, want the teardown past its project write and held on Argo CD", err)
+		}
+		if app := read(t, cl); !controllerutil.ContainsFinalizer(app, argoCDResourcesFinalizer) || app.GetDeletionTimestamp() == nil {
+			t.Errorf("the Application's finalizers are %v, deleting %v; want %s, and the delete held on it",
+				app.GetFinalizers(), app.GetDeletionTimestamp() != nil, argoCDResourcesFinalizer)
 		}
 	})
 

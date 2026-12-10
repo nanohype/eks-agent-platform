@@ -71,7 +71,8 @@ Publishing and acting are independent, so a cluster with no bus configured still
 holds — only paging degrades.
 
 **Engaging a hold is not holding.** The SLO reconciler reads the window back every
-tick. An engaged hold whose window never appears past a grace window raises
+tick, from the Platform's project and, on the vcluster tier, from the vcluster
+Application's, since each is a write of its own. An engaged hold whose window never appears past a grace window raises
 `agents_slo_hold_unobserved_total` and a `RolloutHeld=False/HoldNotObserved`
 condition, the same effect-verification the budget kill-switch applies to its own
 suspension.
