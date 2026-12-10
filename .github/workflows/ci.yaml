@@ -1154,10 +1154,10 @@ jobs:
               # An entry's ports reach the operator as written, numbers and
               # names alike, and the schema refuses what the operator refuses
               # at startup: an empty list, which a NetworkPolicy reads as every
-              # port, a number outside 1-65535, and a name that is not an IANA
-              # service name. A port at either limit and a name of 15
-              # characters must still render, so the schema cannot tighten past
-              # what the operator admits.
+              # port, and null, a number outside 1-65535, a name that is not an
+              # IANA service name, and more than 16 ports. A port at either limit, a
+              # name of 15 characters and 16 ports must still render, so the
+              # schema cannot tighten past what the operator admits.
               want='- "--tenant-metrics-scrapers=[{\"namespace\":\"otel-agent\",\"ports\":[19001,\"metrics\"]}]"'
               rendered=$(helm template "$name" "$d" --set-json \
                 'networkPolicy.tenantMetricsScrapers=[{"namespace":"otel-agent","ports":[19001,"metrics"]}]')
@@ -1165,8 +1165,8 @@ jobs:
                 echo "::error::the operator chart does not pass a tenantMetricsScrapers entry's ports to the operator as written; want $want"
                 exit 1
               fi
-              for ports in '[]' '[0]' '[65536]' '["Metrics"]' '["9090"]' '["a--b"]' '["-metrics"]' '["metrics-"]' \
-                '["prometheus-metrics"]'; do
+              for ports in '[]' 'null' '[0]' '[65536]' '["Metrics"]' '["9090"]' '["a--b"]' '["-metrics"]' '["metrics-"]' \
+                '["prometheus-metrics"]' '[9000,9001,9002,9003,9004,9005,9006,9007,9008,9009,9010,9011,9012,9013,9014,9015,9016]'; do
                 if out=$(helm template "$name" "$d" --set-json \
                   "networkPolicy.tenantMetricsScrapers=[{\"namespace\":\"otel-agent\",\"ports\":$ports}]" 2>&1); then
                   echo "::error::the operator chart rendered a tenantMetricsScrapers entry with ports $ports"
@@ -1179,6 +1179,8 @@ jobs:
               done
               helm template "$name" "$d" --set-json \
                 'networkPolicy.tenantMetricsScrapers=[{"namespace":"otel-agent","ports":[1,65535,"abcdefghijklmno"]}]' >/dev/null
+              helm template "$name" "$d" --set-json \
+                'networkPolicy.tenantMetricsScrapers=[{"namespace":"otel-agent","ports":[9000,9001,9002,9003,9004,9005,9006,9007,9008,9009,9010,9011,9012,9013,9014,9015]}]' >/dev/null
             else
               helm template "$name" "$d" >/dev/null
             fi

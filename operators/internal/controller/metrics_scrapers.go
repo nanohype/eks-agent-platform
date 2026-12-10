@@ -53,8 +53,9 @@ type MetricsScraper struct {
 //   - a pod label the API server refuses, which would fail every Platform's
 //     reconcile at the NetworkPolicy write rather than once, here, at startup;
 //   - an empty ports list, which a NetworkPolicy reads as every port, the
-//     opposite of what an empty list says; an entry admits every port by
-//     leaving ports out;
+//     opposite of what an empty list says, and ports: null, which decodes as
+//     no list at all; an entry admits every port by leaving ports out;
+//   - more than maxScraperPorts ports;
 //   - a port that is neither a number from 1 to 65535 nor a port name the API
 //     server takes, which would fail every Platform's reconcile the same way.
 func ParseTenantMetricsScrapers(raw string) ([]MetricsScraper, error) {
@@ -70,9 +71,21 @@ func ParseTenantMetricsScrapers(raw string) ([]MetricsScraper, error) {
 	if len(scrapers) == 0 {
 		return nil, errors.New("names no scraper, so every Platform namespace would refuse every metrics scrape")
 	}
+	// The list decoded as objects, so it decodes as raw fields too. A ports set
+	// to null decodes as no list, which reads as every port, so it is found here.
+	var fields []map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(raw), &fields); err != nil {
+		return nil, fmt.Errorf("not a JSON array of objects: %w", err)
+	}
 	var errs field.ErrorList
 	for i, s := range scrapers {
 		entry := field.NewPath("tenantMetricsScrapers").Index(i)
+		for key, value := range fields[i] {
+			// encoding/json matches a field's name without regard to case.
+			if strings.EqualFold(key, "ports") && string(value) == "null" {
+				errs = append(errs, field.Invalid(entry.Child("ports"), nil, "null admits every port; leave ports out to say so"))
+			}
+		}
 		for _, msg := range validation.IsDNS1123Label(s.Namespace) {
 			errs = append(errs, field.Invalid(entry.Child("namespace"), s.Namespace, msg))
 		}
@@ -85,13 +98,21 @@ func ParseTenantMetricsScrapers(raw string) ([]MetricsScraper, error) {
 	return scrapers, nil
 }
 
-// validateScraperPorts refuses an empty ports list and any port the API server
-// would refuse in a NetworkPolicy: a number outside 1 to 65535, or a name that
-// is not an IANA service name. A ports list left out is valid: every port.
+// maxScraperPorts caps the ports one scraper entry may list, as the chart's
+// schema does, like the operator's other lists the chart passes.
+const maxScraperPorts = 16
+
+// validateScraperPorts refuses an empty ports list, one longer than
+// maxScraperPorts, and any port the API server would refuse in a NetworkPolicy:
+// a number outside 1 to 65535, or a name that is not an IANA service name. A
+// ports list left out is valid: every port.
 func validateScraperPorts(ports []intstr.IntOrString, path *field.Path) field.ErrorList {
 	var errs field.ErrorList
 	if ports != nil && len(ports) == 0 {
 		errs = append(errs, field.Invalid(path, ports, "an empty ports list admits every port; leave ports out to say so"))
+	}
+	if len(ports) > maxScraperPorts {
+		errs = append(errs, field.TooMany(path, len(ports), maxScraperPorts))
 	}
 	for i, port := range ports {
 		var msgs []string

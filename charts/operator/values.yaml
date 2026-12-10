@@ -173,8 +173,10 @@ networkPolicy:
   # in `namespace` that carry every label in `podLabels`, on the TCP `ports` it
   # lists by number or name. One with no podLabels admits every pod in its
   # namespace, and one with no ports admits them on every port; list a
-  # scraper's metrics ports to keep it off the rest, as in
-  # `{namespace: otel-agent, ports: [19001, metrics]}`. The operator renders the
+  # scraper's metrics ports, at most 16, to keep it off the rest, as in
+  # `{namespace: otel-agent, ports: [19001, metrics]}`. A no-ports entry for the
+  # same namespace and labels admits those pods on every port all the same, so
+  # do not pair one with a ported entry. The operator renders the
   # list into each Platform namespace's tenant-ingress policy, which it writes
   # whatever `enabled` says, so the list is passed to it as
   # --tenant-metrics-scrapers. The default admits the monitoring namespace on
