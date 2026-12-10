@@ -17,9 +17,9 @@ a page-tier burn — both windows of a pair over their factor — does three thi
 2. sets `status.holdEngagedAt` on the SLOPolicy,
 3. leads the Platform reconciler to render a deny `syncWindow` onto the tenant's ArgoCD
    `AppProject`, which stops auto-sync for every Application in that project. On the
-   vcluster tier that leaves out the operator's own vcluster Application, which syncs
-   through its own project, `tenants-<platform>-vcluster`, and keeps syncing through a
-   hold.
+   vcluster tier the operator's own vcluster Application syncs through a project of its
+   own, `tenants-<platform>-vcluster`, which carries the same window, so the hold stops
+   it too.
 
 `manualSync` stays open. **A held tenant can still deploy by hand** — the hold stops
 automation from advancing a burning rollout, not a human from fixing it.
@@ -53,6 +53,8 @@ auto-syncing into a burning SLO. This is the urgent case.
 ```bash
 # Is the AppProject there, and does it carry the window?
 kubectl get appproject <platform-name> -n argocd -o jsonpath='{.spec.syncWindows}' | jq
+# On the vcluster tier, the vcluster Application's project carries the same window
+kubectl get appproject tenants-<platform-name>-vcluster -n argocd -o jsonpath='{.spec.syncWindows}' | jq
 # Is the Platform reconciler running and reconciling?
 kubectl logs -n eks-agent-platform deploy/eks-agent-platform-operator | grep -i platform
 ```

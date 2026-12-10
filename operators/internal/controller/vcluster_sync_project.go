@@ -35,10 +35,13 @@ func vclusterProjectName(p *platformv1alpha1.Platform) string {
 
 // ensureVClusterSyncProject writes the vcluster Application's project, then the
 // identity it names. The project admits the pinned chart's repository and the
-// tenant namespace alone, and no cluster-scoped kind. It comes first, so a
-// project name another writer holds stops the pass before the operator writes
-// an identity that no project of this Platform's names. Nothing syncs through
-// the project before the vcluster Application, written after both, names it.
+// tenant namespace alone, and no cluster-scoped kind. It carries the same SLO
+// burn-rate hold as the Platform's project, rendered from the same SLOPolicy
+// state, so an engaged hold stops the vcluster Application's syncs as it stops
+// the tenant's (ADR 0009). It comes first, so a project name another writer
+// holds stops the pass before the operator writes an identity that no project
+// of this Platform's names. Nothing syncs through the project before the
+// vcluster Application, written after both, names it.
 func (r *PlatformReconciler) ensureVClusterSyncProject(ctx context.Context, p *platformv1alpha1.Platform, cfg VClusterConfig) error {
 	ns := PlatformNamespace(p)
 	ap := &unstructured.Unstructured{}
@@ -62,6 +65,13 @@ func (r *PlatformReconciler) ensureVClusterSyncProject(ctx context.Context, p *p
 				"namespace":             ns,
 				"defaultServiceAccount": vclusterSyncServiceAccount,
 			}},
+		}
+		windows, err := r.sloHoldWindows(ctx, p)
+		if err != nil {
+			return err
+		}
+		if len(windows) > 0 {
+			spec["syncWindows"] = windows
 		}
 		return unstructured.SetNestedField(ap.Object, spec, "spec")
 	}); err != nil {
