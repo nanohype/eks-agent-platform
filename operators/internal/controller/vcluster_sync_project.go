@@ -43,6 +43,28 @@ func vclusterProjectName(p *platformv1alpha1.Platform) string {
 // of this Platform's names. Nothing syncs through the project before the
 // vcluster Application, written after both, names it.
 func (r *PlatformReconciler) ensureVClusterSyncProject(ctx context.Context, p *platformv1alpha1.Platform, cfg VClusterConfig) error {
+	return r.writeVClusterSyncProject(ctx, p, cfg, func(*unstructured.Unstructured) ([]interface{}, error) {
+		return r.sloHoldWindows(ctx, p)
+	})
+}
+
+// ensureVClusterSyncProjectForUninstall writes the same project and identity for
+// teardown, keeping whatever sync windows the project carries. It reads no
+// SLOPolicy, so a teardown never waits on SLO state, and Argo CD's finalizer
+// deletes an Application whatever its project's windows say.
+func (r *PlatformReconciler) ensureVClusterSyncProjectForUninstall(ctx context.Context, p *platformv1alpha1.Platform, cfg VClusterConfig) error {
+	return r.writeVClusterSyncProject(ctx, p, cfg, func(live *unstructured.Unstructured) ([]interface{}, error) {
+		windows, _, err := unstructured.NestedSlice(live.Object, "spec", "syncWindows")
+		return windows, err
+	})
+}
+
+// writeVClusterSyncProject writes the vcluster Application's project with the
+// sync windows holdWindows gives for the project as it stands, then the identity
+// the project names.
+func (r *PlatformReconciler) writeVClusterSyncProject(ctx context.Context, p *platformv1alpha1.Platform, cfg VClusterConfig,
+	holdWindows func(live *unstructured.Unstructured) ([]interface{}, error),
+) error {
 	ns := PlatformNamespace(p)
 	ap := &unstructured.Unstructured{}
 	ap.SetGroupVersionKind(appProjectGVK)
@@ -66,7 +88,7 @@ func (r *PlatformReconciler) ensureVClusterSyncProject(ctx context.Context, p *p
 				"defaultServiceAccount": vclusterSyncServiceAccount,
 			}},
 		}
-		windows, err := r.sloHoldWindows(ctx, p)
+		windows, err := holdWindows(ap)
 		if err != nil {
 			return err
 		}
