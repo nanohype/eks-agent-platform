@@ -76,10 +76,9 @@ per-Platform virtual cluster on top of the unchanged host-side provisioning:
 **What it buys, and what it doesn't.** vcluster adds **API-server-level** isolation:
 tenant code with a Kubernetes token inside the virtual cluster talks to its own API
 server, not the host's — a control distinct from namespace RBAC/network policy, which
-mediate access to the host API rather than removing it. One route to the host API stays
-open: the Platform's project keeps the tenant namespace on the host as a destination,
-and a pod a tenant Application runs there wearing the vcluster control plane's labels
-reaches the host API server (ADR 0003, ADR 0008). It is **not** kernel or node isolation — synced pods share
+mediate access to the host API rather than removing it. The tenant's Argo CD
+Applications reach that virtual cluster alone: the Platform's project names no
+destination on the host (ADR 0008). It is **not** kernel or node isolation — synced pods share
 the same nodes and kernel as every other tenant's, so a container escape is exactly as
 available as in the namespace tier. For compute isolation, pair it with the tainted
 `AgentSandbox` node pool (an orthogonal dial) or climb to a dedicated cluster. Full

@@ -5,16 +5,17 @@ Kubernetes' escalation check holds every Role and RoleBinding a sync writes
 within them.
 
 The operator binds two of these by name:
-  - eks-agent-platform-tenant-sync, on either tier, to the identity a tenant's
-    Applications sync as. It is aggregated, so a platform whose tenants ship
+  - eks-agent-platform-tenant-sync, on the namespace tier, to the identity a
+    tenant's Applications sync as. On the vcluster tier they sync into the
+    vcluster alone, as an identity inside it, so nothing binds it on the host. It is aggregated, so a platform whose tenants ship
     another kind (Argo Rollouts, cert-manager) widens it with a ClusterRole of
     its own carrying the label, with no operator release. It is also what a
     tenant's own Roles may grant.
   - eks-agent-platform-vcluster-sync, on the vcluster tier, to the identity the
     operator's vcluster Application syncs as, through a project of its own
-    (vcluster_sync_project.go). No tenant Application syncs as it, though a
-    tenant pod can run as it until eks-gitops' admission policy refuses that
-    (ADR 0003).
+    (vcluster_sync_project.go). No tenant Application syncs as it or writes
+    beside it: on that tier the Platform's project names no destination on the
+    host (ADR 0008).
 */ -}}
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
@@ -49,9 +50,8 @@ rules: []
 #     wrote it: the operator, Envoy Gateway for its proxy, Kubernetes' workload
 #     controllers, and on the vcluster tier its syncer and the vcluster
 #     Application's identity, which installs it. Pods are granted, so without
-#     the policy a tenant pod runs as argocd-sync, as the gateway's
-#     <platform>-gateway, or on the vcluster tier as vc-vcluster or
-#     argocd-vcluster-sync;
+#     the policy a tenant pod on the namespace tier runs as argocd-sync or as
+#     the gateway's <platform>-gateway;
 #   - a Secret of type kubernetes.io/service-account-token, which would hand a
 #     tenant pod a long-lived token for any ServiceAccount in the namespace;
 #   - a RoleBinding whose subjects reach outside the namespace: a User, a Group

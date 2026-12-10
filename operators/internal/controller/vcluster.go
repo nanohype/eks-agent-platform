@@ -698,12 +698,6 @@ func (r *PlatformReconciler) hostHasVClusterManagedObjects(ctx context.Context, 
 	return len(pods.Items) > 0, nil
 }
 
-// deleteVClusterApplication deletes the operator-declared vcluster Application.
-// Its resources finalizer has Argo CD uninstall the Helm release (the
-// control-plane StatefulSet and the syncer) before the Application goes, and the
-// garbage collector removes the host objects the syncer created, which the
-// vcluster's Service owns. Tolerates NoKindMatch/NotFound so finalizer re-runs
-// are safe.
 // prepareVClusterUninstall readies the vcluster Application for teardown's
 // delete, so that deleting it uninstalls the release. Argo CD uninstalls
 // through the Application's project, deleting only the live objects that
@@ -747,6 +741,12 @@ func (r *PlatformReconciler) prepareVClusterUninstall(ctx context.Context, p *pl
 	return nil
 }
 
+// deleteVClusterApplication deletes the operator-declared vcluster Application.
+// Its resources finalizer has Argo CD uninstall the Helm release (the
+// control-plane StatefulSet and the syncer) before the Application goes, and the
+// garbage collector removes the host objects the syncer created, which the
+// vcluster's Service owns. Tolerates NoKindMatch/NotFound so finalizer re-runs
+// are safe.
 func (r *PlatformReconciler) deleteVClusterApplication(ctx context.Context, p *platformv1alpha1.Platform) error {
 	app := &unstructured.Unstructured{}
 	app.SetGroupVersionKind(argoApplicationGVK)
