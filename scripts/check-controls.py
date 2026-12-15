@@ -1289,6 +1289,18 @@ CONTROLS = [
         expect_output="renders a StatefulSet",
     ),
     Control(
+        gate="check-vcluster-chart.py",
+        path="operators/internal/controller/vcluster.go",
+        before='\t\t"exportKubeConfig": map[string]interface{}{\n',
+        after='\t\t"rbac": map[string]interface{}{"clusterRole": map[string]interface{}{"enabled": true}},\n'
+        '\t\t"exportKubeConfig": map[string]interface{}{\n',
+        catches="the vcluster chart granting the vcluster a cluster-wide role on the host. The vcluster tier's "
+        "Platform project admits every cluster-scoped kind on the premise that nothing written inside the "
+        "vcluster becomes a cluster-scoped host object, which holds only while the chart binds no ClusterRole, "
+        "and an inventory refresh would otherwise record the binding as reviewed",
+        expect_output="grants on the host cluster",
+    ),
+    Control(
         gate="check-chart-version-bump.py",
         path="charts/operator/Chart.yaml",
         # Derived, and this is the control that taught the distinction: it

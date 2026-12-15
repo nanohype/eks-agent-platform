@@ -10,6 +10,7 @@ import (
 	"context"
 	"fmt"
 	"path"
+	"reflect"
 	"slices"
 	"testing"
 	"time"
@@ -316,8 +317,16 @@ func TestEnsureAppProjectDeniesTheSameKindsOnTheVClusterTier(t *testing.T) {
 		t.Fatalf("the vcluster tier's project has no destination for its virtual cluster, %s: %v", vclusterInClusterServer(p), servers)
 	}
 	assertTenantDenyList(t, ap)
-	if crw, _, _ := unstructured.NestedSlice(ap.Object, "spec", "clusterResourceWhitelist"); len(crw) != 0 {
-		t.Errorf("the vcluster tier's project admits cluster-scoped kinds %v, want none", crw)
+	// Every cluster-scoped kind, and only as one wildcard entry: the project's
+	// one destination is the tenant's own vcluster, so whatever a tenant
+	// Application ships there stays inside it.
+	crw, _, _ := unstructured.NestedSlice(ap.Object, "spec", "clusterResourceWhitelist")
+	wantCRW := []interface{}{map[string]interface{}{"group": "*", "kind": "*"}}
+	if !reflect.DeepEqual(crw, wantCRW) {
+		t.Errorf("the vcluster tier's project admits cluster-scoped kinds %v, want every kind as %v", crw, wantCRW)
+	}
+	if len(dests) != 1 {
+		t.Errorf("the vcluster tier's project has %d destinations %v; it admits every cluster-scoped kind only because its one destination is the tenant's vcluster", len(dests), dests)
 	}
 	repos, _, _ := unstructured.NestedStringSlice(ap.Object, "spec", "sourceRepos")
 	if slices.Contains(repos, r.VClusterCfg.ChartRepoURL) {

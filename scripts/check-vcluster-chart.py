@@ -54,6 +54,13 @@ WHAT IT DOES
        installs needs. It must not be aggregated, since the API server would
        replace its rules with those of every ClusterRole its selector matches.
        The ClusterRoles the operator binds must be the ones the chart ships.
+    6. fails on any ClusterRoleBinding in the render, whatever the inventory
+       says. The vcluster tier's Platform project admits every cluster-scoped
+       kind, because its only destination is the tenant's own vcluster, and
+       nothing a tenant writes there becomes a cluster-scoped host object only
+       while the vcluster holds no cluster-wide grant on the host. A
+       ClusterRoleBinding is the one object that grants one, so --write cannot
+       record it.
 
 Refresh the inventory with --write after reviewing the diff.
 """
@@ -249,6 +256,25 @@ def sync_identity_grants() -> tuple[set[tuple[str, str, str]], list[str], bool]:
     return grants(role.get("rules")), unshipped, "aggregationRule" in role
 
 
+def cluster_bindings(docs: list[dict]) -> list[str]:
+    """Each rendered ClusterRoleBinding, as who it binds to which ClusterRole.
+
+    A Role or a RoleBinding grants inside the vcluster's host namespace alone,
+    even one that refers to a ClusterRole, so a ClusterRoleBinding is the only
+    object that grants the vcluster anything cluster-wide on the host.
+    """
+    out = []
+    for d in docs:
+        if d.get("kind") != "ClusterRoleBinding":
+            continue
+        subjects = ", ".join(
+            f"{s.get('kind')} {s.get('namespace') + '/' if s.get('namespace') else ''}{s.get('name')}"
+            for s in d.get("subjects") or []) or "no subject"
+        role = (d.get("roleRef") or {}).get("name", "?")
+        out.append(f"{d['metadata']['name']} binds {subjects} to ClusterRole {role}")
+    return out
+
+
 def main() -> int:
 
     ap = argparse.ArgumentParser(description=__doc__)
@@ -310,6 +336,19 @@ def main() -> int:
     if not sync_failed:
         print(f"  ok    the vcluster Application's sync identity holds all {len(needed)} "
               "grants the chart needs, its host Role's among them, and none beyond them")
+
+    bindings = cluster_bindings(docs)
+    for binding in bindings:
+        print(f"  FAIL  the render grants on the host cluster: ClusterRoleBinding {binding}.")
+    if bindings:
+        print("        The vcluster tier's Platform project admits every cluster-scoped kind because its")
+        print("        only destination is the tenant's own vcluster, and nothing written there becomes")
+        print("        a cluster-scoped host object only while the vcluster holds no cluster-wide grant")
+        print("        on the host. Keep the chart's cluster role off (rbac.clusterRole), or narrow the")
+        print("        vcluster tier's project first. --write does not record this.")
+    else:
+        print("  ok    the render binds no ClusterRole: the vcluster holds no cluster-wide grant on the host")
+    sync_failed = sync_failed or bool(bindings)
 
     if args.write:
         # Preserve the review record; only the object list is regenerated.

@@ -539,12 +539,21 @@ func (r *PlatformReconciler) ensureAppProject(ctx context.Context, p *platformv1
 			"https://github.com/nanohype/*",
 			"oci://ghcr.io/nanohype/eks-agent-platform/charts/*",
 		}
-		// No tier grants a cluster-scoped kind. Argo CD checks one against the
-		// project's list, not the Application's destination, so on the namespace
-		// tier an entry here would let a tenant Application write it on the host
-		// cluster. On the vcluster tier the only destination is the tenant's own
-		// vcluster (tenantDestinations).
+		// Argo CD checks a cluster-scoped kind against the project's list, not the
+		// Application's destination. On the namespace tier the destination is the
+		// host cluster, so an entry here would let a tenant Application write that
+		// kind there, and the tier admits none. On the vcluster tier the only
+		// destination is the tenant's own vcluster (tenantDestinations), where the
+		// sync identity is the vcluster's cluster-admin, so every cluster-scoped
+		// kind a tenant Application ships lands inside it. The vcluster's syncer
+		// holds no cluster-scoped grant on the host, which
+		// scripts/check-vcluster-chart.py holds the pinned chart to, so nothing
+		// written there becomes a cluster-scoped host object, and the tier admits
+		// every kind.
 		clusterResourceWhitelist := []interface{}{}
+		if p.Spec.Isolation == isolationVCluster {
+			clusterResourceWhitelist = []interface{}{map[string]interface{}{"group": "*", "kind": "*"}}
+		}
 		// The tenant namespace on the host, or on the vcluster tier the registered
 		// vcluster alone, each with the identity its syncs run as once Argo CD's
 		// sync impersonation is on (platform_sync_identity.go). The vcluster chart
