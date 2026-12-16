@@ -17,7 +17,7 @@ env:
   # Every job below that runs a gate parsing YAML installs PyYAML at this one
   # version. The parser is part of a gate's verdict, so an unpinned install lets
   # a PyYAML release turn an unrelated pull request red or green.
-  PYYAML_VERSION: "6.0.3"
+  PYYAML_VERSION: "6.0.4"
 
 jobs:
   placeholders:
@@ -213,7 +213,7 @@ jobs:
           # part of the verdict. Unpinned, an unrelated pull request goes red or
           # green on a helm release rather than on a change here.
           # renovate: datasource=github-releases depName=helm/helm
-          version: v4.3.2
+          version: v4.3.3
       # This job runs EVERY gate for real, so it needs every binary any gate
       # asserts a precondition on — not only the ones its own name suggests.
       # check-vcluster-chart resolves the operator constants with go, and
@@ -262,7 +262,7 @@ jobs:
         env:
           # Pinned: the linter's rules are part of the verdict, so an unpinned
           # install turns an unrelated pull request red or green on a release.
-          RUFF_VERSION: "0.17.6"
+          RUFF_VERSION: "0.17.7"
         run: |
           pip install "ruff==${RUFF_VERSION}"
           ruff check scripts/
@@ -527,7 +527,7 @@ jobs:
           # part of the verdict. Unpinned, an unrelated pull request goes red or
           # green on a helm release rather than on a change here.
           # renovate: datasource=github-releases depName=helm/helm
-          version: v4.3.2
+          version: v4.3.3
       - run: pip install "pyyaml==${PYYAML_VERSION}"
       - run: ./scripts/check-chart-rbac.py
 
@@ -557,7 +557,7 @@ jobs:
           # part of the verdict. Unpinned, an unrelated pull request goes red or
           # green on a helm release rather than on a change here.
           # renovate: datasource=github-releases depName=helm/helm
-          version: v4.3.2
+          version: v4.3.3
       - run: pip install "pyyaml==${PYYAML_VERSION}"
       - run: ./scripts/check-chart-crd-parity.py
 
@@ -586,7 +586,7 @@ jobs:
           # part of the verdict. Unpinned, an unrelated pull request goes red or
           # green on a helm release rather than on a change here.
           # renovate: datasource=github-releases depName=helm/helm
-          version: v4.3.2
+          version: v4.3.3
       - run: pip install "pyyaml==${PYYAML_VERSION}"
       - run: ./scripts/check-crd-instantiation.py
 
@@ -674,7 +674,7 @@ jobs:
           # part of the verdict. Unpinned, an unrelated pull request goes red or
           # green on a helm release rather than on a change here.
           # renovate: datasource=github-releases depName=helm/helm
-          version: v4.3.2
+          version: v4.3.3
       - run: ./scripts/check-chart-version-bump.py --self-test
       # base_ref is a ref name the PR author does not control, but it is still a
       # template expansion landing inside a command line; passing it through the
@@ -710,7 +710,7 @@ jobs:
           # part of the verdict. Unpinned, an unrelated pull request goes red or
           # green on a helm release rather than on a change here.
           # renovate: datasource=github-releases depName=helm/helm
-          version: v4.3.2
+          version: v4.3.3
       - run: pip install "pyyaml==${PYYAML_VERSION}"
       - run: ./scripts/check-eval-workflow.py
 
@@ -1007,7 +1007,7 @@ jobs:
           # part of the verdict. Unpinned, an unrelated pull request goes red or
           # green on a helm release rather than on a change here.
           # renovate: datasource=github-releases depName=helm/helm
-          version: v4.3.2
+          version: v4.3.3
       - run: pip install "pyyaml==${PYYAML_VERSION}"
       - run: ./scripts/check-vcluster-chart.py
 
@@ -1049,7 +1049,7 @@ jobs:
           # part of the verdict. Unpinned, an unrelated pull request goes red or
           # green on a helm release rather than on a change here.
           # renovate: datasource=github-releases depName=helm/helm
-          version: v4.3.2
+          version: v4.3.3
       - run: |
           for d in charts/*/; do
             name=$(basename "$d")
@@ -1218,7 +1218,7 @@ jobs:
     name: go test (envtest)
     runs-on: ubuntu-latest
     env:
-      GOLANGCI_VERSION: v2.15.0
+      GOLANGCI_VERSION: v2.16.0
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -1241,7 +1241,7 @@ jobs:
       # a green suite that executed none of those cases.
       - name: install promtool
         env:
-          PROMTOOL_VERSION: "3.15.1"
+          PROMTOOL_VERSION: "3.17.0"
         run: |
           set -euo pipefail
           ver="${PROMTOOL_VERSION}"
