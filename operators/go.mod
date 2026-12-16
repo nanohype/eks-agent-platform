@@ -10,7 +10,7 @@ require (
 	github.com/aws/aws-sdk-go-v2/service/iam v1.71.0
 	github.com/aws/aws-sdk-go-v2/service/s3 v1.118.1
 	github.com/aws/aws-sdk-go-v2/service/ssm v1.85.1
-	github.com/aws/smithy-go v1.29.0
+	github.com/aws/smithy-go v1.30.0
 	k8s.io/api v0.37.4
 	k8s.io/apimachinery v0.37.4
 	k8s.io/client-go v0.37.4

@@ -496,7 +496,7 @@ jobs:
     env:
       # check-runtime-contract.py parses the chart and the CRDs with PyYAML, so
       # its version is part of the verdict, pinned as ci.yaml pins it.
-      PYYAML_VERSION: "6.0.3"
+      PYYAML_VERSION: "6.0.4"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -511,7 +511,7 @@ jobs:
           # part of the verdict. Unpinned, an unrelated pull request goes red or
           # green on a helm release rather than on a change here.
           # renovate: datasource=github-releases depName=helm/helm
-          version: v4.3.2
+          version: v4.3.3
       - name: login
         env:
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
