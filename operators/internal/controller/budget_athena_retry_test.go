@@ -21,11 +21,12 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/athena"
 )
 
-// athenaWire answers Athena's JSON protocol from a script, by operation, where
-// the SDK's HTTP client would send the request, so everything above it runs as
-// it does in production: the real client fills ClientRequestToken and its
-// standard retryer decides whether to try again. It throttles the first
-// `throttle` StartQueryExecution attempts and records every attempt's body.
+// athenaWire answers Athena's REST-JSON protocol from a script, by the
+// operation each request's method and path name, where the SDK's HTTP client
+// would send the request, so everything above it runs as it does in
+// production: the real client fills ClientRequestToken and its standard
+// retryer decides whether to try again. It throttles the first `throttle`
+// StartQueryExecution attempts and records every attempt's body.
 type athenaWire struct {
 	throttle int
 
@@ -34,12 +35,12 @@ type athenaWire struct {
 }
 
 func (w *athenaWire) Do(req *http.Request) (*http.Response, error) {
-	body, err := io.ReadAll(req.Body)
-	if err != nil {
-		return nil, err
-	}
-	switch op := strings.TrimPrefix(req.Header.Get("X-Amz-Target"), "AmazonAthena."); op {
-	case "StartQueryExecution":
+	switch op := req.Method + " " + req.URL.Path; op {
+	case "POST /query-executions": // StartQueryExecution
+		body, err := io.ReadAll(req.Body)
+		if err != nil {
+			return nil, err
+		}
 		var in map[string]any
 		if err := json.Unmarshal(body, &in); err != nil {
 			return nil, err
@@ -49,16 +50,16 @@ func (w *athenaWire) Do(req *http.Request) (*http.Response, error) {
 		attempt := len(w.starts)
 		w.mu.Unlock()
 		if attempt <= w.throttle {
-			return athenaReply(req, http.StatusBadRequest, `{"__type":"TooManyRequestsException","Message":"Rate exceeded"}`), nil
+			return athenaError(req, "TooManyRequestsException", "Rate exceeded"), nil
 		}
 		return athenaReply(req, http.StatusOK, `{"QueryExecutionId":"qid-1"}`), nil
-	case "GetQueryExecution":
+	case "GET /query-executions/qid-1": // GetQueryExecution
 		return athenaReply(req, http.StatusOK, `{"QueryExecution":{"QueryExecutionId":"qid-1","Status":{"State":"SUCCEEDED"}}}`), nil
-	case "GetQueryResults":
+	case "GET /query-executions/qid-1/results": // GetQueryResults
 		return athenaReply(req, http.StatusOK,
 			`{"ResultSet":{"Rows":[{"Data":[{"VarCharValue":"spend_usd"}]},{"Data":[{"VarCharValue":"150.000000"}]}]}}`), nil
 	default:
-		return athenaReply(req, http.StatusBadRequest, `{"__type":"InvalidRequestException","Message":"unscripted operation `+op+`"}`), nil
+		return athenaError(req, "InvalidRequestException", "unscripted operation "+op), nil
 	}
 }
 
@@ -77,11 +78,19 @@ func (w *athenaWire) tokens() []string {
 func athenaReply(req *http.Request, status int, body string) *http.Response {
 	return &http.Response{
 		StatusCode:    status,
-		Header:        http.Header{"Content-Type": []string{"application/x-amz-json-1.1"}},
+		Header:        http.Header{"Content-Type": []string{"application/json"}},
 		Body:          io.NopCloser(strings.NewReader(body)),
 		ContentLength: int64(len(body)),
 		Request:       req,
 	}
+}
+
+// athenaError is a REST-JSON error response: the protocol carries the error's
+// type in the X-Amzn-Errortype header and its message in the body.
+func athenaError(req *http.Request, errorType, message string) *http.Response {
+	resp := athenaReply(req, http.StatusBadRequest, `{"Message":"`+message+`"}`)
+	resp.Header.Set("X-Amzn-Errortype", errorType)
+	return resp
 }
 
 // wiredBudgetReconciler is a reconciler whose Athena is the real SDK client
