@@ -40,9 +40,4 @@ export interface Message {
  * normal completion is the failure this prevents.
  */
 export type StopReason =
-  | 'end_turn'
-  | 'max_tokens'
-  | 'stop_sequence'
-  | 'tool_use'
-  | 'guardrail_intervened'
-  | 'other';
+  'end_turn' | 'max_tokens' | 'stop_sequence' | 'tool_use' | 'guardrail_intervened' | 'other';
