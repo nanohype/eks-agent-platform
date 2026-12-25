@@ -114,13 +114,21 @@
       "datasourceTemplate": "github-releases"
     },
     {
-      "description": "The Anthropic `ant` CLI the sandbox worker runs. Its two per-architecture checksums are deliberately NOT auto-bumped: a digest Renovate could rewrite unread is a supply-chain check that verifies nothing. A version bump lands with stale checksums, the image build fails on sha256sum, and the failure is the prompt to refresh them from the upstream checksums file.",
+      "description": "The Anthropic `ant` CLI the sandbox worker runs, compiled in sandbox-worker/Dockerfile from the source of this release tag. ANT_COMMIT, the commit the tag has to name, is deliberately NOT auto-bumped: a digest Renovate could rewrite unread is a supply-chain check that verifies nothing. A version bump lands with a stale commit, the image build fails on the comparison, and the failure is the prompt to read the release and set the commit its tag names. The build also fails once a release asks for the GRPC_GATEWAY_VERSION below or later, which is the prompt to delete that override and its entry here.",
       "customType": "regex",
       "managerFilePatterns": ["/^sandbox-worker/Dockerfile$/"],
       "matchStrings": ["ARG ANT_VERSION=(?<currentValue>[^\\s]+)"],
       "depNameTemplate": "anthropics/anthropic-cli",
       "datasourceTemplate": "github-releases",
       "extractVersionTemplate": "^v?(?<version>.*)$"
+    },
+    {
+      "description": "grpc-gateway, raised over the version the `ant` release asks for when the sandbox worker's `ant` is compiled, for CVE-2026-37236. The Go checksum database verifies the module, so it carries no checksum of its own.",
+      "customType": "regex",
+      "managerFilePatterns": ["/^sandbox-worker/Dockerfile$/"],
+      "matchStrings": ["ARG GRPC_GATEWAY_VERSION=(?<currentValue>v[^\\s]+)"],
+      "depNameTemplate": "github.com/grpc-ecosystem/grpc-gateway/v2",
+      "datasourceTemplate": "go"
     },
     {
       "description": "kubectl in the eval-runner image. Its two per-architecture checksums are not auto-bumped, for the reason the ant entry above states; the eval-runner image job in ci.yaml builds both platforms, so the stale-checksum failure surfaces on the Renovate PR itself.",

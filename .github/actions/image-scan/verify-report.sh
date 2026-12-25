@@ -9,7 +9,7 @@
 #   2. Every suppressed finding was suppressed by the image's acknowledgement
 #      file, every entry in that file carries an expired_at date, and every
 #      entry suppressed a finding in this scan. With no acknowledgement file,
-#      nothing may be suppressed.
+#      or one whose list is written out as empty, nothing may be suppressed.
 #
 # The report has to be written with --show-suppressed. Without it a suppressed
 # finding is absent from the report rather than listed, so an acknowledged
@@ -81,9 +81,20 @@ verify() {
   [ -z "$foreign" ] || fail "findings were suppressed by a file other than $acknowledged:$foreign"
 
   need yq
+  # A list that is absent, null or misspelled says nothing about what the image
+  # acknowledges. yq implementations name the type differently: !!seq or array.
+  case "$(yq -r '.vulnerabilities | type' "$acknowledged")" in
+    '!!seq' | array) ;;
+    *) fail "$acknowledged has no vulnerabilities list; write vulnerabilities: [] for an image that acknowledges nothing" ;;
+  esac
   local entries
   entries=$(yq -r '.vulnerabilities[] | [.id, .expired_at // ""] | @tsv' "$acknowledged")
-  [ -n "$entries" ] || fail "$acknowledged names no vulnerabilities; an image that acknowledges nothing passes no file"
+  # `vulnerabilities: []` says the image acknowledges nothing, and is held to it.
+  if [ -z "$entries" ]; then
+    [ -z "$suppressed" ] || fail "findings were suppressed for an image that acknowledges none: $(tr '\t\n' ' ;' <<< "$suppressed")"
+    echo "no finding suppressed, and $acknowledged acknowledges none"
+    return 0
+  fi
 
   local found entry expires stale=0
   found=$(cut -f1 <<< "$suppressed")
@@ -141,9 +152,12 @@ self_test() {
   printf 'vulnerabilities:\n  - id: CVE-1\n    statement: fixture\n' > noexpiry.yaml
   printf 'vulnerabilities:\n  - id: CVE-1\n    expired_at: 2099-01-01\n  - id: CVE-9\n    expired_at: 2099-01-01\n' > stale.yaml
   printf 'vulnerabilities: []\n' > empty.yaml
+  printf 'vulnerabilities:\n' > null.yaml
+  printf 'vulnerability: []\n' > misspelled.yaml
   printf 'not json\n' > garbage.json
   fixture_report noexpiry.json amd64 "" "CVE-1:noexpiry.yaml"
   fixture_report stale.json amd64 "" "CVE-1:stale.yaml"
+  fixture_report empty.json amd64 "" "CVE-1:empty.yaml"
 
   # want-exit|what is checked|output the verdict must contain|arguments
   local cases='0|the platform named, nothing suppressed|no finding suppressed|amd64.json img linux/amd64
@@ -155,7 +169,11 @@ self_test() {
 1|a suppression from a second file beside the acknowledgement|other than ack.yaml: CVE-2 (.trivyignore)|acked-and-plain.json img linux/amd64 ack.yaml
 1|an acknowledgement with no expiry|CVE-1 with no expired_at|noexpiry.json img linux/amd64 noexpiry.yaml
 1|an acknowledgement this scan did not use|acknowledges CVE-9, which this scan|stale.json img linux/amd64 stale.yaml
-1|an acknowledgement file naming nothing|names no vulnerabilities|amd64.json img linux/amd64 empty.yaml
+0|an acknowledgement file whose list is empty, nothing suppressed|empty.yaml acknowledges none|amd64.json img linux/amd64 empty.yaml
+1|an empty acknowledgement list and a suppression from another file|other than empty.yaml: CVE-1|plain.json img linux/amd64 empty.yaml
+1|an empty acknowledgement list and a suppression credited to it|acknowledges none: CVE-1|empty.json img linux/amd64 empty.yaml
+1|an acknowledgement file whose list is null|has no vulnerabilities list|amd64.json img linux/amd64 null.yaml
+1|an acknowledgement file with no list|has no vulnerabilities list|amd64.json img linux/amd64 misspelled.yaml
 1|no report|no trivy report at absent.json|absent.json img linux/amd64
 1|a report that is not trivy JSON|is not a trivy image report|garbage.json img linux/amd64
 2|too few arguments|usage:|amd64.json img'
