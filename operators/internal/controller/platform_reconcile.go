@@ -510,7 +510,7 @@ func (r *PlatformReconciler) ensureTenantCiliumEgress(ctx context.Context, p *pl
 	if r.NetworkEngine != NetworkEngineCilium {
 		return nil
 	}
-	return ensureCiliumEgress(ctx, r.Client, PlatformNamespace(p), "tenant-egress", map[string]interface{}{}, r.labelsForPlatform(p), false, datastoreEgressPorts(p), datastoreFQDNs(p, r.IAMCfg.Region))
+	return ensureCiliumEgress(ctx, r.Client, PlatformNamespace(p), "tenant-egress", map[string]interface{}{}, r.labelsForPlatform(p), false, datastoreEgressPorts(p), awsServiceFQDNs(p, r.IAMCfg.Region))
 }
 
 // ensureAppProject creates an ArgoCD AppProject scoped to the tenant
