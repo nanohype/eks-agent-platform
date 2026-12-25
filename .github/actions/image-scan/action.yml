@@ -24,8 +24,8 @@ inputs:
       A trivy ignore file in YAML, relative to the workspace, naming fixed
       CRITICALs a person has read and accepted for this image. Every entry
       carries an expired_at date and has to suppress a finding in this scan.
-      Empty for an image that acknowledges nothing, in which case no finding
-      may be suppressed at all.
+      Empty, or a file whose list is `vulnerabilities: []`, for an image that
+      acknowledges nothing, in which case no finding may be suppressed at all.
     required: false
     default: ""
 
