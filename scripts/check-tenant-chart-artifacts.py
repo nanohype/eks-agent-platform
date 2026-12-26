@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The tenant chart ships the per-environment deltas the contract requires.
 
-platform-tenant-contract lists `<app>/chart/values-{dev,staging,production}.yaml`
+platform-tenant-contract lists `<app>/chart/values-{development,staging,production}.yaml`
 among the required artifacts and states it again as rule `per-env-values`: every
 chart carries all three per-env deltas, even when some are empty.
 
@@ -30,7 +30,7 @@ import sys
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 CHART = ROOT / "charts" / "tenant"
-ENVIRONMENTS = ("dev", "staging", "production")
+ENVIRONMENTS = ("development", "staging", "production")
 
 # Values that belong to one real estate and must reach the chart from
 # landing-zone outputs instead of being written down here.
