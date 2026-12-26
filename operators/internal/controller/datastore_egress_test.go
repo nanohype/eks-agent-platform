@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"slices"
 	"strings"
 	"testing"
 
@@ -111,8 +112,8 @@ func TestTenantEgressCiliumRules_DatastoreRuleShape(t *testing.T) {
 // nor a CIDR separates it from S3. Only the name does. A rule that widened to
 // *.amazonaws.com — or to a bare 443 — would hand every application pod a direct
 // route to the model plane and reduce the gateway to a convention.
-func TestDatastoreFQDNs_NameTheServiceNotTheWildcard(t *testing.T) {
-	got := datastoreFQDNs(platformWith(
+func TestAWSServiceFQDNs_NameTheServiceNotTheWildcard(t *testing.T) {
+	got := awsServiceFQDNs(platformWith(
 		platformv1alpha1.DatastoreObjectStore,
 		platformv1alpha1.DatastoreKeyValue,
 		platformv1alpha1.DatastoreQueue,
@@ -142,15 +143,46 @@ func TestDatastoreFQDNs_NameTheServiceNotTheWildcard(t *testing.T) {
 	}
 }
 
-// The protocol kinds contribute no hostname, and the AWS kinds contribute no port.
-// The two halves must not leak into each other.
-func TestDatastoreFQDNs_ProtocolKindsContributeNoHostname(t *testing.T) {
-	if got := datastoreFQDNs(platformWith(
-		platformv1alpha1.DatastoreRelational,
+// The rule follows the grant. A Platform whose tenant role may read a secret
+// reaches Secrets Manager, once however many grants it holds, and one whose role
+// may read none does not.
+func TestAWSServiceFQDNs_SecretsManagerFollowsTheGrant(t *testing.T) {
+	const host = "secretsmanager.us-west-2.amazonaws.com"
+	reads := func(p *platformv1alpha1.Platform) *platformv1alpha1.Platform {
+		p.Spec.Identity.DirectSecretReads = []string{"vendor/key", "oncall/hmac"}
+		return p
+	}
+	for _, tc := range []struct {
+		name string
+		p    *platformv1alpha1.Platform
+		want []string
+	}{
+		{"declared reads", reads(platformWith()), []string{host}},
+		{"relational, for its master secret", platformWith(platformv1alpha1.DatastoreRelational), []string{host}},
+		{"both", reads(platformWith(platformv1alpha1.DatastoreRelational)), []string{host}},
+		{"beside a queue", reads(platformWith(platformv1alpha1.DatastoreQueue)), []string{"sqs.us-west-2.amazonaws.com", host}},
+		{"neither", platformWith(platformv1alpha1.DatastoreQueue), []string{"sqs.us-west-2.amazonaws.com"}},
+		{"nothing declared", platformWith(), []string{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := awsServiceFQDNs(tc.p, "us-west-2"); !slices.Equal(got, tc.want) {
+				t.Fatalf("fqdns = %v, want %v", got, tc.want)
+			}
+		})
+	}
+	if got := awsServiceFQDNs(reads(platformWith()), ""); got != nil {
+		t.Fatalf("an unknown region must yield no rule, got %v", got)
+	}
+}
+
+// The protocol kinds are reached on their own port, and the AWS kinds contribute
+// no port. The two halves must not leak into each other.
+func TestAWSServiceFQDNs_ProtocolKindsContributeNoHostname(t *testing.T) {
+	if got := awsServiceFQDNs(platformWith(
 		platformv1alpha1.DatastoreCache,
 		platformv1alpha1.DatastoreStream,
 	), "us-west-2"); len(got) != 0 {
-		t.Errorf("relational/cache/stream need no AWS endpoint, got %v", got)
+		t.Errorf("cache/stream need no AWS endpoint, got %v", got)
 	}
 	if got := datastoreEgressPorts(platformWith(
 		platformv1alpha1.DatastoreObjectStore,
@@ -166,8 +198,8 @@ func TestDatastoreFQDNs_ProtocolKindsContributeNoHostname(t *testing.T) {
 // The alternative to a named endpoint is a bare 443, and that is precisely the
 // boundary this design refuses. A tenant reaching nothing is a visible outage; a
 // tenant reaching everything on 443 is a silent hole.
-func TestDatastoreFQDNs_UnknownRegionFailsClosed(t *testing.T) {
-	if got := datastoreFQDNs(platformWith(platformv1alpha1.DatastoreObjectStore), ""); got != nil {
+func TestAWSServiceFQDNs_UnknownRegionFailsClosed(t *testing.T) {
+	if got := awsServiceFQDNs(platformWith(platformv1alpha1.DatastoreObjectStore), ""); got != nil {
 		t.Fatalf("an unknown region must yield no rule, got %v", got)
 	}
 }
