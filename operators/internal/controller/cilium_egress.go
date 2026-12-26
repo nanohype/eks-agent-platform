@@ -60,7 +60,7 @@ const (
 //
 // Covers only the kinds that speak their own protocol. objectStore, keyValue
 // and queue reach AWS over 443 — the same port the model plane answers on — so
-// a port bound cannot express them safely; those go through datastoreFQDNs,
+// a port bound cannot express them safely; those go through awsServiceFQDNs,
 // which bounds by hostname instead.
 func datastoreEgressPorts(p *platformv1alpha1.Platform) []int {
 	var pg, redis, kafka bool
@@ -87,9 +87,17 @@ func datastoreEgressPorts(p *platformv1alpha1.Platform) []int {
 	return ports
 }
 
-// datastoreFQDNs returns the AWS service hostnames this Platform's declared
-// datastores need on 443, for the kinds that speak the AWS API rather than their
-// own protocol: objectStore (S3), keyValue (DynamoDB) and queue (SQS).
+// awsServiceFQDNs returns the AWS service hostnames this Platform's declaration
+// needs on 443:
+//
+//   - the datastore kinds that speak the AWS API rather than their own protocol:
+//     objectStore (S3), keyValue (DynamoDB) and queue (SQS);
+//   - Secrets Manager, for a Platform whose tenant role may read a secret there.
+//     spec.identity.directSecretReads grants the named ones (tenantSecretsPolicyDoc),
+//     and a relational datastore grants its cluster's master secret
+//     (ensureDatastorePolicy). A tenant has no other way to a secret, since its
+//     AppProject denies every External Secrets kind, so a grant without this
+//     hostname is a read that times out.
 //
 // Hostnames rather than a port bound, because 443 is also how the model plane
 // answers. Bedrock is reached over PrivateLink and resolves to an in-VPC
@@ -97,7 +105,7 @@ func datastoreEgressPorts(p *platformv1alpha1.Platform) []int {
 // CIDR-scoped rule would hand every application pod a direct route to Bedrock
 // and reduce the model gateway (see gatewayEgressCiliumRules) from a
 // network-enforced boundary to a convention. An FQDN allow-list is the only
-// bound that admits the datastore and still excludes the model.
+// bound that admits the service and still excludes the model.
 //
 // Exact names, never a *.amazonaws.com pattern: that pattern matches
 // bedrock-runtime.<region>.amazonaws.com and gives away the whole boundary.
@@ -105,13 +113,16 @@ func datastoreEgressPorts(p *platformv1alpha1.Platform) []int {
 // Empty when the region is unknown, which fails CLOSED. A tenant reaching
 // nothing is a visible outage; a tenant reaching everything on 443 is a silent
 // hole in the model boundary, and only one of those gets noticed.
-func datastoreFQDNs(p *platformv1alpha1.Platform, region string) []string {
+func awsServiceFQDNs(p *platformv1alpha1.Platform, region string) []string {
 	if region == "" {
 		return nil
 	}
 	var s3, ddb, sqs bool
+	secrets := len(p.Spec.Identity.DirectSecretReads) > 0
 	for _, d := range p.Spec.Datastores {
 		switch d.Kind {
+		case platformv1alpha1.DatastoreRelational:
+			secrets = true
 		case platformv1alpha1.DatastoreObjectStore:
 			s3 = true
 		case platformv1alpha1.DatastoreKeyValue:
@@ -120,7 +131,7 @@ func datastoreFQDNs(p *platformv1alpha1.Platform, region string) []string {
 			sqs = true
 		}
 	}
-	names := make([]string, 0, 3)
+	names := make([]string, 0, 4)
 	if s3 {
 		names = append(names, "s3."+region+".amazonaws.com")
 	}
@@ -129,6 +140,9 @@ func datastoreFQDNs(p *platformv1alpha1.Platform, region string) []string {
 	}
 	if sqs {
 		names = append(names, "sqs."+region+".amazonaws.com")
+	}
+	if secrets {
+		names = append(names, "secretsmanager."+region+".amazonaws.com")
 	}
 	return names
 }
@@ -184,8 +198,9 @@ func envoyProxyPodLabels() map[string]interface{} {
 // datastorePorts opens the tenant's own declared datastores (see
 // datastoreEgressPorts). Empty for a tenant that declares none, which is why
 // this takes a parameter rather than reading a constant: the allow-list is a
-// function of what the Platform asked for.
-func tenantEgressCiliumRules(datastorePorts []int, datastoreFQDNs []string) []interface{} {
+// function of what the Platform asked for. serviceFQDNs does the same for the
+// AWS services it needs on 443 (see awsServiceFQDNs).
+func tenantEgressCiliumRules(datastorePorts []int, serviceFQDNs []string) []interface{} {
 	rules := []interface{}{
 		map[string]interface{}{ // DNS
 			"toEndpoints": []interface{}{map[string]interface{}{"matchLabels": map[string]interface{}{
@@ -264,12 +279,12 @@ func tenantEgressCiliumRules(datastorePorts []int, datastoreFQDNs []string) []in
 			"toPorts":    []interface{}{map[string]interface{}{"ports": ports}},
 		})
 	}
-	// The AWS-API datastores, by hostname on 443. See datastoreFQDNs for why
-	// this cannot be a port or CIDR bound: Bedrock answers on the same port from
-	// the same VPC, and only the name separates them.
-	if len(datastoreFQDNs) > 0 {
-		names := make([]interface{}, 0, len(datastoreFQDNs))
-		for _, n := range datastoreFQDNs {
+	// The AWS services the Platform declared a need for, by hostname on 443. See
+	// awsServiceFQDNs for why this cannot be a port or CIDR bound: Bedrock answers
+	// on the same port from the same VPC, and only the name separates them.
+	if len(serviceFQDNs) > 0 {
+		names := make([]interface{}, 0, len(serviceFQDNs))
+		for _, n := range serviceFQDNs {
 			names = append(names, map[string]interface{}{"matchName": n})
 		}
 		rules = append(rules, map[string]interface{}{
@@ -362,7 +377,7 @@ func (r *PlatformReconciler) ensureGatewayCiliumEgress(ctx context.Context, p *p
 // selected pods (the per-fleet policy denies all ingress, matching its k8s NP
 // twin). Returns nil on a non-cilium cluster (the CRD is absent →
 // isNoKindMatch) so a kubernetes-engine deployment is unaffected.
-func ensureCiliumEgress(ctx context.Context, c client.Client, namespace, name string, endpointMatch map[string]interface{}, labels map[string]string, denyIngress bool, datastorePorts []int, datastoreFQDNs []string) error {
+func ensureCiliumEgress(ctx context.Context, c client.Client, namespace, name string, endpointMatch map[string]interface{}, labels map[string]string, denyIngress bool, datastorePorts []int, serviceFQDNs []string) error {
 	cnp := &unstructured.Unstructured{}
 	cnp.SetGroupVersionKind(ciliumNetworkPolicyGVK)
 	cnp.SetName(name)
@@ -371,7 +386,7 @@ func ensureCiliumEgress(ctx context.Context, c client.Client, namespace, name st
 		cnp.SetLabels(labels)
 		spec := map[string]interface{}{
 			"endpointSelector": map[string]interface{}{"matchLabels": endpointMatch},
-			"egress":           tenantEgressCiliumRules(datastorePorts, datastoreFQDNs),
+			"egress":           tenantEgressCiliumRules(datastorePorts, serviceFQDNs),
 		}
 		if denyIngress {
 			spec["ingress"] = []interface{}{}

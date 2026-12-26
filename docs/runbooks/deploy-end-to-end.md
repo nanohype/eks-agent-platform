@@ -241,7 +241,8 @@ The order:
    whatever the role holds, since that project denies it; through a shared project, the
    role refuses it. Its pods read those secrets through the Platform's
    `spec.identity.directSecretReads` instead: by the AWS SDK, through the tenant role,
-   from the tenant's own prefix.
+   from the tenant's own prefix. On cilium the same field opens Secrets Manager's
+   regional hostname in the tenant's egress policy.
 6. Confirm eks-gitops' admission policy enforces every rule ADR 0003's Planned
    hardening lists for a tenant namespace, and that its `aws-secrets-manager` store's
    `conditions` leave the tenant namespaces out. RBAC grants a kind and a verb, not

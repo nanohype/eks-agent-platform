@@ -50,7 +50,7 @@ type AgentFleetReconciler struct {
 
 	// Region is the AWS region this cluster runs in, used to name the AWS
 	// service endpoints a fleet's egress policy allows on 443 (see
-	// datastoreFQDNs). Empty means those hostnames are omitted and the fleet
+	// awsServiceFQDNs). Empty means those hostnames are omitted and the fleet
 	// reaches no AWS API — the deliberate fail-closed, since the alternative
 	// bound (a bare 443 allow) would also open the model plane.
 	Region string
