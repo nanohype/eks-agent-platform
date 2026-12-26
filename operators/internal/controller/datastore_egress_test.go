@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -121,6 +122,7 @@ func TestAWSServiceFQDNs_NameTheServiceNotTheWildcard(t *testing.T) {
 
 	want := []string{
 		"s3.us-west-2.amazonaws.com",
+		"*.s3.us-west-2.amazonaws.com",
 		"dynamodb.us-west-2.amazonaws.com",
 		"sqs.us-west-2.amazonaws.com",
 	}
@@ -133,7 +135,7 @@ func TestAWSServiceFQDNs_NameTheServiceNotTheWildcard(t *testing.T) {
 		}
 	}
 	for _, n := range got {
-		if strings.Contains(n, "*") {
+		if strings.Contains(n, "*") && n != "*.s3.us-west-2.amazonaws.com" {
 			t.Errorf("%q is a pattern; a wildcard over amazonaws.com matches "+
 				"bedrock-runtime and gives away the model boundary", n)
 		}
@@ -172,6 +174,48 @@ func TestAWSServiceFQDNs_SecretsManagerFollowsTheGrant(t *testing.T) {
 	}
 	if got := awsServiceFQDNs(reads(platformWith()), ""); got != nil {
 		t.Fatalf("an unknown region must yield no rule, got %v", got)
+	}
+}
+
+// A capability opens the API its grant is for, and only that one. Every
+// capability in the vocabulary needs a hostname, so one added without it fails
+// here instead of timing out in a tenant's pod.
+func TestAWSServiceFQDNs_CapabilitiesFollowTheGrant(t *testing.T) {
+	hosts := map[platformv1alpha1.Capability]string{
+		platformv1alpha1.CapabilitySES:                  "email.us-west-2.amazonaws.com",
+		platformv1alpha1.CapabilityEventBridgeScheduler: "scheduler.us-west-2.amazonaws.com",
+	}
+	if len(hosts) != len(capabilityGrantSids) {
+		t.Fatalf("%d capabilities are granted and %d have a hostname here", len(capabilityGrantSids), len(hosts))
+	}
+	for c := range capabilityGrantSids {
+		t.Run(string(c), func(t *testing.T) {
+			p := platformWith()
+			p.Spec.Identity.Capabilities = []platformv1alpha1.Capability{c}
+			if got := awsServiceFQDNs(p, "us-west-2"); !slices.Equal(got, []string{hosts[c]}) {
+				t.Fatalf("fqdns = %v, want [%s]", got, hosts[c])
+			}
+			if got := awsServiceFQDNs(p, ""); got != nil {
+				t.Fatalf("an unknown region must yield no rule, got %v", got)
+			}
+		})
+	}
+}
+
+// The bucket form is a matchPattern and every other name a matchName. As a
+// matchName the bucket form would compare the asterisk literally and match no
+// host, while the policy still reported Valid.
+func TestTenantEgressCiliumRules_BucketHostsArePatterns(t *testing.T) {
+	rules := tenantEgressCiliumRules(nil, awsServiceFQDNs(platformWith(
+		platformv1alpha1.DatastoreObjectStore, platformv1alpha1.DatastoreQueue), "us-west-2"))
+	last := rules[len(rules)-1].(map[string]interface{})
+	want := []interface{}{
+		map[string]interface{}{"matchName": "s3.us-west-2.amazonaws.com"},
+		map[string]interface{}{"matchPattern": "*.s3.us-west-2.amazonaws.com"},
+		map[string]interface{}{"matchName": "sqs.us-west-2.amazonaws.com"},
+	}
+	if got := last["toFQDNs"]; !reflect.DeepEqual(got, want) {
+		t.Fatalf("toFQDNs = %v, want %v", got, want)
 	}
 }
 

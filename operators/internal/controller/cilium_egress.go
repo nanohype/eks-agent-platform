@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"strconv"
+	"strings"
 
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -97,7 +98,11 @@ func datastoreEgressPorts(p *platformv1alpha1.Platform) []int {
 //     and a relational datastore grants its cluster's master secret
 //     (ensureDatastorePolicy). A tenant has no other way to a secret, since its
 //     AppProject denies every External Secrets kind, so a grant without this
-//     hostname is a read that times out.
+//     hostname is a read that times out;
+//   - SES and EventBridge Scheduler, for a Platform that declares the capability
+//     whose grant capabilityPolicyStatements writes. SES answers its API at
+//     email.<region>. Its SMTP host is not here, because SMTP signs in with an
+//     IAM user's credentials and a tenant has only its role.
 //
 // Hostnames rather than a port bound, because 443 is also how the model plane
 // answers. Bedrock is reached over PrivateLink and resolves to an in-VPC
@@ -107,8 +112,13 @@ func datastoreEgressPorts(p *platformv1alpha1.Platform) []int {
 // network-enforced boundary to a convention. An FQDN allow-list is the only
 // bound that admits the service and still excludes the model.
 //
-// Exact names, never a *.amazonaws.com pattern: that pattern matches
+// Never a pattern over *.<region>.amazonaws.com: it matches
 // bedrock-runtime.<region>.amazonaws.com and gives away the whole boundary.
+// Every name is exact but one, *.s3.<region>.amazonaws.com. The AWS SDKs put the
+// bucket in the hostname, so the service's own name covers only a client that
+// asks for path-style addresses. The pattern opens no bucket the service's name
+// does not already reach by path, and IAM decides which of them the tenant may
+// use.
 //
 // Empty when the region is unknown, which fails CLOSED. A tenant reaching
 // nothing is a visible outage; a tenant reaching everything on 443 is a silent
@@ -131,9 +141,9 @@ func awsServiceFQDNs(p *platformv1alpha1.Platform, region string) []string {
 			sqs = true
 		}
 	}
-	names := make([]string, 0, 4)
+	names := make([]string, 0, 7)
 	if s3 {
-		names = append(names, "s3."+region+".amazonaws.com")
+		names = append(names, "s3."+region+".amazonaws.com", "*.s3."+region+".amazonaws.com")
 	}
 	if ddb {
 		names = append(names, "dynamodb."+region+".amazonaws.com")
@@ -143,6 +153,12 @@ func awsServiceFQDNs(p *platformv1alpha1.Platform, region string) []string {
 	}
 	if secrets {
 		names = append(names, "secretsmanager."+region+".amazonaws.com")
+	}
+	if hasCapability(p, platformv1alpha1.CapabilitySES) {
+		names = append(names, "email."+region+".amazonaws.com")
+	}
+	if hasCapability(p, platformv1alpha1.CapabilityEventBridgeScheduler) {
+		names = append(names, "scheduler."+region+".amazonaws.com")
 	}
 	return names
 }
@@ -285,7 +301,13 @@ func tenantEgressCiliumRules(datastorePorts []int, serviceFQDNs []string) []inte
 	if len(serviceFQDNs) > 0 {
 		names := make([]interface{}, 0, len(serviceFQDNs))
 		for _, n := range serviceFQDNs {
-			names = append(names, map[string]interface{}{"matchName": n})
+			// matchName compares literally, so a name with a wildcard in it has to
+			// be a matchPattern or the rule matches nothing.
+			key := "matchName"
+			if strings.Contains(n, "*") {
+				key = "matchPattern"
+			}
+			names = append(names, map[string]interface{}{key: n})
 		}
 		rules = append(rules, map[string]interface{}{
 			"toFQDNs": names,
