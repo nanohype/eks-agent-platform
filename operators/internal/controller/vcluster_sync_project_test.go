@@ -812,6 +812,36 @@ func TestVClusterTeardownClosesTheTenantProjectFirst(t *testing.T) {
 		}
 	})
 
+	for name, change := range map[string]func(*testing.T, client.Client, *platformv1alpha1.Platform){
+		"a Platform whose condition says nothing of it": func(_ *testing.T, _ client.Client, p *platformv1alpha1.Platform) {
+			p.Status.Conditions = nil
+		},
+		"impersonation off": func(t *testing.T, cl client.Client, _ *platformv1alpha1.Platform) {
+			t.Helper()
+			if err := cl.Update(ctx, argoCDSettings("false")); err != nil {
+				t.Fatalf("switch impersonation off: %v", err)
+			}
+		},
+		"an Application naming the host": func(t *testing.T, cl client.Client, p *platformv1alpha1.Platform) {
+			t.Helper()
+			if err := cl.Create(ctx, argoCDApplication(argoCDNamespace, "stray", p.Name, map[string]interface{}{"server": hostClusterServer})); err != nil {
+				t.Fatalf("write the stray Application: %v", err)
+			}
+		},
+	} {
+		t.Run("with "+name, func(t *testing.T) {
+			r, p := open(t, interceptor.Funcs{})
+			change(t, r.Client, p)
+			if err := r.cleanupVClusterResources(ctx, p, IAMConfig{}); err == nil || !strings.Contains(err.Error(), "Argo CD is still uninstalling") {
+				t.Fatalf("cleanupVClusterResources: %v, want it held on Argo CD", err)
+			}
+			if got := projectClusterScopedKinds(t, r.Client, p); len(got) != 0 {
+				t.Errorf("the project admits cluster-scoped kinds %v during the teardown, want none", got)
+			}
+			checkAdmittedCondition(t, p, metav1.ConditionFalse, "PlatformDeleted", "being deleted")
+		})
+	}
+
 	t.Run("not a project another writer holds", func(t *testing.T) {
 		r, p := open(t, interceptor.Funcs{})
 		ap := read(t, r.Client)

@@ -20,6 +20,9 @@ import (
 	"text/template"
 	"time"
 
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/iam"
+	iamtypes "github.com/aws/aws-sdk-go-v2/service/iam/types"
 	appsv1 "k8s.io/api/apps/v1"
 	authorizationv1 "k8s.io/api/authorization/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -38,7 +41,10 @@ import (
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
+	governancev1alpha1 "github.com/nanohype/eks-agent-platform/operators/api/governance/v1alpha1"
 	platformv1alpha1 "github.com/nanohype/eks-agent-platform/operators/api/platform/v1alpha1"
 	"github.com/nanohype/eks-agent-platform/operators/internal/controller"
 	"github.com/nanohype/eks-agent-platform/operators/test/awsfake"
@@ -677,10 +683,118 @@ func TestVClusterTierProject_SaysWhatItAdmitsWhenALaterStepFails(t *testing.T) {
 	pass("with impersonation on again", everyClusterScopedKind, "Admitted")
 }
 
-// TestVClusterTierProject_APassThatCannotReadTheSwitchFails: an operator the API
-// server refuses argocd-cm cannot tell whether impersonation is still on. Its pass
-// fails, rather than passing over the project and reporting the Platform Ready.
-func TestVClusterTierProject_APassThatCannotReadTheSwitchFails(t *testing.T) {
+// TestVClusterTierProject_ClosesHoweverAPassEnds: once impersonation goes off, the
+// first pass over the Platform empties the project's list and stores why, wherever
+// that pass then stops: at its first step, on a team name that makes no label
+// value, which the project carries as well; at the rest of the project, on
+// SLOPolicies that do not read; or inside the vcluster, which the tenant
+// administers. It does so for a Platform the kill switch holds as for one that is
+// Ready. A settled Platform's next pass comes about a minute after the last, which
+// is what bounds the time an open list outlives the switch.
+func TestVClusterTierProject_ClosesHoweverAPassEnds(t *testing.T) {
+	ctx := context.Background()
+	ensureNs(ctx, t)
+	unread := errors.New("the SLOPolicies do not read")
+	refused := errors.New("refused inside the vcluster")
+	for _, tc := range []struct {
+		name, suffix string
+		// meets changes what the Platform's next pass meets.
+		meets func(r *controller.PlatformReconciler, p *platformv1alpha1.Platform)
+		// stops reports whether err is the one that pass ends with.
+		stops func(err error) bool
+	}{
+		{"a pass that fails nowhere", "vcsettled", func(*controller.PlatformReconciler, *platformv1alpha1.Platform) {},
+			func(err error) bool { return err == nil }},
+		{"a first step that fails", "vcteam", func(_ *controller.PlatformReconciler, p *platformv1alpha1.Platform) {
+			edited := getPlatform(ctx, t, p.Namespace, p.Name)
+			edited.Spec.Tenant = "growth team"
+			if err := k8sClient.Update(ctx, edited); err != nil {
+				t.Fatalf("rename the Platform's team: %v", err)
+			}
+		}, func(err error) bool { return apierrors.IsInvalid(err) && strings.Contains(err.Error(), "growth team") }},
+		{"a project that cannot be rendered", "vcslo", func(r *controller.PlatformReconciler, _ *platformv1alpha1.Platform) {
+			host, err := client.NewWithWatch(cfg, client.Options{Scheme: scheme})
+			if err != nil {
+				t.Fatalf("a client of the host: %v", err)
+			}
+			r.Client = interceptor.NewClient(host, interceptor.Funcs{
+				List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+					if _, ok := list.(*governancev1alpha1.SLOPolicyList); ok {
+						return unread
+					}
+					return c.List(ctx, list, opts...)
+				},
+			})
+		}, func(err error) bool { return errors.Is(err, unread) }},
+		{"a vcluster that refuses the operator", "vcrefuses", func(r *controller.PlatformReconciler, _ *platformv1alpha1.Platform) {
+			r.VCluster = &fakeVClusterFactory{vc: fake.NewClientBuilder().WithScheme(scheme).WithInterceptorFuncs(interceptor.Funcs{
+				Get: func(context.Context, client.WithWatch, client.ObjectKey, client.Object, ...client.GetOption) error {
+					return refused
+				},
+			}).Build()}
+		}, func(err error) bool { return errors.Is(err, refused) }},
+	} {
+		for _, phase := range []string{phaseReady, phaseSuspended} {
+			when, suffix := phase+", "+tc.name, tc.suffix+strings.ToLower(phase[:1])
+			argoCDImpersonation(ctx, t, "true")
+			p := vclusterAuthorizationPlatform(ctx, t, suffix)
+			iamFake := awsfake.NewIAM()
+			r := newVClusterPlatformReconciler(newFakeVCluster())
+			r.IAM, r.IAMCfg = iamFake, newScopingReconciler(iamFake).IAMCfg
+			reconcileIAM(ctx, t, r, p)
+			if phase == phaseSuspended {
+				role := getPlatform(ctx, t, p.Namespace, p.Name).Status.IamRoleArn
+				if _, err := iamFake.TagRole(ctx, &iam.TagRoleInput{
+					RoleName: aws.String(role[strings.LastIndex(role, "/")+1:]),
+					Tags:     []iamtypes.Tag{{Key: aws.String("platform.nanohype.dev/suspended"), Value: aws.String("true")}},
+				}); err != nil {
+					t.Fatalf("suspend the Platform: %v", err)
+				}
+				reconcileIAM(ctx, t, r, p)
+			}
+			if got := getPlatform(ctx, t, p.Namespace, p.Name).Status.Phase; got != phase {
+				t.Fatalf("%s: the Platform is %s before the switch goes off", when, got)
+			}
+			checkClusterScopedKinds(ctx, t, when+", before", p, everyClusterScopedKind, "Admitted", "")
+
+			tc.meets(r, p)
+			argoCDImpersonation(ctx, t, "false")
+			if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: p.Name, Namespace: p.Namespace}}); !tc.stops(err) {
+				t.Errorf("%s: the pass returned %v, which is not how this case ends one", when, err)
+			}
+			checkClusterScopedKinds(ctx, t, when, p, nil, "SyncImpersonationOff", "application.sync.impersonation.enabled")
+		}
+	}
+}
+
+// rulesWithout is rules less verb on resource, whatever else they grant with it.
+func rulesWithout(rules []rbacv1.PolicyRule, resource, verb string) []rbacv1.PolicyRule {
+	var out []rbacv1.PolicyRule
+	for _, rule := range rules {
+		others := *rule.DeepCopy()
+		others.Resources = slices.DeleteFunc(others.Resources, func(r string) bool { return r == resource })
+		if len(others.Resources) > 0 {
+			out = append(out, others)
+		}
+		if len(others.Resources) == len(rule.Resources) {
+			continue
+		}
+		left := *rule.DeepCopy()
+		left.Resources = []string{resource}
+		left.Verbs = slices.DeleteFunc(left.Verbs, func(v string) bool { return v == verb })
+		if len(left.Verbs) > 0 {
+			out = append(out, left)
+		}
+	}
+	return out
+}
+
+// TestVClusterTierProject_ClosesWhenTheOperatorMayNotRead: an operator whose role
+// lacks a read that decides the project's list, of Argo CD's settings or of its
+// Applications, cannot tell whether an open one is still backed. Its next pass
+// empties the list, has the condition name the read, and goes on to the rest of the
+// Platform. Once the role holds the read, a pass opens the list again.
+func TestVClusterTierProject_ClosesWhenTheOperatorMayNotRead(t *testing.T) {
 	ctx := context.Background()
 	ensureNs(ctx, t)
 	for _, role := range tenantSyncRoles(t) {
@@ -688,28 +802,26 @@ func TestVClusterTierProject_APassThatCannotReadTheSwitchFails(t *testing.T) {
 			t.Fatalf("install ClusterRole %s: %v", role.Name, err)
 		}
 	}
+	argoCDImpersonation(ctx, t, "true")
 	p := vclusterAuthorizationPlatform(ctx, t, "vcunread")
-	withoutSwitch := slices.DeleteFunc(generatedOperatorRules(t), func(rule rbacv1.PolicyRule) bool {
-		return slices.Contains(rule.Resources, "configmaps")
-	})
 	r := newVClusterPlatformReconciler(newFakeVCluster())
-	r.Client = actingAs(t, boundServiceAccount(ctx, t, uniqueName(t, "vcunreadop"), withoutSwitch))
-	var err error
-	for range 6 {
-		if _, err = r.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: p.Name, Namespace: p.Namespace}}); err != nil {
-			break
+	whole := actingAs(t, boundServiceAccount(ctx, t, uniqueName(t, "vcwholeop"), generatedOperatorRules(t)))
+	for _, denied := range []struct{ resource, verb, suffix string }{{"configmaps", "get", "vcnocm"}, {"applications", "list", "vcnoapp"}} {
+		r.Client = whole
+		reconcileVCluster(ctx, t, r, p)
+		checkClusterScopedKinds(ctx, t, "with every read", p, everyClusterScopedKind, "Admitted", "")
+
+		r.Client = actingAs(t, boundServiceAccount(ctx, t, uniqueName(t, denied.suffix),
+			rulesWithout(generatedOperatorRules(t), denied.resource, denied.verb)))
+		reconcileVCluster(ctx, t, r, p)
+		checkClusterScopedKinds(ctx, t, "refused "+denied.verb+" on "+denied.resource, p, nil, "ReadForbidden", denied.resource)
+		if phase := getPlatform(ctx, t, p.Namespace, p.Name).Status.Phase; phase != phaseReady {
+			t.Errorf("refused %s on %s: the Platform is %s, want the pass to go on to %s", denied.verb, denied.resource, phase, phaseReady)
 		}
 	}
-	if !apierrors.IsForbidden(err) || !strings.Contains(err.Error(), "sync impersonation") {
-		t.Errorf("a pass refused argocd-cm returned %v, want the refused read of the impersonation switch", err)
-	}
-	var stored platformv1alpha1.Platform
-	if err := k8sClient.Get(ctx, types.NamespacedName{Name: p.Name, Namespace: p.Namespace}, &stored); err != nil {
-		t.Fatalf("get the Platform: %v", err)
-	}
-	if stored.Status.Phase == phaseReady {
-		t.Errorf("the Platform is %s after a pass that could not read the switch", stored.Status.Phase)
-	}
+	r.Client = whole
+	reconcileVCluster(ctx, t, r, p)
+	checkClusterScopedKinds(ctx, t, "with every read again", p, everyClusterScopedKind, "Admitted", "")
 }
 
 // TestSyncIdentity_VClusterTierUnderTheAPIServersAuthorization: on the vcluster

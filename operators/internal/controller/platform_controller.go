@@ -280,6 +280,14 @@ func (r *PlatformReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 		{"ensureAppProject", r.ensureAppProject},
 	}
 	stored := slices.Clone(platform.Status.Conditions)
+	// Cluster-scoped kinds the project should no longer admit are taken back before
+	// any step runs. The project's own step comes last, since the project lets a
+	// tenant's Application into the namespace the others close in, and one of them
+	// failing ends the pass before it. A withdrawal that fails holds up no step in
+	// turn: ensureAppProject settles the list, or fails the pass itself.
+	if err := r.withdrawTenantClusterScopedKinds(ctx, platform); err != nil {
+		logger.Error(err, "withdrawTenantClusterScopedKinds failed; will retry")
+	}
 	for _, s := range steps {
 		if err := s.fn(ctx, platform); err != nil {
 			// AppProject CRD may not be installed on every cluster; tolerate.

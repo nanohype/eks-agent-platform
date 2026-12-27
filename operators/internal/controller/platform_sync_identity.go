@@ -20,6 +20,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	platformv1alpha1 "github.com/nanohype/eks-agent-platform/operators/api/platform/v1alpha1"
 )
@@ -118,6 +119,12 @@ func (r *PlatformReconciler) tenantDestinations(p *platformv1alpha1.Platform) (d
 // condition says which and, if the list is empty, why: the switch first, when
 // both hold it empty.
 //
+// A read of either that the API server refuses the operator empties the list too.
+// It is refused for as long as the operator's role lacks it, and a list an earlier
+// pass opened would stay open as long. Any other failed read is returned, and the
+// list stays as it is until a pass can read: emptying it for a moment would fail a
+// sync that Argo CD does not try again by itself.
+//
 // Argo CD holds a cluster-scoped kind to this list alone. An Application's
 // destination is checked when Argo CD refreshes the Application, not when it
 // writes such a kind, so when one is changed to name the host, the rest of a sync
@@ -146,9 +153,18 @@ func (r *PlatformReconciler) tenantClusterScopedKinds(ctx context.Context, p *pl
 	if len(destinations) == 0 || slices.ContainsFunc(destinations, outsideVCluster) {
 		return none, nil
 	}
+	unread := func(err error) ([]interface{}, error) {
+		if !apierrors.IsForbidden(err) {
+			return nil, err
+		}
+		logf.FromContext(ctx).Error(err, "the Platform's project admits no cluster-scoped kind while the operator may not read what decides it")
+		setClusterScopedKindsAdmitted(p, metav1.ConditionFalse, "ReadForbidden",
+			"the project admits no cluster-scoped kind until the operator may read what decides it: "+err.Error())
+		return none, nil
+	}
 	impersonates, err := r.argoCDImpersonates(ctx)
 	if err != nil {
-		return nil, err
+		return unread(err)
 	}
 	if !impersonates {
 		setClusterScopedKindsAdmitted(p, metav1.ConditionFalse, "SyncImpersonationOff",
@@ -158,7 +174,7 @@ func (r *PlatformReconciler) tenantClusterScopedKinds(ctx context.Context, p *pl
 	}
 	elsewhere, err := r.applicationsOutsideVCluster(ctx, p)
 	if err != nil {
-		return nil, err
+		return unread(err)
 	}
 	if len(elsewhere) > 0 {
 		setClusterScopedKindsAdmitted(p, metav1.ConditionFalse, "ApplicationElsewhere", fmt.Sprintf(
@@ -205,7 +221,8 @@ func (r *PlatformReconciler) argoCDImpersonates(ctx context.Context) (bool, erro
 
 // applicationsPerPage bounds how many Applications one read holds in memory. An
 // Application carries its whole sync status, argocd holds every tenant's, and a
-// pass over each vcluster-tier Platform reads them all.
+// pass over each vcluster-tier Platform reads them all, twice while its project
+// admits cluster-scoped kinds: to withdraw the list, and to render it.
 const applicationsPerPage = 50
 
 // applicationsOutsideVCluster names each Application in the Platform's project
@@ -242,38 +259,82 @@ func (r *PlatformReconciler) applicationsOutsideVCluster(ctx context.Context, p 
 	}
 }
 
-// closeTenantClusterScopedKinds empties the list of cluster-scoped kinds the
-// Platform's project admits, and stores the condition that says so. It is the
-// vcluster tier's first teardown step, before a deleted Application's hooks run
-// under the project. The project outlives the vcluster, and a tenant can hold the
-// vcluster's uninstall with a pod that will not stop. No pass renders the project
-// in that time, so a list left open would stay open after impersonation went off.
-// A project that is gone, or that another writer holds, is left as it is. The
-// patch is held to the object read, as deleteOwnedProject's delete is.
-func (r *PlatformReconciler) closeTenantClusterScopedKinds(ctx context.Context, p *platformv1alpha1.Platform) error {
-	ap := &unstructured.Unstructured{}
-	ap.SetGroupVersionKind(appProjectGVK)
-	if err := r.Get(ctx, client.ObjectKey{Namespace: argoCDNamespace, Name: p.Name}, ap); err != nil {
-		if apierrors.IsNotFound(err) || isNoKindMatch(err) {
-			return nil
-		}
-		return fmt.Errorf("read the Platform's project: %w", err)
+// withdrawTenantClusterScopedKinds empties the list of cluster-scoped kinds the
+// Platform's project admits once tenantClusterScopedKinds says it admits none, and
+// stores the condition that says why. ensureAppProject renders the same list, and
+// alone opens it. But it is the last of a pass's steps, and it writes the whole
+// project, so a step that fails before it, or anything else in the project that the
+// API server refuses, would leave a list an earlier pass opened as it was. A list
+// that is empty already is left at that read.
+func (r *PlatformReconciler) withdrawTenantClusterScopedKinds(ctx context.Context, p *platformv1alpha1.Platform) error {
+	ap, err := r.ownTenantProject(ctx, p)
+	if err != nil || ap == nil {
+		return err
 	}
-	if checkProjectOwner(ap, p) != nil {
+	if admitted, _, _ := unstructured.NestedSlice(ap.Object, "spec", "clusterResourceWhitelist"); len(admitted) == 0 {
 		return nil
 	}
-	empty := client.RawPatch(types.MergePatchType, fmt.Appendf(nil,
-		`{"metadata":{"resourceVersion":%q},"spec":{"clusterResourceWhitelist":[]}}`, ap.GetResourceVersion()))
-	if err := r.Patch(ctx, ap, empty); err != nil {
-		if apierrors.IsNotFound(err) {
-			return nil
-		}
-		return fmt.Errorf("have the Platform's project admit no cluster-scoped kind: %w", err)
+	stored := slices.Clone(p.Status.Conditions)
+	destinations, _ := r.tenantDestinations(p)
+	kinds, err := r.tenantClusterScopedKinds(ctx, p, destinations)
+	if err != nil || len(kinds) > 0 {
+		return err
+	}
+	if err := r.emptyClusterScopedKinds(ctx, ap); err != nil {
+		return err
+	}
+	return r.storeConditions(ctx, p, stored)
+}
+
+// closeTenantClusterScopedKinds empties the list of cluster-scoped kinds the
+// Platform's project admits, whatever decided it, and stores the condition that
+// says so. It is the vcluster tier's first teardown step, before a deleted
+// Application's hooks run under the project. The project outlives the vcluster, and
+// a tenant can hold the vcluster's uninstall with a pod that will not stop. No pass
+// renders the project in that time, so a list left open would stay open after
+// impersonation went off.
+func (r *PlatformReconciler) closeTenantClusterScopedKinds(ctx context.Context, p *platformv1alpha1.Platform) error {
+	ap, err := r.ownTenantProject(ctx, p)
+	if err != nil || ap == nil {
+		return err
+	}
+	if err := r.emptyClusterScopedKinds(ctx, ap); err != nil {
+		return err
 	}
 	stored := slices.Clone(p.Status.Conditions)
 	setClusterScopedKindsAdmitted(p, metav1.ConditionFalse, "PlatformDeleted",
 		"the project admits no cluster-scoped kind: the Platform is being deleted")
 	return r.storeConditions(ctx, p, stored)
+}
+
+// ownTenantProject reads the Platform's project. It is nil when the project is
+// gone, or is one another writer holds.
+func (r *PlatformReconciler) ownTenantProject(ctx context.Context, p *platformv1alpha1.Platform) (*unstructured.Unstructured, error) {
+	ap := &unstructured.Unstructured{}
+	ap.SetGroupVersionKind(appProjectGVK)
+	if err := r.Get(ctx, client.ObjectKey{Namespace: argoCDNamespace, Name: p.Name}, ap); err != nil {
+		if apierrors.IsNotFound(err) || isNoKindMatch(err) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("read the Platform's project: %w", err)
+	}
+	if checkProjectOwner(ap, p) != nil {
+		return nil, nil
+	}
+	return ap, nil
+}
+
+// emptyClusterScopedKinds has the project ap admit no cluster-scoped kind. The patch
+// carries the list alone, so nothing else in the project, or on the Platform it is
+// rendered from, can have the API server refuse it. It is held to the object read,
+// as deleteOwnedProject's delete is.
+func (r *PlatformReconciler) emptyClusterScopedKinds(ctx context.Context, ap *unstructured.Unstructured) error {
+	empty := client.RawPatch(types.MergePatchType, fmt.Appendf(nil,
+		`{"metadata":{"resourceVersion":%q},"spec":{"clusterResourceWhitelist":[]}}`, ap.GetResourceVersion()))
+	if err := r.Patch(ctx, ap, empty); client.IgnoreNotFound(err) != nil {
+		return fmt.Errorf("have the Platform's project admit no cluster-scoped kind: %w", err)
+	}
+	return nil
 }
 
 // ensureTenantSyncIdentity writes the Platform's sync ServiceAccount and binds it

@@ -23,8 +23,10 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/tools/events"
+	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
@@ -563,6 +565,7 @@ func TestTenantProjectWithholdsClusterScopedKindsFromAnApplicationElsewhere(t *t
 			map[string]interface{}{"server": hostClusterServer, "name": PlatformNamespace(p)}), true},
 		{"another tenant's vcluster", argoCDApplication(argoCDNamespace, "stray", p.Name, server("https://vcluster.tenants-other.svc")), true},
 		{"a server that only begins with its vcluster's", argoCDApplication(argoCDNamespace, "stray", p.Name, server(own+".example")), true},
+		{"a name that only begins with its vcluster's", argoCDApplication(argoCDNamespace, "stray", p.Name, name(PlatformNamespace(p)+"2")), true},
 		{"no destination", argoCDApplication(argoCDNamespace, "stray", p.Name, nil), true},
 		{"the host, in another project", argoCDApplication(argoCDNamespace, "app", vclusterProjectName(p), server(hostClusterServer)), false},
 		{"the host, outside argocd", argoCDApplication("elsewhere", "app", p.Name, server(hostClusterServer)), false},
@@ -660,13 +663,266 @@ func TestTenantProjectCountsApplicationsOnEveryPage(t *testing.T) {
 	checkAdmittedCondition(t, p, metav1.ConditionFalse, "ApplicationElsewhere", "2 do not, stray the first")
 }
 
+// TestNoProjectTakesApplicationsFromAnotherNamespace: the operator looks for an
+// Application that names another cluster in argocd alone. That is all of a
+// project's Applications while the project names no sourceNamespaces, and neither
+// project the operator writes for a Platform does.
+func TestNoProjectTakesApplicationsFromAnotherNamespace(t *testing.T) {
+	ctx := context.Background()
+	s := syncIdentityScheme(t)
+	for _, isolation := range []string{"", isolationVCluster} {
+		p := syncIdentityPlatform(isolation)
+		cl := fake.NewClientBuilder().WithScheme(s).WithObjects(argoCDSettings("true")).Build()
+		r := &PlatformReconciler{Client: cl, Scheme: s, VClusterCfg: testVClusterCfg}
+		if err := r.ensureAppProject(ctx, p); err != nil {
+			t.Fatalf("ensureAppProject: %v", err)
+		}
+		if err := r.ensureVClusterSyncProject(ctx, p, r.VClusterCfg); err != nil {
+			t.Fatalf("ensureVClusterSyncProject: %v", err)
+		}
+		var projects unstructured.UnstructuredList
+		projects.SetGroupVersionKind(appProjectGVK.GroupVersion().WithKind("AppProjectList"))
+		if err := cl.List(ctx, &projects); err != nil || len(projects.Items) != 2 {
+			t.Fatalf("list the projects: %d, %v, want the Platform's and its vcluster Application's", len(projects.Items), err)
+		}
+		for i := range projects.Items {
+			if from, found, err := unstructured.NestedFieldNoCopy(projects.Items[i].Object, "spec", "sourceNamespaces"); found || err != nil {
+				t.Errorf("with isolation %q, the project %s takes Applications from the namespaces %v (%v), want argocd's alone", isolation, projects.Items[i].GetName(), from, err)
+			}
+		}
+	}
+}
+
+// TestTenantProjectIsTakenBackAlone: before any step of a pass runs, a project that
+// should no longer admit cluster-scoped kinds has its list emptied and nothing else
+// in it changed, and the Platform's stored condition says why. That holds when the
+// API server refuses the operator the switch or the Applications, since a list left
+// open would stay open for as long as the operator's role lacked the read. A read
+// that fails any other way leaves the list as it was. The withdrawal opens no list,
+// and it neither asks why an empty one is empty nor changes a project another
+// writer holds.
+func TestTenantProjectIsTakenBackAlone(t *testing.T) {
+	ctx := context.Background()
+	isApplicationList := func(list client.ObjectList) bool {
+		return list.GetObjectKind().GroupVersionKind() == argoApplicationListGVK
+	}
+	failSwitch := func(err error) interceptor.Funcs {
+		return interceptor.Funcs{Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if _, ok := obj.(*corev1.ConfigMap); ok {
+				return err
+			}
+			return c.Get(ctx, key, obj, opts...)
+		}}
+	}
+	failApplications := func(err error) interceptor.Funcs {
+		return interceptor.Funcs{List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+			if isApplicationList(list) {
+				return err
+			}
+			return c.List(ctx, list, opts...)
+		}}
+	}
+	forbidden := func(resource string) error {
+		return apierrors.NewForbidden(schema.GroupResource{Resource: resource}, "", errors.New("no grant"))
+	}
+	timedOut := apierrors.NewServerTimeout(schema.GroupResource{Resource: "anything"}, "read", 1)
+	switchTo := func(value string) func(*testing.T, client.Client, *platformv1alpha1.Platform) {
+		return func(t *testing.T, cl client.Client, _ *platformv1alpha1.Platform) {
+			t.Helper()
+			if err := cl.Update(ctx, argoCDSettings(value)); err != nil {
+				t.Fatalf("set the switch to %q: %v", value, err)
+			}
+		}
+	}
+	for _, tc := range []struct {
+		name     string
+		change   func(*testing.T, client.Client, *platformv1alpha1.Platform)
+		funcs    interceptor.Funcs
+		err      error
+		open     bool
+		reason   string
+		mentions string
+	}{
+		{name: "nothing changed", open: true, reason: "Admitted"},
+		{name: "impersonation went off", change: switchTo("false"), reason: "SyncImpersonationOff", mentions: argoCDImpersonationKey},
+		{name: "an Application names the host", reason: "ApplicationElsewhere", mentions: "stray",
+			change: func(t *testing.T, cl client.Client, p *platformv1alpha1.Platform) {
+				t.Helper()
+				if err := cl.Create(ctx, argoCDApplication(argoCDNamespace, "stray", p.Name, map[string]interface{}{"server": hostClusterServer})); err != nil {
+					t.Fatalf("write the stray Application: %v", err)
+				}
+			}},
+		{name: "the operator may not read the switch", funcs: failSwitch(forbidden("configmaps")), reason: "ReadForbidden", mentions: "configmaps"},
+		{name: "the operator may not list the Applications", funcs: failApplications(forbidden("applications")), reason: "ReadForbidden", mentions: "applications"},
+		{name: "the switch does not read for now", funcs: failSwitch(timedOut), err: timedOut, open: true, reason: "Admitted"},
+		{name: "the Applications do not read for now", funcs: failApplications(timedOut), err: timedOut, open: true, reason: "Admitted"},
+		{name: "another writer holds the project", open: true, reason: "Admitted",
+			change: func(t *testing.T, cl client.Client, p *platformv1alpha1.Platform) {
+				t.Helper()
+				switchTo("false")(t, cl, p)
+				ap := &unstructured.Unstructured{}
+				ap.SetGroupVersionKind(appProjectGVK)
+				if err := cl.Get(ctx, client.ObjectKey{Namespace: argoCDNamespace, Name: p.Name}, ap); err != nil {
+					t.Fatalf("get the project: %v", err)
+				}
+				ap.SetLabels(map[string]string{LabelPlatform: "another"})
+				if err := cl.Update(ctx, ap); err != nil {
+					t.Fatalf("hand the project to another writer: %v", err)
+				}
+			}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := syncIdentityScheme(t)
+			p := syncIdentityPlatform(isolationVCluster)
+			cl := fake.NewClientBuilder().WithScheme(s).WithStatusSubresource(p).WithObjects(p, argoCDSettings("true")).Build()
+			r := &PlatformReconciler{Client: cl, Scheme: s, VClusterCfg: testVClusterCfg}
+			read := func() *unstructured.Unstructured {
+				t.Helper()
+				ap := &unstructured.Unstructured{}
+				ap.SetGroupVersionKind(appProjectGVK)
+				if err := cl.Get(ctx, client.ObjectKey{Namespace: argoCDNamespace, Name: p.Name}, ap); err != nil {
+					t.Fatalf("get the project: %v", err)
+				}
+				return ap
+			}
+			withdraw := func(want error) {
+				t.Helper()
+				if err := r.withdrawTenantClusterScopedKinds(ctx, p); !errors.Is(err, want) {
+					t.Fatalf("withdrawTenantClusterScopedKinds: %v, want %v", err, want)
+				}
+			}
+			withdraw(nil) // before there is a project
+			if err := r.ensureAppProject(ctx, p); err != nil {
+				t.Fatalf("ensureAppProject: %v", err)
+			}
+			if err := r.storeConditions(ctx, p, nil); err != nil {
+				t.Fatalf("storeConditions: %v", err)
+			}
+			if tc.change != nil {
+				tc.change(t, cl, p)
+			}
+			before := read()
+
+			r.Client = interceptor.NewClient(cl, tc.funcs)
+			withdraw(tc.err)
+
+			after := read()
+			want := []interface{}{}
+			if tc.open {
+				want = everyClusterScopedKind()
+			}
+			if got := projectClusterScopedKinds(t, cl, p); !reflect.DeepEqual(got, want) {
+				t.Errorf("the project admits cluster-scoped kinds %v, want %v", got, want)
+			}
+			for _, ap := range []*unstructured.Unstructured{before, after} {
+				unstructured.RemoveNestedField(ap.Object, "spec", "clusterResourceWhitelist")
+				ap.SetResourceVersion("")
+			}
+			if !reflect.DeepEqual(before.Object, after.Object) {
+				t.Errorf("the rest of the project is %v, want it as it was, %v", after.Object, before.Object)
+			}
+			stored := &platformv1alpha1.Platform{}
+			if err := cl.Get(ctx, client.ObjectKeyFromObject(p), stored); err != nil {
+				t.Fatalf("get the Platform: %v", err)
+			}
+			status := metav1.ConditionFalse
+			if tc.open {
+				status = metav1.ConditionTrue
+			}
+			checkAdmittedCondition(t, stored, status, tc.reason, tc.mentions)
+		})
+	}
+
+	t.Run("an empty list is not opened, nor what holds it empty read", func(t *testing.T) {
+		s := syncIdentityScheme(t)
+		p := syncIdentityPlatform(isolationVCluster)
+		cl := fake.NewClientBuilder().WithScheme(s).WithObjects(argoCDSettings("false")).Build()
+		r := &PlatformReconciler{Client: cl, Scheme: s, VClusterCfg: testVClusterCfg}
+		if err := r.ensureAppProject(ctx, p); err != nil {
+			t.Fatalf("ensureAppProject: %v", err)
+		}
+		switchTo("true")(t, cl, p)
+		r.Client = interceptor.NewClient(cl, failSwitch(errors.New("the switch was read")))
+		if err := r.withdrawTenantClusterScopedKinds(ctx, p); err != nil {
+			t.Errorf("withdrawTenantClusterScopedKinds over an empty list: %v, want nil", err)
+		}
+		if got := projectClusterScopedKinds(t, cl, p); len(got) != 0 {
+			t.Errorf("the withdrawal had the project admit %v", got)
+		}
+	})
+}
+
+// TestAPassTakesTheListBackBeforeItsFirstStep: once impersonation is off, a pass
+// that fails at its first step has emptied the project's list and stored why,
+// whatever the Platform's status says of the passes before it.
+func TestAPassTakesTheListBackBeforeItsFirstStep(t *testing.T) {
+	ctx := context.Background()
+	refused := errors.New("the API server refused the Namespace")
+	vclusterReady := func(status metav1.ConditionStatus, reason string) []metav1.Condition {
+		return []metav1.Condition{{Type: conditionVClusterReady, Status: status, Reason: reason, LastTransitionTime: metav1.Now()}}
+	}
+	const generation = 2
+	for name, status := range map[string]platformv1alpha1.PlatformStatus{
+		"no pass has reported":       {},
+		"it was edited since":        {Phase: phaseReady, ObservedGeneration: generation - 1},
+		"it is Ready":                {Phase: phaseReady, ObservedGeneration: generation, Conditions: vclusterReady(metav1.ConditionTrue, "Provisioned")},
+		"its vcluster is installing": {Phase: phaseProvisioning, ObservedGeneration: generation, Conditions: vclusterReady(metav1.ConditionFalse, "Provisioning")},
+		"its vcluster failed a pass": {Phase: phaseReady, ObservedGeneration: generation, Conditions: vclusterReady(metav1.ConditionFalse, "VClusterError")},
+		"a pass found no Argo CD":    {Phase: phaseFailed, ObservedGeneration: generation, Conditions: vclusterReady(metav1.ConditionFalse, "ArgoCDRequired")},
+		"the kill switch holds it":   {Phase: phaseSuspended, ObservedGeneration: generation, Conditions: vclusterReady(metav1.ConditionTrue, "Provisioned")},
+	} {
+		for _, admitted := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s, admitted condition stored %t", name, admitted), func(t *testing.T) {
+				s := syncIdentityScheme(t)
+				p := syncIdentityPlatform(isolationVCluster)
+				p.Finalizers = []string{finalizerName}
+				p.Generation = generation
+				cl := fake.NewClientBuilder().WithScheme(s).WithStatusSubresource(p).WithObjects(p, argoCDSettings("true")).Build()
+				r := &PlatformReconciler{Client: cl, Scheme: s, VClusterCfg: testVClusterCfg}
+				if err := r.ensureAppProject(ctx, p); err != nil {
+					t.Fatalf("ensureAppProject: %v", err)
+				}
+				reported := status.DeepCopy()
+				if admitted {
+					reported.Conditions = append(reported.Conditions, p.Status.Conditions...)
+				}
+				p.Status = *reported
+				if err := cl.Status().Update(ctx, p); err != nil {
+					t.Fatalf("store the status: %v", err)
+				}
+				if err := cl.Update(ctx, argoCDSettings("false")); err != nil {
+					t.Fatalf("turn the switch off: %v", err)
+				}
+
+				r.Client = interceptor.NewClient(cl, interceptor.Funcs{Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+					if _, ok := obj.(*corev1.Namespace); ok {
+						return refused
+					}
+					return c.Get(ctx, key, obj, opts...)
+				}})
+				if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(p)}); !errors.Is(err, refused) {
+					t.Fatalf("Reconcile: %v, want its first step's refusal", err)
+				}
+				if got := projectClusterScopedKinds(t, cl, p); len(got) != 0 {
+					t.Errorf("after a pass that failed at its first step the project admits %v", got)
+				}
+				stored := &platformv1alpha1.Platform{}
+				if err := cl.Get(ctx, client.ObjectKeyFromObject(p), stored); err != nil {
+					t.Fatalf("get the Platform: %v", err)
+				}
+				checkAdmittedCondition(t, stored, metav1.ConditionFalse, "SyncImpersonationOff", argoCDImpersonationKey)
+			})
+		}
+	}
+}
+
 // TestTenantProjectIsNotOpenedUnread: a pass that cannot read the impersonation
 // switch, the project's Applications or the SLOPolicies whose holds it renders
 // fails and leaves the project as it was, rather than opening the list, or lifting
 // a hold, on what it did not see.
 func TestTenantProjectIsNotOpenedUnread(t *testing.T) {
 	ctx := context.Background()
-	refused := errors.New("the API server refused the read")
+	refused := errors.New("the read failed")
 	for name, funcs := range map[string]interceptor.Funcs{
 		"the switch": {Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
 			if _, ok := obj.(*corev1.ConfigMap); ok {
@@ -693,12 +949,12 @@ func TestTenantProjectIsNotOpenedUnread(t *testing.T) {
 			cl := fake.NewClientBuilder().WithScheme(s).WithObjects(argoCDSettings("true")).WithInterceptorFuncs(funcs).Build()
 			r := &PlatformReconciler{Client: cl, Scheme: s, VClusterCfg: testVClusterCfg}
 			if err := r.ensureAppProject(ctx, p); !errors.Is(err, refused) {
-				t.Errorf("ensureAppProject = %v, want the refused read", err)
+				t.Errorf("ensureAppProject = %v, want the failed read", err)
 			}
 			ap := &unstructured.Unstructured{}
 			ap.SetGroupVersionKind(appProjectGVK)
 			if err := cl.Get(ctx, client.ObjectKey{Namespace: argoCDNamespace, Name: p.Name}, ap); !apierrors.IsNotFound(err) {
-				t.Errorf("the project after a refused read: %v, want none written", err)
+				t.Errorf("the project after a failed read: %v, want none written", err)
 			}
 		})
 	}

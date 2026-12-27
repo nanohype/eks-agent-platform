@@ -274,42 +274,55 @@ The order:
 
 To back out the switch:
 
-1. Change no Application's destination from here until step 4 prints nothing. With the
-   switch off Argo CD syncs with its controller's rights again, so while a tenant's
-   project still admits cluster-scoped kinds, an Application in it that names the host
-   can write any of them there.
+1. Change no Application's destination or project from here until step 4 prints
+   nothing. With the switch off Argo CD syncs with its controller's rights again, so
+   while a tenant's project still admits cluster-scoped kinds, an Application in it that
+   names the host can write any of them there.
 2. Wait until this prints nothing. It lists each Application that names another cluster
    from a project still admitting those kinds. The operator empties such a project's
    list at its next pass:
 
    ```bash
    kubectl --context <cluster> -n argocd get applications.argoproj.io,appprojects.argoproj.io -o json \
-     | jq -r '([.items[] | select(.kind == "AppProject" and .metadata.labels["agents.nanohype.dev/platform"]
-           and ((.spec.clusterResourceWhitelist // []) | length > 0))
+     | jq -r '([.items[] | select(.kind == "AppProject" and ((.spec.clusterResourceWhitelist // []) | length > 0)
+           and any(.spec.destinationServiceAccounts[]?; .defaultServiceAccount | endswith(":argocd-no-access")))
          | {key: .metadata.name, value: .spec.destinations[0].server}] | from_entries) as $open
        | .items[] | select(.kind == "Application") | $open[.spec.project // ""] as $own | .spec.destination as $to
        | select($own and (if ($to.server // "") == "" then $to.name != ($own | split(".")[1])
-           else ($to.server | rtrimstr("/")) != $own end)) | .metadata.name'
+           else ($to.server | sub("/+$"; "")) != $own end)) | .metadata.name'
    ```
 3. Set the switch to `"false"` and apply it.
 4. Wait until this prints nothing. It lists each Platform's project still admitting
-   cluster-scoped kinds, and reads the projects themselves, since a Platform's condition
-   is as old as its last pass:
+   cluster-scoped kinds. It reads the projects themselves, since a Platform's condition
+   is as old as its last pass, and knows one by the account that only the operator
+   names, since a label can be changed by hand:
 
    ```bash
    kubectl --context <cluster> -n argocd get appprojects.argoproj.io -o json \
-     | jq -r '.items[] | select(.metadata.labels["agents.nanohype.dev/platform"]
-         and ((.spec.clusterResourceWhitelist // []) | length > 0)) | .metadata.name'
+     | jq -r '.items[] | select(((.spec.clusterResourceWhitelist // []) | length > 0)
+         and any(.spec.destinationServiceAccounts[]?; .defaultServiceAccount | endswith(":argocd-no-access")))
+       | .metadata.name'
    ```
 
-A pass comes about a minute after a Platform's last one. One whose passes fail is
-retried on a backoff that grows to about 17 minutes, and a tenant can fail them from
-inside its vcluster. An operator run with `--disable-aws` makes no pass of its own after
-the switch. A restarted operator passes over every Platform straight away.
+The operator passes over a Platform about a minute after its last pass, and empties the
+list before any step that could fail. After a pass that failed it waits longer, up to
+about 17 minutes, and a tenant can fail its Platform's passes from inside its vcluster.
+An operator run with `--disable-aws` makes no pass of its own after the switch. A
+restarted operator passes over every Platform straight away.
+
+A project still listed after that has no pass coming. Its
+`agents.nanohype.dev/platform` label no longer names its Platform, which the operator's
+log and an `AppProjectNotOwned` event say, or its Platform is gone. Empty its list by
+hand, then delete the project or put its label back:
+
+```bash
+kubectl --context <cluster> -n argocd patch appprojects.argoproj.io <project> \
+  --type merge -p '{"spec":{"clusterResourceWhitelist":[]}}'
+```
 
 While a project's list is empty, a tenant Application that ships a cluster-scoped kind
-fails every sync, its other objects included, and deleting the Application leaves those
-objects in the vcluster.
+fails every sync, its other objects included. Deleting the Application removes its
+namespaced objects and leaves the cluster-scoped ones in the vcluster.
 
 ### B3. Deploy tenants through the portal
 

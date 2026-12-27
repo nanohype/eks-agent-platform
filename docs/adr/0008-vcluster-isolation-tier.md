@@ -400,11 +400,12 @@ CustomResourceDefinitions it needs inside its own vcluster. Argo CD holds such a
 to the project's list alone, not to the Application's destination. So for every cluster
 but the vcluster the project names an identity that holds no grant, `argocd-no-access`,
 and the operator empties the list while impersonation is off, while an Application in
-the project names another cluster, and once the Platform is being deleted. The Platform's
-`ClusterScopedKindsAdmitted` condition says which. While the list is empty, Argo CD
-refuses the whole sync of an Application that ships a cluster-scoped kind. The
+the project names another cluster, while the operator's role may not read either, and
+once the Platform is being deleted. The Platform's `ClusterScopedKindsAdmitted`
+condition says which. While the list is empty, Argo CD refuses the whole sync of an
+Application that ships a cluster-scoped kind. The
 [threat model](./0003-threat-model.md#tenant-attacks-operator) has the routes to the host
-this closes, and the one it leaves.
+this closes, and what it leaves open.
 
 Note the deliberate split, which mirrors the host tier exactly:
 
@@ -464,7 +465,8 @@ it.**
   (vcluster's single-namespace translator, `LabelsToTranslate`), so no pod a tenant
   makes inside its vcluster carries both on the host (ADR 0003). That rests on the
   pinned vcluster release, 0.36.1, translating that label. The cluster-scoped kinds the
-  project admits rest on Argo CD's sync impersonation, and it admits none without it.
+  project admits rest on Argo CD's sync impersonation, as Argo CD v3.6.4 has it, and it
+  admits none without it.
 - **This ADR is the source of truth for the tier's isolation claim.** `SECURITY.md`
   and `docs/architecture/tenant-isolation-tiers.md` state API-server-level isolation
   because this section decides it; a change here moves them. Kernel-level isolation
