@@ -18,6 +18,7 @@ import (
 	"strings"
 	"testing"
 	"text/template"
+	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
 	authorizationv1 "k8s.io/api/authorization/v1"
@@ -31,6 +32,7 @@ import (
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/wait"
 	utilyaml "k8s.io/apimachinery/pkg/util/yaml"
 	"k8s.io/client-go/rest"
 	"k8s.io/utils/ptr"
@@ -39,6 +41,7 @@ import (
 
 	platformv1alpha1 "github.com/nanohype/eks-agent-platform/operators/api/platform/v1alpha1"
 	"github.com/nanohype/eks-agent-platform/operators/internal/controller"
+	"github.com/nanohype/eks-agent-platform/operators/test/awsfake"
 )
 
 // The rest of the suite reconciles as envtest's admin, whom no RBAC check
@@ -126,7 +129,9 @@ func generatedOperatorRules(t *testing.T) []rbacv1.PolicyRule {
 }
 
 // boundServiceAccount writes a ServiceAccount in the suite's namespace, bound
-// cluster-wide to a ClusterRole holding rules, and returns its user name.
+// cluster-wide to a ClusterRole holding rules, and returns its user name. The API
+// server authorizes from a cache that sees the role and the binding a moment
+// after they are written, so it returns once the first rule is granted.
 func boundServiceAccount(ctx context.Context, t *testing.T, name string, rules []rbacv1.PolicyRule) string {
 	t.Helper()
 	mustCreate(ctx, t, &corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: testNs}})
@@ -136,7 +141,19 @@ func boundServiceAccount(ctx context.Context, t *testing.T, name string, rules [
 		RoleRef:    rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: name},
 		Subjects:   []rbacv1.Subject{{Kind: rbacv1.ServiceAccountKind, Name: name, Namespace: testNs}},
 	})
-	return "system:serviceaccount:" + testNs + ":" + name
+	user := "system:serviceaccount:" + testNs + ":" + name
+	granted := &authorizationv1.ResourceAttributes{Verb: rules[0].Verbs[0], Group: rules[0].APIGroups[0], Resource: rules[0].Resources[0]}
+	if len(rules[0].ResourceNames) > 0 {
+		granted.Name = rules[0].ResourceNames[0]
+	}
+	if err := wait.PollUntilContextTimeout(ctx, 10*time.Millisecond, 30*time.Second, true, func(ctx context.Context) (bool, error) {
+		review := &authorizationv1.SubjectAccessReview{Spec: authorizationv1.SubjectAccessReviewSpec{User: user, ResourceAttributes: granted}}
+		err := k8sClient.Create(ctx, review)
+		return review.Status.Allowed, err
+	}); err != nil {
+		t.Fatalf("wait for the API server to grant %s %s %s: %v", user, granted.Verb, granted.Resource, err)
+	}
+	return user
 }
 
 // actingAs is a client whose every request the API server authorizes as user.
@@ -520,13 +537,60 @@ func vclusterAuthorizationPlatform(ctx context.Context, t *testing.T, suffix str
 	return p
 }
 
+// everyClusterScopedKind is a project's list that admits all of them.
+var everyClusterScopedKind = []interface{}{map[string]interface{}{"group": "*", "kind": "*"}}
+
+// argoCDImpersonation has argocd-cm set Argo CD's sync impersonation switch to
+// value, and removes it when the test ends.
+func argoCDImpersonation(ctx context.Context, t *testing.T, value string) {
+	t.Helper()
+	settings := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "argocd-cm", Namespace: "argocd"}}
+	if err := k8sClient.Delete(ctx, settings); client.IgnoreNotFound(err) != nil {
+		t.Fatalf("replace argocd-cm: %v", err)
+	}
+	settings.Data = map[string]string{"application.sync.impersonation.enabled": value}
+	mustCreate(ctx, t, settings)
+}
+
+// checkClusterScopedKinds holds the project the operator wrote for p to admit the
+// cluster-scoped kinds want, and p's stored ClusterScopedKindsAdmitted condition
+// to say so, for reason, in a message naming mentions.
+func checkClusterScopedKinds(ctx context.Context, t *testing.T, when string, p *platformv1alpha1.Platform, want []interface{}, reason, mentions string) {
+	t.Helper()
+	project := &unstructured.Unstructured{}
+	project.SetGroupVersionKind(schema.GroupVersionKind{Group: "argoproj.io", Version: "v1alpha1", Kind: "AppProject"})
+	if err := k8sClient.Get(ctx, types.NamespacedName{Name: p.Name, Namespace: "argocd"}, project); err != nil {
+		t.Fatalf("%s: get the Platform's project: %v", when, err)
+	}
+	got, _, err := unstructured.NestedSlice(project.Object, "spec", "clusterResourceWhitelist")
+	if err != nil || len(got) != len(want) || (len(want) > 0 && !reflect.DeepEqual(got, want)) {
+		t.Errorf("%s: the project admits cluster-scoped kinds %v (%v), want %v", when, got, err, want)
+	}
+	accounts, _, _ := unstructured.NestedSlice(project.Object, "spec", "destinationServiceAccounts")
+	if len(accounts) == 0 || !reflect.DeepEqual(accounts[len(accounts)-1], map[string]interface{}{
+		"server": "*", "namespace": "*", "defaultServiceAccount": controller.PlatformNamespace(p) + ":argocd-no-access",
+	}) {
+		t.Errorf("%s: the project's destinationServiceAccounts are %v, want the last to name argocd-no-access for every other cluster", when, accounts)
+	}
+	var stored platformv1alpha1.Platform
+	if err := k8sClient.Get(ctx, types.NamespacedName{Name: p.Name, Namespace: p.Namespace}, &stored); err != nil {
+		t.Fatalf("%s: get the Platform: %v", when, err)
+	}
+	cond := apimeta.FindStatusCondition(stored.Status.Conditions, "ClusterScopedKindsAdmitted")
+	if cond == nil || cond.Reason != reason || (cond.Status == metav1.ConditionTrue) != (len(want) > 0) || !strings.Contains(cond.Message, mentions) {
+		t.Errorf("%s: the Platform's ClusterScopedKindsAdmitted condition is %+v, want reason %s naming %q", when, cond, reason, mentions)
+	}
+}
+
 // TestVClusterTierProject_AdmitsClusterScopedKindsWhileArgoCDImpersonates: the
 // operator, holding only the role its markers generate, reads Argo CD's sync
 // impersonation switch and the Applications in the Platform's project, and has the
-// project admit every cluster-scoped kind only while the switch is on and every
-// one of those Applications names the Platform's vcluster. Each pass here is a
-// whole reconcile, so the project is what the installed AppProject schema keeps,
-// and the reason is what the Platform's stored status carries.
+// project admit every cluster-scoped kind only while the switch is on, every one
+// of those Applications names the Platform's vcluster, and the Platform is not
+// being deleted. A teardown pass closes the list though something the vcluster
+// synced to the host holds the teardown. Each pass here is a whole reconcile, so
+// the project is what the installed AppProject schema keeps, and the reason is
+// what the Platform's stored status carries.
 func TestVClusterTierProject_AdmitsClusterScopedKindsWhileArgoCDImpersonates(t *testing.T) {
 	ctx := context.Background()
 	ensureNs(ctx, t)
@@ -538,43 +602,15 @@ func TestVClusterTierProject_AdmitsClusterScopedKindsWhileArgoCDImpersonates(t *
 	p := vclusterAuthorizationPlatform(ctx, t, "vckinds")
 	r := newVClusterPlatformReconciler(newFakeVCluster())
 	r.Client = actingAs(t, boundServiceAccount(ctx, t, uniqueName(t, "vckindsop"), generatedOperatorRules(t)))
-
-	every := []interface{}{map[string]interface{}{"group": "*", "kind": "*"}}
 	pass := func(when string, want []interface{}, reason, mentions string) {
 		t.Helper()
 		reconcileVCluster(ctx, t, r, p)
-		project := &unstructured.Unstructured{}
-		project.SetGroupVersionKind(schema.GroupVersionKind{Group: "argoproj.io", Version: "v1alpha1", Kind: "AppProject"})
-		if err := k8sClient.Get(ctx, types.NamespacedName{Name: p.Name, Namespace: "argocd"}, project); err != nil {
-			t.Fatalf("%s: get the Platform's project: %v", when, err)
-		}
-		got, _, err := unstructured.NestedSlice(project.Object, "spec", "clusterResourceWhitelist")
-		if err != nil || len(got) != len(want) || (len(want) > 0 && !reflect.DeepEqual(got, want)) {
-			t.Errorf("%s: the project admits cluster-scoped kinds %v (%v), want %v", when, got, err, want)
-		}
-		accounts, _, _ := unstructured.NestedSlice(project.Object, "spec", "destinationServiceAccounts")
-		if len(accounts) == 0 || !reflect.DeepEqual(accounts[len(accounts)-1], map[string]interface{}{
-			"server": "*", "namespace": "*", "defaultServiceAccount": controller.PlatformNamespace(p) + ":argocd-no-access",
-		}) {
-			t.Errorf("%s: the project's destinationServiceAccounts are %v, want the last to name argocd-no-access for every other cluster", when, accounts)
-		}
-		var stored platformv1alpha1.Platform
-		if err := k8sClient.Get(ctx, types.NamespacedName{Name: p.Name, Namespace: p.Namespace}, &stored); err != nil {
-			t.Fatalf("%s: get the Platform: %v", when, err)
-		}
-		cond := apimeta.FindStatusCondition(stored.Status.Conditions, "ClusterScopedKindsAdmitted")
-		if cond == nil || cond.Reason != reason || (cond.Status == metav1.ConditionTrue) != (len(want) > 0) || !strings.Contains(cond.Message, mentions) {
-			t.Errorf("%s: the Platform's ClusterScopedKindsAdmitted condition is %+v, want reason %s naming %q", when, cond, reason, mentions)
-		}
+		checkClusterScopedKinds(ctx, t, when, p, want, reason, mentions)
 	}
-	pass("with no argocd-cm", nil, "SyncImpersonationOff", "application.sync.impersonation.enabled")
 
-	settings := &corev1.ConfigMap{
-		ObjectMeta: metav1.ObjectMeta{Name: "argocd-cm", Namespace: "argocd"},
-		Data:       map[string]string{"application.sync.impersonation.enabled": "true"},
-	}
-	mustCreate(ctx, t, settings)
-	pass("with impersonation on", every, "Admitted", "")
+	pass("with no argocd-cm", nil, "SyncImpersonationOff", "application.sync.impersonation.enabled")
+	argoCDImpersonation(ctx, t, "true")
+	pass("with impersonation on", everyClusterScopedKind, "Admitted", "")
 
 	stray := &unstructured.Unstructured{Object: map[string]interface{}{"spec": map[string]interface{}{
 		"project":     p.Name,
@@ -589,13 +625,91 @@ func TestVClusterTierProject_AdmitsClusterScopedKindsWhileArgoCDImpersonates(t *
 	if err := k8sClient.Delete(ctx, stray); err != nil {
 		t.Fatalf("delete the stray Application: %v", err)
 	}
-	pass("once that Application is gone", every, "Admitted", "")
+	pass("once that Application is gone", everyClusterScopedKind, "Admitted", "")
 
-	settings.Data["application.sync.impersonation.enabled"] = "false"
-	if err := k8sClient.Update(ctx, settings); err != nil {
-		t.Fatalf("switch impersonation off: %v", err)
-	}
+	argoCDImpersonation(ctx, t, "false")
 	pass("with impersonation off again", nil, "SyncImpersonationOff", "application.sync.impersonation.enabled")
+	argoCDImpersonation(ctx, t, "true")
+	pass("with impersonation on again", everyClusterScopedKind, "Admitted", "")
+
+	if err := k8sClient.Delete(ctx, p); err != nil {
+		t.Fatalf("delete the Platform: %v", err)
+	}
+	res, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: p.Name, Namespace: p.Namespace}})
+	if err != nil || res.RequeueAfter == 0 {
+		t.Fatalf("the first teardown pass: %+v, %v, want it held by the synced ServiceAccount still on the host", res, err)
+	}
+	checkClusterScopedKinds(ctx, t, "once the Platform is being deleted", p, nil, "PlatformDeleted", "being deleted")
+}
+
+// TestVClusterTierProject_SaysWhatItAdmitsWhenALaterStepFails: the operator writes
+// the project before it reaches AWS, so the Platform's stored condition says what
+// the project admits though every pass then fails in the IAM step, whichever way
+// the switch last went.
+func TestVClusterTierProject_SaysWhatItAdmitsWhenALaterStepFails(t *testing.T) {
+	ctx := context.Background()
+	ensureNs(ctx, t)
+	p := vclusterAuthorizationPlatform(ctx, t, "vcsays")
+	throttled := errors.New("throttled")
+	iamFake := awsfake.NewIAM()
+	iamFake.GetReturnsErr = throttled
+	r := newVClusterPlatformReconciler(newFakeVCluster())
+	r.IAM, r.IAMCfg = iamFake, newScopingReconciler(iamFake).IAMCfg
+	pass := func(when string, want []interface{}, reason string) {
+		t.Helper()
+		var err error
+		for range 6 {
+			if _, err = r.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: p.Name, Namespace: p.Namespace}}); err != nil {
+				break
+			}
+		}
+		if !errors.Is(err, throttled) {
+			t.Fatalf("%s: the pass returned %v, want it failed by the IAM step", when, err)
+		}
+		checkClusterScopedKinds(ctx, t, when, p, want, reason, "")
+	}
+
+	argoCDImpersonation(ctx, t, "true")
+	pass("with impersonation on, on a Platform no pass has ever completed", everyClusterScopedKind, "Admitted")
+	argoCDImpersonation(ctx, t, "false")
+	pass("with impersonation off", nil, "SyncImpersonationOff")
+	argoCDImpersonation(ctx, t, "true")
+	pass("with impersonation on again", everyClusterScopedKind, "Admitted")
+}
+
+// TestVClusterTierProject_APassThatCannotReadTheSwitchFails: an operator the API
+// server refuses argocd-cm cannot tell whether impersonation is still on. Its pass
+// fails, rather than passing over the project and reporting the Platform Ready.
+func TestVClusterTierProject_APassThatCannotReadTheSwitchFails(t *testing.T) {
+	ctx := context.Background()
+	ensureNs(ctx, t)
+	for _, role := range tenantSyncRoles(t) {
+		if err := k8sClient.Create(ctx, role.DeepCopy()); err != nil && !apierrors.IsAlreadyExists(err) {
+			t.Fatalf("install ClusterRole %s: %v", role.Name, err)
+		}
+	}
+	p := vclusterAuthorizationPlatform(ctx, t, "vcunread")
+	withoutSwitch := slices.DeleteFunc(generatedOperatorRules(t), func(rule rbacv1.PolicyRule) bool {
+		return slices.Contains(rule.Resources, "configmaps")
+	})
+	r := newVClusterPlatformReconciler(newFakeVCluster())
+	r.Client = actingAs(t, boundServiceAccount(ctx, t, uniqueName(t, "vcunreadop"), withoutSwitch))
+	var err error
+	for range 6 {
+		if _, err = r.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: p.Name, Namespace: p.Namespace}}); err != nil {
+			break
+		}
+	}
+	if !apierrors.IsForbidden(err) || !strings.Contains(err.Error(), "sync impersonation") {
+		t.Errorf("a pass refused argocd-cm returned %v, want the refused read of the impersonation switch", err)
+	}
+	var stored platformv1alpha1.Platform
+	if err := k8sClient.Get(ctx, types.NamespacedName{Name: p.Name, Namespace: p.Namespace}, &stored); err != nil {
+		t.Fatalf("get the Platform: %v", err)
+	}
+	if stored.Status.Phase == phaseReady {
+		t.Errorf("the Platform is %s after a pass that could not read the switch", stored.Status.Phase)
+	}
 }
 
 // TestSyncIdentity_VClusterTierUnderTheAPIServersAuthorization: on the vcluster

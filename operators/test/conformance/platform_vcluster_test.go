@@ -16,6 +16,7 @@ import (
 	networkingv1 "k8s.io/api/networking/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -88,7 +89,7 @@ func newVClusterPlatformReconciler(vc client.Client) *controller.PlatformReconci
 		VCluster:    &fakeVClusterFactory{vc: vc},
 		VClusterCfg: controller.VClusterConfig{
 			ChartRepoURL: "https://charts.loft.sh",
-			ChartVersion: "0.35.2",
+			ChartVersion: "0.36.1",
 		},
 	}
 }
@@ -390,8 +391,11 @@ func TestPlatformReconciler_VClusterTier_RequeuesUntilSyncedNoDowngrade(t *testi
 	if got.Status.Phase == phaseReady {
 		t.Errorf("vcluster-tier Platform must not be Ready before the SA syncs; got phase %q", got.Status.Phase)
 	}
-	if hasConditionTrue(got.Status.Conditions, "VClusterReady") {
-		t.Error("VClusterReady must not be True before the vcluster is fully up")
+	if c := apimeta.FindStatusCondition(got.Status.Conditions, "VClusterReady"); c == nil || c.Status != metav1.ConditionFalse || c.Reason != "Provisioning" {
+		t.Errorf("the VClusterReady condition before the vcluster is fully up is %+v, want False for Provisioning", c)
+	}
+	if c := apimeta.FindStatusCondition(got.Status.Conditions, "ClusterScopedKindsAdmitted"); c == nil || c.Status != metav1.ConditionFalse {
+		t.Errorf("the ClusterScopedKindsAdmitted condition before the vcluster is fully up is %+v, want False, since Argo CD's impersonation is off", c)
 	}
 	// No silent downgrade: the host tenant-runtime SA must not be created.
 	var hostSA corev1.ServiceAccount

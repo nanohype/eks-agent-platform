@@ -880,7 +880,9 @@ func (r *PlatformReconciler) reconcileVClusterTier(ctx context.Context, p *platf
 
 // cleanupVClusterResources tears down a vcluster-tier Platform in the reverse of
 // provisioning, finalizer-gated (ADR 0008 teardown order):
-//  1. delete tenant app Applications targeting the vcluster,
+//  1. have the Platform's project admit no cluster-scoped kind
+//     (closeTenantClusterScopedKinds), then delete tenant app Applications
+//     targeting the vcluster,
 //  2. delete the ArgoCD cluster-Secret registration,
 //  3. ready the vcluster Application's uninstall (prepareVClusterUninstall): its
 //     project and identity written again, and on an Application an earlier
@@ -907,6 +909,9 @@ func (r *PlatformReconciler) reconcileVClusterTier(ctx context.Context, p *platf
 func (r *PlatformReconciler) cleanupVClusterResources(ctx context.Context, p *platformv1alpha1.Platform, cfg IAMConfig) error {
 	if r.VCluster != nil {
 		r.VCluster.Invalidate(p)
+	}
+	if err := r.closeTenantClusterScopedKinds(ctx, p); err != nil {
+		return err
 	}
 	if err := r.deleteTenantAppApplications(ctx, p); err != nil {
 		return err

@@ -547,8 +547,9 @@ func (r *PlatformReconciler) ensureAppProject(ctx context.Context, p *platformv1
 		// needs.
 		destinations, accounts := r.tenantDestinations(p)
 		// A cluster-scoped kind only where it lands inside the tenant's own
-		// vcluster: every one on the vcluster tier while Argo CD's sync
-		// impersonation is on, and none on the namespace tier.
+		// vcluster: every one on the vcluster tier, while Argo CD's sync
+		// impersonation is on and every Application in the project names that
+		// vcluster, and none on the namespace tier.
 		clusterResourceWhitelist, err := r.tenantClusterScopedKinds(ctx, p, destinations)
 		if err != nil {
 			return err

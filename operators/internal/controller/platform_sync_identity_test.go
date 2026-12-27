@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"reflect"
 	"regexp"
+	"slices"
 	"strings"
 	"testing"
 
@@ -56,7 +57,7 @@ func syncIdentityScheme(t *testing.T) *runtime.Scheme {
 
 func syncIdentityPlatform(isolation string) *platformv1alpha1.Platform {
 	return &platformv1alpha1.Platform{
-		ObjectMeta: metav1.ObjectMeta{Name: ctrlTestPlatform, Namespace: "tenants-acme"},
+		ObjectMeta: metav1.ObjectMeta{Name: ctrlTestPlatform, Namespace: "tenants-acme", Generation: 4},
 		Spec:       platformv1alpha1.PlatformSpec{Tenant: ctrlTestPlatform, Isolation: isolation},
 	}
 }
@@ -91,7 +92,8 @@ func projectClusterScopedKinds(t *testing.T, cl client.Client, p *platformv1alph
 }
 
 // checkAdmittedCondition holds the Platform's ClusterScopedKindsAdmitted
-// condition to status and reason, and its message to every one of mentions.
+// condition to status and reason, at the Platform's generation, and its message
+// to every one of mentions.
 func checkAdmittedCondition(t *testing.T, p *platformv1alpha1.Platform, status metav1.ConditionStatus, reason string, mentions ...string) {
 	t.Helper()
 	cond := apimeta.FindStatusCondition(p.Status.Conditions, conditionClusterScopedKindsAdmitted)
@@ -100,6 +102,9 @@ func checkAdmittedCondition(t *testing.T, p *platformv1alpha1.Platform, status m
 	}
 	if cond.Status != status || cond.Reason != reason {
 		t.Errorf("the %s condition is %s (%s), want %s (%s)", conditionClusterScopedKindsAdmitted, cond.Status, cond.Reason, status, reason)
+	}
+	if cond.ObservedGeneration != p.Generation {
+		t.Errorf("the %s condition was observed at generation %d, want the Platform's, %d", conditionClusterScopedKindsAdmitted, cond.ObservedGeneration, p.Generation)
 	}
 	for _, m := range mentions {
 		if !strings.Contains(cond.Message, m) {
@@ -604,9 +609,61 @@ func TestTenantProjectWithholdsClusterScopedKindsFromAnApplicationElsewhere(t *t
 	}
 }
 
+// TestTenantProjectCountsApplicationsOnEveryPage: the operator reads argocd's
+// Applications a page at a time, so a pass holds no more of them than a page
+// however many there are. It counts the ones that name another cluster on every
+// page, and the condition names the first.
+func TestTenantProjectCountsApplicationsOnEveryPage(t *testing.T) {
+	p := syncIdentityPlatform(isolationVCluster)
+	app := func(name, server string) unstructured.Unstructured {
+		return *argoCDApplication(argoCDNamespace, name, p.Name, map[string]interface{}{"server": server, "namespace": "x"})
+	}
+	own := vclusterInClusterServer(p)
+	type page struct {
+		apps []unstructured.Unstructured
+		next string
+	}
+	pages := map[string]page{
+		"":  {[]unstructured.Unstructured{app("in-place", own), app("stray", hostClusterServer)}, "2"},
+		"2": {[]unstructured.Unstructured{app("in-place-too", own)}, "3"},
+		"3": {[]unstructured.Unstructured{app("last-stray", hostClusterServer)}, ""},
+	}
+	var asked []string
+	s := syncIdentityScheme(t)
+	cl := fake.NewClientBuilder().WithScheme(s).WithObjects(argoCDSettings("true")).WithInterceptorFuncs(interceptor.Funcs{
+		List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+			apps, ok := list.(*unstructured.UnstructuredList)
+			if !ok || apps.GroupVersionKind() != argoApplicationListGVK {
+				return c.List(ctx, list, opts...)
+			}
+			var o client.ListOptions
+			o.ApplyOptions(opts)
+			if o.Namespace != argoCDNamespace || o.Limit != applicationsPerPage {
+				t.Errorf("listed the Applications of namespace %q, %d to a page, want %q and %d", o.Namespace, o.Limit, argoCDNamespace, applicationsPerPage)
+			}
+			asked = append(asked, o.Continue)
+			apps.Items = pages[o.Continue].apps
+			apps.SetContinue(pages[o.Continue].next)
+			return nil
+		},
+	}).Build()
+	r := &PlatformReconciler{Client: cl, Scheme: s, VClusterCfg: testVClusterCfg}
+	if err := r.ensureAppProject(context.Background(), p); err != nil {
+		t.Fatalf("ensureAppProject: %v", err)
+	}
+	if want := []string{"", "2", "3"}; !slices.Equal(asked, want) {
+		t.Errorf("asked for the pages %q, want each once, %q", asked, want)
+	}
+	if got := projectClusterScopedKinds(t, cl, p); len(got) != 0 {
+		t.Errorf("the project admits cluster-scoped kinds %v with an Application elsewhere on the first page and the last, want none", got)
+	}
+	checkAdmittedCondition(t, p, metav1.ConditionFalse, "ApplicationElsewhere", "2 do not, stray the first")
+}
+
 // TestTenantProjectIsNotOpenedUnread: a pass that cannot read the impersonation
-// switch, or the project's Applications, fails and leaves the project as it was,
-// rather than opening the list on what it did not see.
+// switch, the project's Applications or the SLOPolicies whose holds it renders
+// fails and leaves the project as it was, rather than opening the list, or lifting
+// a hold, on what it did not see.
 func TestTenantProjectIsNotOpenedUnread(t *testing.T) {
 	ctx := context.Background()
 	refused := errors.New("the API server refused the read")
@@ -619,6 +676,12 @@ func TestTenantProjectIsNotOpenedUnread(t *testing.T) {
 		}},
 		"the Applications": {List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
 			if list.GetObjectKind().GroupVersionKind() == argoApplicationListGVK {
+				return refused
+			}
+			return c.List(ctx, list, opts...)
+		}},
+		"the SLOPolicies": {List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+			if _, ok := list.(*governancev1alpha1.SLOPolicyList); ok {
 				return refused
 			}
 			return c.List(ctx, list, opts...)

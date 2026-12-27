@@ -724,6 +724,185 @@ func TestVClusterTeardownReadiesAnEarlierApplication(t *testing.T) {
 	}
 }
 
+// TestVClusterTeardownClosesTheTenantProjectFirst: a deleted Platform's project
+// admits no cluster-scoped kind from its first teardown pass on, before a tenant
+// Application is deleted and runs its hooks, whatever Argo CD's impersonation
+// switch says and however long the teardown is held. The rest of the project
+// stays, and the Platform's stored condition says why its list is empty.
+func TestVClusterTeardownClosesTheTenantProjectFirst(t *testing.T) {
+	ctx := context.Background()
+	s := vclusterProjectScheme(t)
+	projectKey := client.ObjectKey{Namespace: argoCDNamespace, Name: ctrlTestPlatform}
+	read := func(t *testing.T, cl client.Client) *unstructured.Unstructured {
+		t.Helper()
+		ap := &unstructured.Unstructured{}
+		ap.SetGroupVersionKind(appProjectGVK)
+		if err := cl.Get(ctx, projectKey, ap); err != nil {
+			t.Fatalf("get the Platform's project: %v", err)
+		}
+		return ap
+	}
+	isProject := func(obj client.Object) bool {
+		u, ok := obj.(*unstructured.Unstructured)
+		return ok && u.GroupVersionKind() == appProjectGVK && u.GetName() == projectKey.Name
+	}
+	// open is a cluster where the Platform's project admits every kind, holding a
+	// tenant Application and the vcluster's own, whose finalizer holds the teardown.
+	open := func(t *testing.T, funcs interceptor.Funcs) (*PlatformReconciler, *platformv1alpha1.Platform) {
+		t.Helper()
+		p := syncIdentityPlatform(isolationVCluster)
+		tenantApp := argoCDApplication(argoCDNamespace, "tenant-app", p.Name, map[string]interface{}{"server": vclusterInClusterServer(p), "namespace": "x"})
+		tenantApp.SetLabels(map[string]string{LabelPlatform: p.Name})
+		cl := fake.NewClientBuilder().WithScheme(s).WithStatusSubresource(p).WithObjects(p, argoCDSettings("true"), tenantApp).Build()
+		r := &PlatformReconciler{Client: cl, Scheme: s, VClusterCfg: testVClusterCfg}
+		if err := r.ensureAppProject(ctx, p); err != nil {
+			t.Fatalf("ensureAppProject: %v", err)
+		}
+		if err := r.ensureVClusterApplication(ctx, p, r.VClusterCfg); err != nil {
+			t.Fatalf("ensureVClusterApplication: %v", err)
+		}
+		if got := projectClusterScopedKinds(t, cl, p); !reflect.DeepEqual(got, everyClusterScopedKind()) {
+			t.Fatalf("the project admits cluster-scoped kinds %v before the teardown, want every kind", got)
+		}
+		r.Client = interceptor.NewClient(cl, funcs)
+		return r, p
+	}
+
+	t.Run("before a tenant Application is deleted", func(t *testing.T) {
+		var admitted []interface{}
+		deleted, statusWrites := false, 0
+		r, p := open(t, interceptor.Funcs{
+			Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+				if obj.GetName() == "tenant-app" {
+					deleted = true
+					admitted, _, _ = unstructured.NestedSlice(read(t, c).Object, "spec", "clusterResourceWhitelist")
+				}
+				return c.Delete(ctx, obj, opts...)
+			},
+			SubResourceUpdate: func(ctx context.Context, c client.Client, sub string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+				statusWrites++
+				return c.SubResource(sub).Update(ctx, obj, opts...)
+			},
+		})
+		before := read(t, r.Client)
+		for range 3 {
+			if err := r.cleanupVClusterResources(ctx, p, IAMConfig{}); err == nil || !strings.Contains(err.Error(), "Argo CD is still uninstalling") {
+				t.Fatalf("cleanupVClusterResources: %v, want it held on Argo CD", err)
+			}
+		}
+		if !deleted || len(admitted) != 0 {
+			t.Errorf("the tenant Application was deleted %v, with its project admitting cluster-scoped kinds %v; want it deleted under a project admitting none", deleted, admitted)
+		}
+		after := read(t, r.Client)
+		if kinds, found, err := unstructured.NestedSlice(after.Object, "spec", "clusterResourceWhitelist"); err != nil || !found || len(kinds) != 0 {
+			t.Errorf("the project's clusterResourceWhitelist during the teardown is %v (found %v, %v), want an empty list", kinds, found, err)
+		}
+		unstructured.RemoveNestedField(before.Object, "spec", "clusterResourceWhitelist")
+		unstructured.RemoveNestedField(after.Object, "spec", "clusterResourceWhitelist")
+		if !reflect.DeepEqual(before.Object["spec"], after.Object["spec"]) {
+			t.Errorf("closing the list left the project's spec %v, want the rest as it was, %v", after.Object["spec"], before.Object["spec"])
+		}
+		stored := &platformv1alpha1.Platform{}
+		if err := r.Get(ctx, client.ObjectKeyFromObject(p), stored); err != nil {
+			t.Fatalf("get the Platform: %v", err)
+		}
+		checkAdmittedCondition(t, stored, metav1.ConditionFalse, "PlatformDeleted", "being deleted")
+		if statusWrites != 1 {
+			t.Errorf("three teardown passes wrote the Platform's status %d times, want once, when the condition changed", statusWrites)
+		}
+	})
+
+	t.Run("not a project another writer holds", func(t *testing.T) {
+		r, p := open(t, interceptor.Funcs{})
+		ap := read(t, r.Client)
+		ap.SetLabels(map[string]string{LabelPlatform: "another"})
+		if err := r.Update(ctx, ap); err != nil {
+			t.Fatalf("hand the project to another writer: %v", err)
+		}
+		if err := r.closeTenantClusterScopedKinds(ctx, p); err != nil {
+			t.Fatalf("closeTenantClusterScopedKinds: %v", err)
+		}
+		if got := projectClusterScopedKinds(t, r.Client, p); !reflect.DeepEqual(got, everyClusterScopedKind()) {
+			t.Errorf("another writer's project was changed to admit %v", got)
+		}
+		checkAdmittedCondition(t, p, metav1.ConditionTrue, "Admitted")
+	})
+
+	t.Run("not a project rewritten since it was read", func(t *testing.T) {
+		r, p := open(t, interceptor.Funcs{
+			Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+				ap := read(t, c)
+				ap.SetLabels(map[string]string{LabelPlatform: "another"})
+				if err := c.Update(ctx, ap); err != nil {
+					t.Fatalf("rewrite the project: %v", err)
+				}
+				return c.Patch(ctx, obj, patch, opts...)
+			},
+		})
+		if err := r.closeTenantClusterScopedKinds(ctx, p); !apierrors.IsConflict(err) {
+			t.Errorf("closeTenantClusterScopedKinds over a rewritten project: %v, want a conflict", err)
+		}
+		if got := projectClusterScopedKinds(t, r.Client, p); !reflect.DeepEqual(got, everyClusterScopedKind()) {
+			t.Errorf("the rewritten project was changed to admit %v", got)
+		}
+	})
+
+	notFound := apierrors.NewNotFound(schema.GroupResource{Group: "argoproj.io", Resource: "appprojects"}, projectKey.Name)
+	for name, funcs := range map[string]interceptor.Funcs{
+		"gone": {Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if key == projectKey {
+				return notFound
+			}
+			return c.Get(ctx, key, obj, opts...)
+		}},
+		"gone since it was read": {Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+			if isProject(obj) {
+				return notFound
+			}
+			return c.Patch(ctx, obj, patch, opts...)
+		}},
+		"of a kind the cluster does not serve": noArgoCD,
+	} {
+		t.Run("a project "+name+" holds nothing up", func(t *testing.T) {
+			r, p := open(t, funcs)
+			if err := r.closeTenantClusterScopedKinds(ctx, p); err != nil {
+				t.Errorf("closeTenantClusterScopedKinds: %v, want nil", err)
+			}
+		})
+	}
+
+	refused := errors.New("the API server refused it")
+	for name, funcs := range map[string]interceptor.Funcs{
+		"read": {Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if key == projectKey {
+				return refused
+			}
+			return c.Get(ctx, key, obj, opts...)
+		}},
+		"write": {Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+			if isProject(obj) {
+				return refused
+			}
+			return c.Patch(ctx, obj, patch, opts...)
+		}},
+		"status write": {SubResourceUpdate: func(context.Context, client.Client, string, client.Object, ...client.SubResourceUpdateOption) error {
+			return refused
+		}},
+	} {
+		t.Run("a refused "+name+" holds the teardown before any delete", func(t *testing.T) {
+			r, p := open(t, funcs)
+			if err := r.cleanupVClusterResources(ctx, p, IAMConfig{}); !errors.Is(err, refused) {
+				t.Errorf("cleanupVClusterResources: %v, want the refusal", err)
+			}
+			app := &unstructured.Unstructured{}
+			app.SetGroupVersionKind(argoApplicationGVK)
+			if err := r.Get(ctx, client.ObjectKey{Namespace: argoCDNamespace, Name: "tenant-app"}, app); err != nil {
+				t.Errorf("the tenant Application after a refused %s: %v, want it still there", name, err)
+			}
+		})
+	}
+}
+
 // TestDeleteVClusterProject: the teardown removes the vcluster Application's
 // project, and tolerates its absence and Argo CD's.
 func TestDeleteVClusterProject(t *testing.T) {

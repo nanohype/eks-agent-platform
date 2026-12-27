@@ -34,8 +34,9 @@ func TestSetupWithManager_RegistersEveryReconciler(t *testing.T) {
 	}
 
 	eval := &controller.EvalReconciler{Client: mgr.GetClient(), Scheme: scheme, Concurrency: 1}
+	platform := &controller.PlatformReconciler{Client: mgr.GetClient(), Scheme: scheme, Concurrency: 1}
 	setups := map[string]func(ctrl.Manager) error{
-		"platform":     (&controller.PlatformReconciler{Client: mgr.GetClient(), Scheme: scheme, Concurrency: 1}).SetupWithManager,
+		"platform":     platform.SetupWithManager,
 		"tenant":       (&controller.TenantReconciler{Client: mgr.GetClient(), Scheme: scheme, Concurrency: 1}).SetupWithManager,
 		"agentfleet":   (&controller.AgentFleetReconciler{Client: mgr.GetClient(), Scheme: scheme, Concurrency: 1}).SetupWithManager,
 		"agentsandbox": (&controller.AgentSandboxReconciler{Client: mgr.GetClient(), Scheme: scheme, Concurrency: 1}).SetupWithManager,
@@ -55,5 +56,10 @@ func TestSetupWithManager_RegistersEveryReconciler(t *testing.T) {
 	// manager's uncached reader.
 	if eval.APIReader != mgr.GetAPIReader() {
 		t.Errorf("EvalReconciler.APIReader = %v after SetupWithManager, want the manager's API reader", eval.APIReader)
+	}
+	// The Platform reconciler reads Argo CD's impersonation switch and its own sync
+	// bindings past the cache, which could still hold what they said before.
+	if platform.APIReader != mgr.GetAPIReader() {
+		t.Errorf("PlatformReconciler.APIReader = %v after SetupWithManager, want the manager's API reader", platform.APIReader)
 	}
 }

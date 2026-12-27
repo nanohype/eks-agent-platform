@@ -10,6 +10,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -278,6 +279,7 @@ func (r *PlatformReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 		{"ensureTenantSyncIdentity", r.ensureTenantSyncIdentity},
 		{"ensureAppProject", r.ensureAppProject},
 	}
+	stored := slices.Clone(platform.Status.Conditions)
 	for _, s := range steps {
 		if err := s.fn(ctx, platform); err != nil {
 			// AppProject CRD may not be installed on every cluster; tolerate.
@@ -288,6 +290,12 @@ func (r *PlatformReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 			logger.Error(err, "reconcile step failed", "step", s.name)
 			return ctrl.Result{}, err
 		}
+	}
+	// What the project admits goes on status here. A later step that fails ends the
+	// pass before its status write, and the ClusterScopedKindsAdmitted condition
+	// would go on describing the project as an earlier pass left it.
+	if err := r.storeConditions(ctx, platform, stored); err != nil {
+		return ctrl.Result{}, err
 	}
 
 	// vcluster isolation tier: layer the per-Platform virtual cluster on top of
@@ -662,6 +670,18 @@ func upsertCondition(conditions *[]metav1.Condition, cond metav1.Condition) {
 		}
 	}
 	*conditions = append(*conditions, cond)
+}
+
+// storeConditions writes the Platform's status when its conditions differ from
+// stored, those it carried before the caller set any.
+func (r *PlatformReconciler) storeConditions(ctx context.Context, p *platformv1alpha1.Platform, stored []metav1.Condition) error {
+	if slices.Equal(p.Status.Conditions, stored) {
+		return nil
+	}
+	if err := r.Status().Update(ctx, p); err != nil {
+		return fmt.Errorf("store the Platform's conditions: %w", err)
+	}
+	return nil
 }
 
 // SetupWithManager registers the reconciler with the controller manager.
