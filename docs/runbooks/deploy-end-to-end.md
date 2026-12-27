@@ -236,7 +236,8 @@ The order:
    about a minute later, the operator has the Platform's project admit every
    cluster-scoped kind, which then lands in the tenant's own vcluster alone
    ([threat model](../adr/0003-threat-model.md#tenant-attacks-operator)). Each
-   vcluster-tier Platform says whether its project does, and if not, why:
+   vcluster-tier Platform says whether its project does, as of its last pass, and if
+   not, why:
 
    ```bash
    kubectl --context <cluster> get platforms.platform.nanohype.dev -A -o json \
@@ -271,11 +272,44 @@ The order:
    - Cilium or External Secrets kind written directly through the API, which the
      Platform's AppProject already refuses its Applications.
 
-To back out the switch, set it to `"false"`, and Argo CD syncs with its controller's
-rights again. Until the operator's next pass over each vcluster-tier Platform empties
-its project's list, a tenant Application changed to name the host could still write a
-cluster-scoped kind there, with those rights. So change no Application's destination
-until the command in step 4 shows `False` for every Platform.
+To back out the switch:
+
+1. Change no Application's destination from here until step 4 prints nothing. With the
+   switch off Argo CD syncs with its controller's rights again, so while a tenant's
+   project still admits cluster-scoped kinds, an Application in it that names the host
+   can write any of them there.
+2. Wait until this prints nothing. It lists each Application that names another cluster
+   from a project still admitting those kinds. The operator empties such a project's
+   list at its next pass:
+
+   ```bash
+   kubectl --context <cluster> -n argocd get applications.argoproj.io,appprojects.argoproj.io -o json \
+     | jq -r '([.items[] | select(.kind == "AppProject" and .metadata.labels["agents.nanohype.dev/platform"]
+           and ((.spec.clusterResourceWhitelist // []) | length > 0))
+         | {key: .metadata.name, value: .spec.destinations[0].server}] | from_entries) as $open
+       | .items[] | select(.kind == "Application") | $open[.spec.project // ""] as $own | .spec.destination as $to
+       | select($own and (if ($to.server // "") == "" then $to.name != ($own | split(".")[1])
+           else ($to.server | rtrimstr("/")) != $own end)) | .metadata.name'
+   ```
+3. Set the switch to `"false"` and apply it.
+4. Wait until this prints nothing. It lists each Platform's project still admitting
+   cluster-scoped kinds, and reads the projects themselves, since a Platform's condition
+   is as old as its last pass:
+
+   ```bash
+   kubectl --context <cluster> -n argocd get appprojects.argoproj.io -o json \
+     | jq -r '.items[] | select(.metadata.labels["agents.nanohype.dev/platform"]
+         and ((.spec.clusterResourceWhitelist // []) | length > 0)) | .metadata.name'
+   ```
+
+A pass comes about a minute after a Platform's last one. One whose passes fail is
+retried on a backoff that grows to about 17 minutes, and a tenant can fail them from
+inside its vcluster. An operator run with `--disable-aws` makes no pass of its own after
+the switch. A restarted operator passes over every Platform straight away.
+
+While a project's list is empty, a tenant Application that ships a cluster-scoped kind
+fails every sync, its other objects included, and deleting the Application leaves those
+objects in the vcluster.
 
 ### B3. Deploy tenants through the portal
 

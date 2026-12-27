@@ -62,10 +62,10 @@ cluster on top of the unchanged host-side Platform provisioning:
 
 1. **Install** — the operator **declares** the vcluster as an ArgoCD `Application`
    (a rendered `unstructured` object, the same mechanism it already uses for the
-   `AppProject`) whose source is the upstream `vcluster` Helm chart pinned to a
-   resolved `0.35.x`, destination `tenants-<platform>`, scoped to the Platform's
-   `AppProject`. ArgoCD performs the Helm render+install. The operator never shells
-   out to Helm and never renders the vcluster's own manifests.
+   `AppProject`) whose source is the upstream `vcluster` Helm chart pinned to the
+   operator chart's `vcluster.chart.version`, destination `tenants-<platform>`, in an
+   `AppProject` of its own. ArgoCD performs the Helm render+install. The operator never
+   shells out to Helm and never renders the vcluster's own manifests.
 2. **Drive workloads** — the workload reconcilers (AgentFleet, AgentSandbox,
    ModelGateway, EvalSuite) resolve a **target client** at the top of
    reconcile: the host client for the `namespace` tier, a cached client built from
@@ -399,10 +399,12 @@ kind, so a tenant's chart can ship the Namespaces, ClusterRoles and
 CustomResourceDefinitions it needs inside its own vcluster. Argo CD holds such a kind
 to the project's list alone, not to the Application's destination. So for every cluster
 but the vcluster the project names an identity that holds no grant, `argocd-no-access`,
-and the operator empties the list while impersonation is off, or while an Application in
-the project names another cluster. The Platform's `ClusterScopedKindsAdmitted` condition
-says which. The [threat model](./0003-threat-model.md#tenant-attacks-operator) has the
-routes to the host this closes, and the one it leaves.
+and the operator empties the list while impersonation is off, while an Application in
+the project names another cluster, and once the Platform is being deleted. The Platform's
+`ClusterScopedKindsAdmitted` condition says which. While the list is empty, Argo CD
+refuses the whole sync of an Application that ships a cluster-scoped kind. The
+[threat model](./0003-threat-model.md#tenant-attacks-operator) has the routes to the host
+this closes, and the one it leaves.
 
 Note the deliberate split, which mirrors the host tier exactly:
 
@@ -509,7 +511,7 @@ recovery and is authored with the implementation.
 ### Upgrade path
 
 The vcluster version is a single knob: the pinned `spec.source.targetRevision` on the
-operator-rendered Application, surfaced as a `vcluster.chartVersion` value on the
+operator-rendered Application, surfaced as the `vcluster.chart.version` value on the
 operator chart and rolled per-env like every other pinned chart version. Control-plane
 upgrades are in-place (StatefulSet rolling update). Renovate proposes bumps; a human
 reviews majors — the same chart-pin discipline ADR 0003's supply-chain section already
@@ -527,8 +529,10 @@ The existing discipline — add the finalizer **before** any provisioning
 (`platform_controller.go:100-133`) — extends to cover the vcluster. On
 `DeletionTimestamp`, before the finalizer drops, the operator must, in order:
 
-1. Stop reconciling workload CRDs into the vcluster and delete the tenant app
-   Applications targeting it.
+1. Stop reconciling workload CRDs into the vcluster, have the Platform's project admit no
+   cluster-scoped kind, and delete the tenant app Applications targeting the vcluster.
+   The project comes first because it outlives the vcluster, and a tenant can hold the
+   steps below with a pod that will not stop.
 2. Delete the ArgoCD **cluster Secret** that registered the vcluster destination.
 3. Delete the vcluster **Application**. It carries Argo CD's resources finalizer
    (`resources-finalizer.argocd.argoproj.io`), so Argo CD uninstalls the Helm release
