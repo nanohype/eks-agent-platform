@@ -359,6 +359,8 @@ func (r *PlatformReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 	// previously written by a prior reconcile rather than clobbering.
 	if susp.RoleARN != "" {
 		platform.Status.IamRoleArn = susp.RoleARN
+		// The configured boundary, not the role's own, which would match itself.
+		platform.Status.PermissionsBoundaryArn = r.IAMCfg.TenantPermissionsBoundaryARN
 	}
 	// Same rule for the Pod Identity binding: nil means this pass reconciled no
 	// association (no EKS client, or the suspended short-circuit returned before
