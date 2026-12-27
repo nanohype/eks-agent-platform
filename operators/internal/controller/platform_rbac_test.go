@@ -19,10 +19,13 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+
+	platformv1alpha1 "github.com/nanohype/eks-agent-platform/operators/api/platform/v1alpha1"
 )
 
 func rbacTestClient(t *testing.T) client.Client {
@@ -140,38 +143,43 @@ func (emptyCache) Get(_ context.Context, key client.ObjectKey, _ client.Object, 
 
 // TestWithdrawOperatorImpersonateRBAC: the grant keeps whoever is both on it and
 // declared, and no one else: not a person the edit adds, not one whom only a rule
-// somebody else wrote names. When that is no one, the grant goes, since a rule that
-// names no one covers everyone.
+// somebody else wrote names. When that is no one, the role is left without a rule,
+// since a rule that names no one covers everyone. Without attribution the grant goes.
 func TestWithdrawOperatorImpersonateRBAC(t *testing.T) {
 	const alice, bob, carol = "alice@acme.com", "bob@acme.com", "carol@acme.com"
 	impersonate := func(resource string, names ...string) rbacv1.PolicyRule {
 		return rbacv1.PolicyRule{APIGroups: []string{""}, Resources: []string{resource}, Verbs: []string{"impersonate"}, ResourceNames: names}
 	}
 	for name, tc := range map[string]struct {
-		held     []rbacv1.PolicyRule
-		declared []string
-		want     []rbacv1.PolicyRule
-		writes   int
+		held []rbacv1.PolicyRule
+		// aggregates says that somebody else had the role gather its rules from others.
+		aggregates bool
+		declared   []string
+		want       []rbacv1.PolicyRule
+		writes     int
 	}{
-		"nothing changed":                          {[]rbacv1.PolicyRule{impersonate("users", alice, bob)}, []string{bob, alice}, []rbacv1.PolicyRule{impersonate("users", alice, bob)}, 0},
-		"one taken off":                            {[]rbacv1.PolicyRule{impersonate("users", alice, bob)}, []string{alice}, []rbacv1.PolicyRule{impersonate("users", alice)}, 1},
-		"one added":                                {[]rbacv1.PolicyRule{impersonate("users", alice)}, []string{alice, carol}, []rbacv1.PolicyRule{impersonate("users", alice)}, 0},
-		"one replaced":                             {[]rbacv1.PolicyRule{impersonate("users", alice, bob)}, []string{alice, carol}, []rbacv1.PolicyRule{impersonate("users", alice)}, 1},
-		"everyone replaced":                        {[]rbacv1.PolicyRule{impersonate("users", bob)}, []string{carol}, nil, 2},
-		"attribution removed":                      {[]rbacv1.PolicyRule{impersonate("users", alice)}, nil, nil, 2},
-		"a rule somebody else added":               {[]rbacv1.PolicyRule{impersonate("users", alice), impersonate("groups", "on-call")}, []string{alice}, []rbacv1.PolicyRule{impersonate("users", alice)}, 1},
-		"names that only resemble the declared":    {[]rbacv1.PolicyRule{impersonate("users", alice+".au", bob, "Carol@acme.com")}, []string{alice, bob + ".au", carol}, nil, 2},
-		"declared people in two rules":             {[]rbacv1.PolicyRule{impersonate("users", alice), impersonate("users", bob)}, []string{alice, bob}, []rbacv1.PolicyRule{impersonate("users", alice, bob)}, 1},
-		"a rule that names no one":                 {[]rbacv1.PolicyRule{impersonate("users")}, []string{alice}, nil, 2},
-		"no grant, attribution declared":           {nil, []string{alice}, nil, 0},
-		"no grant, attribution was never declared": {nil, nil, nil, 0},
+		"nothing changed":                          {held: []rbacv1.PolicyRule{impersonate("users", alice, bob)}, declared: []string{bob, alice}, want: []rbacv1.PolicyRule{impersonate("users", alice, bob)}},
+		"one taken off":                            {held: []rbacv1.PolicyRule{impersonate("users", alice, bob)}, declared: []string{alice}, want: []rbacv1.PolicyRule{impersonate("users", alice)}, writes: 1},
+		"one added":                                {held: []rbacv1.PolicyRule{impersonate("users", alice)}, declared: []string{alice, carol}, want: []rbacv1.PolicyRule{impersonate("users", alice)}},
+		"one replaced":                             {held: []rbacv1.PolicyRule{impersonate("users", alice, bob)}, declared: []string{alice, carol}, want: []rbacv1.PolicyRule{impersonate("users", alice)}, writes: 1},
+		"everyone replaced":                        {held: []rbacv1.PolicyRule{impersonate("users", bob)}, declared: []string{carol}, writes: 1},
+		"everyone replaced before":                 {held: []rbacv1.PolicyRule{}, declared: []string{carol}},
+		"attribution removed":                      {held: []rbacv1.PolicyRule{impersonate("users", alice)}, writes: 2},
+		"a rule somebody else added":               {held: []rbacv1.PolicyRule{impersonate("users", alice), impersonate("groups", "on-call")}, declared: []string{alice}, want: []rbacv1.PolicyRule{impersonate("users", alice)}, writes: 1},
+		"names that only resemble the declared":    {held: []rbacv1.PolicyRule{impersonate("users", alice+".au", bob, "Carol@acme.com")}, declared: []string{alice, bob + ".au", carol}, writes: 1},
+		"declared people in two rules":             {held: []rbacv1.PolicyRule{impersonate("users", alice), impersonate("users", bob)}, declared: []string{alice, bob}, want: []rbacv1.PolicyRule{impersonate("users", alice, bob)}, writes: 1},
+		"a rule that names no one":                 {held: []rbacv1.PolicyRule{impersonate("users")}, declared: []string{alice}, writes: 1},
+		"rules gathered from other roles":          {held: []rbacv1.PolicyRule{impersonate("users", alice)}, aggregates: true, declared: []string{alice}, want: []rbacv1.PolicyRule{impersonate("users", alice)}, writes: 1},
+		"no grant, attribution declared":           {declared: []string{alice}},
+		"no grant, attribution was never declared": {},
 		"the declared person in other rules alone": {
-			[]rbacv1.PolicyRule{
+			held: []rbacv1.PolicyRule{
 				impersonate("groups", alice),
 				{APIGroups: []string{""}, Resources: []string{"users"}, Verbs: []string{"get"}, ResourceNames: []string{alice}},
 				{APIGroups: []string{"apps"}, Resources: []string{"users"}, Verbs: []string{"impersonate"}, ResourceNames: []string{alice}},
+				{APIGroups: []string{"*"}, Resources: []string{"*"}, Verbs: []string{"*"}, ResourceNames: []string{alice}},
 			},
-			[]string{alice}, nil, 2,
+			declared: []string{alice}, writes: 1,
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -183,10 +191,11 @@ func TestWithdrawOperatorImpersonateRBAC(t *testing.T) {
 			labels := map[string]string{"left": "alone"}
 			var seed []client.Object
 			if tc.held != nil {
-				seed = []client.Object{
-					&rbacv1.ClusterRole{ObjectMeta: metav1.ObjectMeta{Name: key.Name, Labels: labels}, Rules: tc.held},
-					&rbacv1.ClusterRoleBinding{ObjectMeta: metav1.ObjectMeta{Name: key.Name}},
+				role := &rbacv1.ClusterRole{ObjectMeta: metav1.ObjectMeta{Name: key.Name, Labels: labels}, Rules: tc.held}
+				if tc.aggregates {
+					role.AggregationRule = &rbacv1.AggregationRule{ClusterRoleSelectors: []metav1.LabelSelector{{MatchLabels: labels}}}
 				}
+				seed = []client.Object{role, boundImpersonation(p)}
 			}
 			writes := 0
 			live := writeCountingClient(t, &writes, nil, seed...)
@@ -201,7 +210,7 @@ func TestWithdrawOperatorImpersonateRBAC(t *testing.T) {
 			var cr rbacv1.ClusterRole
 			roleErr := live.Get(context.Background(), key, &cr)
 			bindingErr := live.Get(context.Background(), key, &rbacv1.ClusterRoleBinding{})
-			if tc.want == nil {
+			if tc.held == nil || tc.declared == nil {
 				if !apierrors.IsNotFound(roleErr) || !apierrors.IsNotFound(bindingErr) {
 					t.Errorf("the grant is not gone: ClusterRole %v (%+v), ClusterRoleBinding %v", roleErr, cr.Rules, bindingErr)
 				}
@@ -210,8 +219,8 @@ func TestWithdrawOperatorImpersonateRBAC(t *testing.T) {
 			if roleErr != nil || bindingErr != nil {
 				t.Fatalf("the grant is gone: ClusterRole %v, ClusterRoleBinding %v", roleErr, bindingErr)
 			}
-			if !equality.Semantic.DeepEqual(cr.Rules, tc.want) {
-				t.Errorf("rules: got %+v want %+v", cr.Rules, tc.want)
+			if !equality.Semantic.DeepEqual(cr.Rules, tc.want) || cr.AggregationRule != nil {
+				t.Errorf("the role holds %+v and gathers rules from %+v, want %+v and none", cr.Rules, cr.AggregationRule, tc.want)
 			}
 			// Labels carry the Platform's own settings, and one that is not a label
 			// value would have the write refused.
@@ -222,30 +231,189 @@ func TestWithdrawOperatorImpersonateRBAC(t *testing.T) {
 	}
 }
 
-func TestWithdrawOperatorImpersonateRBAC_ReturnsFailures(t *testing.T) {
-	p := attributedPlatform("acme", "reliability", []string{"alice@acme.com"}, nil)
-	held := &rbacv1.ClusterRole{
-		ObjectMeta: metav1.ObjectMeta{Name: impersonateResourceName(p)},
-		Rules:      impersonateRules([]string{"alice@acme.com", "bob@acme.com"}),
+// boundImpersonation is the ClusterRoleBinding of a Platform's grant.
+func boundImpersonation(p *platformv1alpha1.Platform) *rbacv1.ClusterRoleBinding {
+	name := impersonateResourceName(p)
+	return &rbacv1.ClusterRoleBinding{
+		ObjectMeta: metav1.ObjectMeta{Name: name},
+		RoleRef:    rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: name},
+		Subjects:   []rbacv1.Subject{{Kind: "ServiceAccount", Name: "tenant-runtime", Namespace: PlatformNamespace(p)}},
 	}
-	writes := 0
-	for name, cl := range map[string]client.Client{
-		"read impersonate ClusterRole ":   writeCountingClient(t, &writes, apierrors.NewInternalError(errors.New("injected read failure")), held),
-		"narrow impersonate ClusterRole ": rbacFailingClient(t, "ClusterRole", held),
+}
+
+// TestWithdrawOperatorImpersonateRBAC_DeletesABindingSomebodyElseWrote: the binding
+// goes when it binds to another role, whose rules nobody narrows, or binds anyone but
+// tenant-runtime. The role is narrowed all the same.
+func TestWithdrawOperatorImpersonateRBAC_DeletesABindingSomebodyElseWrote(t *testing.T) {
+	const alice, bob = "alice@acme.com", "bob@acme.com"
+	p := attributedPlatform("acme", "reliability", []string{alice}, nil)
+	key := types.NamespacedName{Name: impersonateResourceName(p)}
+	for name, tc := range map[string]struct {
+		change func(*rbacv1.ClusterRoleBinding)
+		stays  bool
+	}{
+		"the operator's own": {change: func(*rbacv1.ClusterRoleBinding) {}, stays: true},
+		"other labels":       {change: func(b *rbacv1.ClusterRoleBinding) { b.Labels = map[string]string{"somebody": "else"} }, stays: true},
+		"another role":       {change: func(b *rbacv1.ClusterRoleBinding) { b.RoleRef.Name = "cluster-admin" }},
+		"another ServiceAccount too": {change: func(b *rbacv1.ClusterRoleBinding) {
+			b.Subjects = append(b.Subjects, rbacv1.Subject{Kind: "ServiceAccount", Name: "default", Namespace: b.Subjects[0].Namespace})
+		}},
+		"tenant-runtime of another namespace": {change: func(b *rbacv1.ClusterRoleBinding) { b.Subjects[0].Namespace = "tenants-other" }},
+		"a group": {change: func(b *rbacv1.ClusterRoleBinding) {
+			b.Subjects[0] = rbacv1.Subject{Kind: "Group", Name: "system:authenticated"}
+		}},
 	} {
 		t.Run(name, func(t *testing.T) {
-			err := (&PlatformReconciler{Client: cl}).withdrawOperatorImpersonateRBAC(context.Background(), p)
-			if err == nil {
-				t.Fatal("a failed call returned nil, so a person still on the grant could be reported withdrawn")
+			binding := boundImpersonation(p)
+			tc.change(binding)
+			role := &rbacv1.ClusterRole{ObjectMeta: metav1.ObjectMeta{Name: key.Name}, Rules: impersonateRules([]string{alice, bob})}
+			writes := 0
+			live := writeCountingClient(t, &writes, nil, role, binding)
+			r := &PlatformReconciler{Client: emptyCache{live}, APIReader: live}
+			if err := r.withdrawOperatorImpersonateRBAC(context.Background(), p); err != nil {
+				t.Fatalf("withdrawOperatorImpersonateRBAC: %v", err)
 			}
-			if !strings.Contains(err.Error(), name) {
-				t.Errorf("error %q does not name the call that failed", err)
+			if err := live.Get(context.Background(), key, &rbacv1.ClusterRoleBinding{}); (err == nil) != tc.stays || client.IgnoreNotFound(err) != nil {
+				t.Errorf("read the binding: %v, want it to stay: %t", err, tc.stays)
+			}
+			var cr rbacv1.ClusterRole
+			if err := live.Get(context.Background(), key, &cr); err != nil {
+				t.Fatalf("read the role: %v", err)
+			}
+			if want := impersonateRules([]string{alice}); !equality.Semantic.DeepEqual(cr.Rules, want) {
+				t.Errorf("the role holds %+v, want %+v", cr.Rules, want)
 			}
 		})
 	}
-	if writes != 0 {
-		t.Errorf("sent %d writes after a failed read, want 0", writes)
+}
+
+// TestImpersonateRulesNameSomeone: a rule that names no one lets its holder act as
+// everyone, so with no one to name there is no rule.
+func TestImpersonateRulesNameSomeone(t *testing.T) {
+	for _, none := range [][]string{nil, {}} {
+		if got := impersonateRules(none); len(got) != 0 {
+			t.Errorf("impersonateRules(%#v) = %+v, want no rule", none, got)
+		}
 	}
+}
+
+// TestWithdrawOperatorImpersonateRBAC_WhatItCannotDo: a failed read is returned,
+// and stops neither the other half's withdrawal nor, without attribution, the
+// deletes. A role that cannot be narrowed goes with its binding, whatever the reason,
+// and only a grant that cannot be deleted either is reported.
+func TestWithdrawOperatorImpersonateRBAC_WhatItCannotDo(t *testing.T) {
+	const alice, bob = "alice@acme.com", "bob@acme.com"
+	declared := attributedPlatform("acme", "reliability", []string{alice}, nil)
+	removed := declared.DeepCopy()
+	removed.Spec.Attribution = nil
+	name := impersonateResourceName(declared)
+	otherRole := func(b *rbacv1.ClusterRoleBinding) { b.RoleRef.Name = "cluster-admin" }
+	for label, tc := range map[string]struct {
+		platform *platformv1alpha1.Platform
+		bind     func(*rbacv1.ClusterRoleBinding)
+		refused  []string
+		// says is what the error names. With none, there is no error.
+		says []string
+		// on is who is left on the grant.
+		on []string
+	}{
+		"read the binding":                    {platform: declared, refused: []string{"get ClusterRoleBinding"}, says: []string{"read impersonate ClusterRoleBinding " + name}, on: []string{alice}},
+		"read the role":                       {platform: declared, refused: []string{"get ClusterRole"}, says: []string{"read impersonate ClusterRole " + name}, on: []string{alice, bob}},
+		"read the role, bound to another":     {platform: declared, bind: otherRole, refused: []string{"get ClusterRole"}, says: []string{"read impersonate ClusterRole " + name}},
+		"delete the binding to another role":  {platform: declared, bind: otherRole, refused: []string{"delete ClusterRoleBinding"}, says: []string{"delete impersonate ClusterRoleBinding " + name}, on: []string{alice}},
+		"narrow the role":                     {platform: declared, refused: []string{"update ClusterRole"}},
+		"narrow the role, delete the binding": {platform: declared, refused: []string{"update ClusterRole", "delete ClusterRoleBinding"}, says: []string{"narrow impersonate ClusterRole " + name, "delete impersonate ClusterRoleBinding " + name}},
+		"narrow the role, delete the role":    {platform: declared, refused: []string{"update ClusterRole", "delete ClusterRole"}, says: []string{"narrow impersonate ClusterRole " + name, "delete impersonate ClusterRole " + name}},
+		"narrow the role, delete either":      {platform: declared, refused: []string{"update ClusterRole", "delete ClusterRole", "delete ClusterRoleBinding"}, says: []string{"narrow impersonate ClusterRole " + name}, on: []string{alice, bob}},
+		"read the binding to revoke it":       {platform: removed, refused: []string{"get ClusterRoleBinding"}},
+		"read the role to revoke it":          {platform: removed, refused: []string{"get ClusterRole"}},
+		"read either to revoke it":            {platform: removed, refused: []string{"get ClusterRoleBinding", "get ClusterRole"}},
+		"delete the binding to revoke it":     {platform: removed, refused: []string{"delete ClusterRoleBinding"}, says: []string{"delete impersonate ClusterRoleBinding " + name}},
+		"delete the role to revoke it":        {platform: removed, refused: []string{"delete ClusterRole"}, says: []string{"delete impersonate ClusterRole " + name}},
+		"delete either to revoke it":          {platform: removed, refused: []string{"delete ClusterRoleBinding", "delete ClusterRole"}, says: []string{"delete impersonate ClusterRoleBinding " + name, "delete impersonate ClusterRole " + name}, on: []string{alice, bob}},
+	} {
+		for reason, refusal := range map[string]error{
+			"forbidden":        apierrors.NewForbidden(schema.GroupResource{Group: rbacv1.GroupName}, name, errors.New("not allowed")),
+			"changed meantime": apierrors.NewConflict(schema.GroupResource{Group: rbacv1.GroupName}, name, errors.New("modified")),
+			"server error":     apierrors.NewInternalError(errors.New("no answer")),
+		} {
+			t.Run(label+", "+reason, func(t *testing.T) {
+				binding := boundImpersonation(declared)
+				if tc.bind != nil {
+					tc.bind(binding)
+				}
+				live := rbacTestClient(t)
+				for _, obj := range []client.Object{
+					&rbacv1.ClusterRole{ObjectMeta: metav1.ObjectMeta{Name: name}, Rules: impersonateRules([]string{alice, bob})}, binding,
+				} {
+					if err := live.Create(context.Background(), obj); err != nil {
+						t.Fatalf("write the grant: %v", err)
+					}
+				}
+				r := &PlatformReconciler{Client: rbacRefusingClient{live, tc.refused, refusal}}
+
+				err := r.withdrawOperatorImpersonateRBAC(context.Background(), tc.platform)
+				if (err == nil) != (tc.says == nil) || (err != nil && !errors.Is(err, refusal)) {
+					t.Fatalf("withdrawOperatorImpersonateRBAC: %v, want an error that says %q", err, tc.says)
+				}
+				for _, says := range tc.says {
+					if !strings.Contains(err.Error(), says) {
+						t.Errorf("the error %q does not say %q", err, says)
+					}
+				}
+				var role rbacv1.ClusterRole
+				key := types.NamespacedName{Name: name}
+				roleErr, bindingErr := live.Get(context.Background(), key, &role), live.Get(context.Background(), key, &rbacv1.ClusterRoleBinding{})
+				var on []string
+				if roleErr == nil && bindingErr == nil && len(role.Rules) > 0 {
+					on = role.Rules[0].ResourceNames
+				}
+				if !slices.Equal(on, tc.on) {
+					t.Errorf("%v left on the grant, want %v", on, tc.on)
+				}
+			})
+		}
+	}
+}
+
+// rbacRefusingClient answers the calls it lists, each a verb and a kind, with its
+// refusal.
+type rbacRefusingClient struct {
+	client.Client
+	refused []string
+	refusal error
+}
+
+func (c rbacRefusingClient) answer(verb string, obj client.Object) error {
+	kind := "ClusterRole"
+	if _, ok := obj.(*rbacv1.ClusterRoleBinding); ok {
+		kind = "ClusterRoleBinding"
+	}
+	if slices.Contains(c.refused, verb+" "+kind) {
+		return c.refusal
+	}
+	return nil
+}
+
+func (c rbacRefusingClient) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	if err := c.answer("get", obj); err != nil {
+		return err
+	}
+	return c.Client.Get(ctx, key, obj, opts...)
+}
+
+func (c rbacRefusingClient) Update(ctx context.Context, obj client.Object, opts ...client.UpdateOption) error {
+	if err := c.answer("update", obj); err != nil {
+		return err
+	}
+	return c.Client.Update(ctx, obj, opts...)
+}
+
+func (c rbacRefusingClient) Delete(ctx context.Context, obj client.Object, opts ...client.DeleteOption) error {
+	if err := c.answer("delete", obj); err != nil {
+		return err
+	}
+	return c.Client.Delete(ctx, obj, opts...)
 }
 
 func TestDeleteOperatorImpersonateRBAC(t *testing.T) {
@@ -467,20 +635,19 @@ func TestRevokeOperatorImpersonateRBAC_RemovesAHeldGrant(t *testing.T) {
 	}
 }
 
-func TestRevokeOperatorImpersonateRBAC_ReturnsReadFailures(t *testing.T) {
+// TestRevokeOperatorImpersonateRBAC_DeletesWhatItCannotRead: a half that cannot be
+// read may be there, so both deletes go out. Only their outcome says whether a held
+// grant is revoked.
+func TestRevokeOperatorImpersonateRBAC_DeletesWhatItCannotRead(t *testing.T) {
 	deletes := 0
 	readErr := apierrors.NewInternalError(errors.New("injected read failure"))
-	r := &PlatformReconciler{Client: writeCountingClient(t, &deletes, readErr)}
 	p := attributedPlatform("acme", "reliability", nil, nil)
+	r := &PlatformReconciler{Client: writeCountingClient(t, &deletes, readErr)}
 
-	err := r.revokeOperatorImpersonateRBAC(context.Background(), p)
-	if err == nil {
-		t.Fatal("a failed read returned nil, so a held grant could be reported revoked")
+	if err := r.revokeOperatorImpersonateRBAC(context.Background(), p); err != nil {
+		t.Fatalf("revokeOperatorImpersonateRBAC: %v", err)
 	}
-	if !strings.Contains(err.Error(), "read impersonate grant ") {
-		t.Errorf("error %q does not name the read that failed", err)
-	}
-	if deletes != 0 {
-		t.Errorf("sent %d deletes after a failed read, want 0", deletes)
+	if deletes != 2 {
+		t.Errorf("sent %d deletes after a failed read, want both halves'", deletes)
 	}
 }

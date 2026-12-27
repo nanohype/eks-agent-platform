@@ -211,6 +211,7 @@ func grantIs(ctx context.Context, p *platformv1alpha1.Platform, people ...string
 	type grant struct {
 		Role     string
 		Rules    []rbacv1.PolicyRule
+		Gathers  *rbacv1.AggregationRule
 		Binding  string
 		Bound    rbacv1.RoleRef
 		Subjects []rbacv1.Subject
@@ -223,7 +224,7 @@ func grantIs(ctx context.Context, p *platformv1alpha1.Platform, people ...string
 			return fmt.Errorf("read %T %s: %w", obj, name, err)
 		}
 	}
-	got := grant{Role: role.Name, Rules: role.Rules, Binding: binding.Name, Bound: binding.RoleRef, Subjects: binding.Subjects}
+	got := grant{Role: role.Name, Rules: role.Rules, Gathers: role.AggregationRule, Binding: binding.Name, Bound: binding.RoleRef, Subjects: binding.Subjects}
 	var want grant
 	if len(people) > 0 {
 		want = grant{
@@ -238,6 +239,34 @@ func grantIs(ctx context.Context, p *platformv1alpha1.Platform, people ...string
 		return fmt.Errorf("the grant to impersonate %v is %+v, want %+v", people, got, want)
 	}
 	return nil
+}
+
+// onGrant returns whom the two halves of the Platform's grant together let
+// tenant-runtime act as. With either half gone, that is no one.
+func onGrant(ctx context.Context, t *testing.T, p *platformv1alpha1.Platform) []string {
+	t.Helper()
+	key := types.NamespacedName{Name: impersonateName(p)}
+	var role rbacv1.ClusterRole
+	roleErr, bindingErr := k8sClient.Get(ctx, key, &role), k8sClient.Get(ctx, key, &rbacv1.ClusterRoleBinding{})
+	if err := errors.Join(client.IgnoreNotFound(roleErr), client.IgnoreNotFound(bindingErr)); err != nil {
+		t.Fatalf("read the grant: %v", err)
+	}
+	var people []string
+	if roleErr == nil && bindingErr == nil {
+		for _, rule := range role.Rules {
+			people = append(people, rule.ResourceNames...)
+		}
+	}
+	return people
+}
+
+// refuseGrantWrites refuses to narrow or to delete either half of a grant.
+func refuseGrantWrites(verb string, obj runtime.Object) bool {
+	switch obj.(type) {
+	case *rbacv1.ClusterRole, *rbacv1.ClusterRoleBinding:
+		return verb == "update" || verb == "delete"
+	}
+	return false
 }
 
 // pass runs one Reconcile and returns its error.
@@ -351,7 +380,8 @@ func attributedOn(ctx context.Context, t *testing.T, tier string, f *awsfake.IAM
 // suspend has the next pass find the tenant role as the kill-switch leaves it.
 func suspend(f *awsfake.IAM, p *platformv1alpha1.Platform) {
 	f.SeedRole(tenantRoleFor(p), f.RoleARN(tenantIAMPath, tenantRoleFor(p)),
-		iamtypes.Tag{Key: aws.String("platform.nanohype.dev/suspended"), Value: aws.String("true")})
+		iamtypes.Tag{Key: aws.String("platform.nanohype.dev/suspended"), Value: aws.String("true")},
+		iamtypes.Tag{Key: aws.String("platform.nanohype.dev/suspended-reason"), Value: aws.String("budget-exceeded")})
 }
 
 // refuse picks out one verb on objects of type T.
@@ -447,26 +477,30 @@ func (deniedS3) GetBucketPolicy(context.Context, *s3.GetBucketPolicyInput, ...fu
 	return nil, errDenied
 }
 
-// TestPlatformReconciler_WhicheverCallFails takes one person off spec.attribution and
-// adds another, and has the API server refuse one call of the pass that follows. It
-// does so for each call the pass makes but the first, which reads the Platform.
-// Whichever it is, the person taken off is off by the end of the pass. The person
-// added is not on when a step before the grant was refused. And a refused withdrawal
-// fails the pass.
+// TestPlatformReconciler_WhicheverCallFails edits who is on spec.attribution and has
+// the API server refuse one call of the pass that follows. It does so for each call
+// the pass makes but the first, which reads the Platform. Whichever it is, whoever
+// the edit takes off is off by the end of the pass, and whoever it adds is not on when
+// the refusal ended the pass before the grant. A pass that returns no error has left the
+// grant as declared, and one that could not see who was on it returns the refusal.
 func TestPlatformReconciler_WhicheverCallFails(t *testing.T) {
 	const bob, carol = "bob@example.com", "carol@example.com"
+	both := []string{attributedOperator, bob}
 	for _, tc := range []struct {
 		name, tier string
 		suspended  bool
+		from, to   []string
 	}{
-		{"namespace tier", isolationNamespace, false},
-		{"vcluster tier", isolationVCluster, false},
-		{"suspended", isolationNamespace, true},
+		{"one replaced", isolationNamespace, false, both, []string{attributedOperator, carol}},
+		{"one replaced, vcluster tier", isolationVCluster, false, both, []string{attributedOperator, carol}},
+		{"one replaced, suspended", isolationNamespace, true, both, []string{attributedOperator, carol}},
+		{"everyone replaced", isolationNamespace, false, []string{bob}, []string{carol}},
+		{"attribution removed", isolationNamespace, false, both, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
 			f := awsfake.NewIAM()
-			r, p := attributedOn(ctx, t, tc.tier, f, attributedOperator, bob)
+			r, p := attributedOn(ctx, t, tc.tier, f, tc.from...)
 			if tc.suspended {
 				suspend(f, p)
 			}
@@ -475,9 +509,9 @@ func TestPlatformReconciler_WhicheverCallFails(t *testing.T) {
 			refusing := func(place int) ([]string, error) {
 				t.Helper()
 				r.Client = k8sClient
-				declareOperators(ctx, t, p, attributedOperator, bob)
+				declareOperators(ctx, t, p, tc.from...)
 				reconcileIAM(ctx, t, r, p)
-				declareOperators(ctx, t, p, attributedOperator, carol)
+				declareOperators(ctx, t, p, tc.to...)
 				var calls []string
 				r.Client = refusingClient(t, func(verb string, obj runtime.Object) bool {
 					gvk, err := apiutil.GVKForObject(obj, scheme)
@@ -492,18 +526,29 @@ func TestPlatformReconciler_WhicheverCallFails(t *testing.T) {
 			}
 
 			calls, err := refusing(-1)
-			if err := errors.Join(err, grantIs(ctx, p, attributedOperator, carol)); err != nil {
+			if err := errors.Join(err, grantIs(ctx, p, tc.to...)); err != nil {
 				t.Fatalf("with no call refused: %v", err)
 			}
-			// A pass reads the role twice: to withdraw, and then to grant.
-			withdraws, grants := slices.Index(calls, "get ClusterRole"), 0
-			for i, call := range calls {
-				if call == "get ClusterRole" {
-					grants = i
+			// A pass reads the grant twice: to withdraw, and then to grant. Each time it
+			// goes on to what it writes.
+			withdrawal := []string{"get ClusterRoleBinding", "get ClusterRole", "update ClusterRole"}
+			grants := len(calls)
+			if tc.to == nil {
+				withdrawal = []string{"get ClusterRoleBinding", "delete ClusterRoleBinding", "delete ClusterRole"}
+			} else {
+				for i, call := range calls {
+					if call == "get ClusterRole" {
+						grants = i
+					}
 				}
 			}
-			if calls[0] != "get Platform" || calls[withdraws+1] != "update ClusterRole" || grants < withdraws+2 {
-				t.Fatalf("a pass made the calls %q, want the Platform read, the withdrawal, the steps and the grant", calls)
+			withdraws := slices.Index(calls, withdrawal[0])
+			settled := withdraws + len(withdrawal)
+			if calls[0] != "get Platform" || !slices.Equal(calls[withdraws:min(settled, len(calls))], withdrawal) || grants < settled {
+				t.Fatalf("a pass made the calls %q, want the Platform read, the withdrawal %q, the steps and the grant", calls, withdrawal)
+			}
+			if tc.to != nil && (slices.Contains(calls, "create ClusterRoleBinding") || slices.Contains(calls, "update ClusterRoleBinding") || slices.Contains(calls, "delete ClusterRoleBinding")) {
+				t.Errorf("a pass made the calls %q, though the edit changes nothing in the binding", calls)
 			}
 
 			for place, call := range calls {
@@ -514,19 +559,24 @@ func TestPlatformReconciler_WhicheverCallFails(t *testing.T) {
 				if len(made) <= place || made[place] != call {
 					t.Fatalf("call %d of a pass is %q, and with it refused the pass made %q", place, call, made)
 				}
-				if (place == withdraws || place == withdraws+1) && !errors.Is(err, errRefused) {
+				// The operator answers a role it may not narrow, and with no one declared
+				// a half it may not read, by deleting the grant.
+				deletes := call == "update ClusterRole" || (tc.to == nil && strings.HasPrefix(call, "get "))
+				if place >= withdraws && place < settled && !deletes && !errors.Is(err, errRefused) {
 					t.Errorf("the withdrawal's %q was refused and the pass returned %v", call, err)
 				}
-				var role rbacv1.ClusterRole
-				if err := k8sClient.Get(ctx, types.NamespacedName{Name: impersonateName(p)}, &role); err != nil {
-					t.Fatalf("read the grant: %v", err)
+				if err == nil {
+					if err := grantIs(ctx, p, tc.to...); err != nil {
+						t.Errorf("call %d, %q, was refused, and the pass returned no error: %v", place, call, err)
+					}
 				}
-				people := role.Rules[0].ResourceNames
-				if slices.Contains(people, bob) {
-					t.Errorf("call %d, %q, was refused and %s is still on the grant", place, call, bob)
-				}
-				if place > withdraws+1 && place < grants && slices.Contains(people, carol) {
-					t.Errorf("call %d, %q, was refused before the grant and %s is on it", place, call, carol)
+				for _, person := range onGrant(ctx, t, p) {
+					if !slices.Contains(tc.to, person) {
+						t.Errorf("call %d, %q, was refused and %s is still on the grant", place, call, person)
+					}
+					if err != nil && place >= settled && place < grants && !slices.Contains(tc.from, person) {
+						t.Errorf("call %d, %q, was refused and ended the pass before the grant, and %s is on it", place, call, person)
+					}
 				}
 			}
 		})
@@ -566,8 +616,8 @@ func TestPlatformReconciler_AFailingStepLetsNoOneOn(t *testing.T) {
 			if err := pass(ctx, r, p); !errors.Is(err, errRefused) {
 				t.Fatalf("the pass returned %v, want the refused quota", err)
 			}
-			if err := grantIs(ctx, p); err != nil {
-				t.Error(err)
+			if people := onGrant(ctx, t, p); len(people) != 0 {
+				t.Errorf("%v on the grant, want no one", people)
 			}
 		})
 	}
@@ -662,7 +712,7 @@ func TestPlatformReconciler_AWithdrawalRefusedWhileTheVClusterTierWaits(t *testi
 			}
 			declareOperators(ctx, t, p, attributedOperator, carol)
 
-			r.Client = waiting(refuse[*rbacv1.ClusterRole]("update"))
+			r.Client = waiting(refuseGrantWrites)
 			logged := logOf(ctx, r, p)
 			got := getPlatform(ctx, t, p.Namespace, p.Name)
 			if got.Status.Phase == "Ready" {
@@ -673,6 +723,12 @@ func TestPlatformReconciler_AWithdrawalRefusedWhileTheVClusterTierWaits(t *testi
 			}
 			if !strings.Contains(logged, errRefused.Error()) {
 				t.Errorf("the log does not say that the withdrawal was refused: %q", logged)
+			}
+			// Each write of the status starts another pass, so one that finds nothing new
+			// must write nothing: the tier's own interval is what brings the next.
+			_ = pass(ctx, r, p)
+			if again := getPlatform(ctx, t, p.Namespace, p.Name); again.ResourceVersion != got.ResourceVersion {
+				t.Errorf("a second pass while the tier waits wrote the status again: %+v, was %+v", again.Status, got.Status)
 			}
 
 			r.Client = waiting(func(string, runtime.Object) bool { return false })
@@ -693,11 +749,11 @@ func TestPlatformReconciler_ARefusedWithdrawalHoldsNothingElse(t *testing.T) {
 	const bob = "bob@example.com"
 	for _, tc := range []struct {
 		name     string
-		refuses  func(string, runtime.Object) bool
 		declared []string
 	}{
-		{"one person taken off", refuse[*rbacv1.ClusterRole]("update"), []string{attributedOperator}},
-		{"attribution removed", refuse[*rbacv1.ClusterRoleBinding]("delete"), nil},
+		{"one person taken off", []string{attributedOperator}},
+		{"everyone replaced", []string{"carol@example.com"}},
+		{"attribution removed", nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
@@ -730,7 +786,10 @@ func TestPlatformReconciler_ARefusedWithdrawalHoldsNothingElse(t *testing.T) {
 			edit(ctx, t, p, func(p *platformv1alpha1.Platform) { p.Spec.Identity.AllowedModelFamilies = []string{"anthropic"} })
 			declareOperators(ctx, t, p, tc.declared...)
 
-			r.Client = refusingClient(t, tc.refuses)
+			r.Client = refusingClient(t, refuseGrantWrites)
+			if logged := logOf(ctx, r, p); !strings.Contains(logged, "withdrawOperatorImpersonateRBAC failed") {
+				t.Errorf("the log does not say that the withdrawal was refused: %s", logged)
+			}
 			if err := pass(ctx, r, p); !errors.Is(err, errRefused) {
 				t.Errorf("the pass returned %v, want the refusal", err)
 			}
@@ -755,6 +814,122 @@ func TestPlatformReconciler_ARefusedWithdrawalHoldsNothingElse(t *testing.T) {
 				t.Error(err)
 			}
 		})
+	}
+}
+
+// TestPlatformReconciler_ASuspensionIsReportedThoughAStepFails: a Platform whose role
+// carries the kill-switch tag says it is Suspended though a later step of the pass
+// fails, and goes on saying so through an edit: its fleets, sandbox pools and sessions
+// stop on that phase alone. The edit is not reported as observed. A pass that goes on
+// failing writes the status no more, since each write starts another pass.
+func TestPlatformReconciler_ASuspensionIsReportedThoughAStepFails(t *testing.T) {
+	const bob = "bob@example.com"
+	for _, tc := range []struct {
+		name string
+		to   []string
+		fail func(*testing.T, *controller.PlatformReconciler, *awsfake.IAM)
+	}{
+		{"nobody comes off the grant", []string{attributedOperator}, func(t *testing.T, r *controller.PlatformReconciler, _ *awsfake.IAM) {
+			r.Client = refusingClient(t, refuseGrantWrites)
+		}},
+		{"nobody comes onto the grant", []string{attributedOperator, bob, "carol@example.com"}, func(t *testing.T, r *controller.PlatformReconciler, _ *awsfake.IAM) {
+			r.Client = refusingClient(t, refuseGrantWrites)
+		}},
+		{"the grant does not go with attribution", nil, func(t *testing.T, r *controller.PlatformReconciler, _ *awsfake.IAM) {
+			r.Client = refusingClient(t, refuseGrantWrites)
+		}},
+		{"the session role's trust cannot be written", []string{attributedOperator}, func(_ *testing.T, _ *controller.PlatformReconciler, f *awsfake.IAM) {
+			f.UpdateAssumeErr = errDenied
+		}},
+	} {
+		for _, taggedFirst := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s, tagged before the edit: %t", tc.name, taggedFirst), func(t *testing.T) {
+				ctx := context.Background()
+				f := awsfake.NewIAM()
+				r, p := attributedOn(ctx, t, isolationNamespace, f, attributedOperator, bob)
+				suspend(f, p)
+				if taggedFirst {
+					reconcileIAM(ctx, t, r, p)
+				}
+				declareOperators(ctx, t, p, tc.to...)
+				edited := getPlatform(ctx, t, p.Namespace, p.Name)
+
+				tc.fail(t, r, f)
+				if err := pass(ctx, r, p); err == nil {
+					t.Fatal("the pass succeeded, so it does not show what a failing one reports")
+				}
+				got := getPlatform(ctx, t, p.Namespace, p.Name)
+				if got.Status.Phase != "Suspended" || got.Status.SuspendedAt == nil || got.Status.SuspendedReason != "budget-exceeded" ||
+					!meta.IsStatusConditionTrue(got.Status.Conditions, "Suspended") {
+					t.Errorf("the status is %+v, want it to say that the Platform is suspended, since when and why", got.Status)
+				}
+				if got.Status.ObservedGeneration == got.Generation {
+					t.Error("the status reports the edit as observed, though the pass failed")
+				}
+				if taggedFirst && got.ResourceVersion != edited.ResourceVersion {
+					t.Error("the pass wrote the status of a Platform that was Suspended already")
+				}
+				if err := pass(ctx, r, p); err == nil {
+					t.Fatal("the second pass succeeded")
+				}
+				if again := getPlatform(ctx, t, p.Namespace, p.Name); again.ResourceVersion != got.ResourceVersion {
+					t.Errorf("the second failing pass wrote the status again: %+v, was %+v", again.Status, got.Status)
+				}
+			})
+		}
+	}
+}
+
+// TestPlatformReconciler_ARefusedEarlyReportHoldsNothing: a refused write of the status
+// that reports a suspension as soon as the tag is read does not end the pass, whose
+// closing write reports it.
+func TestPlatformReconciler_ARefusedEarlyReportHoldsNothing(t *testing.T) {
+	ctx := context.Background()
+	f := awsfake.NewIAM()
+	r, p := attributedOn(ctx, t, isolationNamespace, f, attributedOperator)
+	suspend(f, p)
+	declareOperators(ctx, t, p)
+	refused := 0
+	r.Client = refusingClient(t, func(verb string, obj runtime.Object) bool {
+		p, ok := obj.(*platformv1alpha1.Platform)
+		if !ok || verb != "status" || p.Status.Phase != "Suspended" || p.Status.ObservedGeneration == p.Generation {
+			return false
+		}
+		refused++
+		return true
+	})
+	if err := pass(ctx, r, p); err != nil || refused != 1 {
+		t.Fatalf("the pass returned %v after %d refused reports, want it to go on after one", err, refused)
+	}
+	if got := getPlatform(ctx, t, p.Namespace, p.Name); got.Status.Phase != "Suspended" || got.Status.ObservedGeneration != got.Generation {
+		t.Errorf("the pass ended with the status %+v, want Suspended and the edit observed", got.Status)
+	}
+}
+
+// TestPlatformReconciler_ALeftOverGrantGoes: a grant that somebody writes, or an
+// operator stopped halfway leaves, for a Platform with no spec.attribution goes on the
+// next pass, though nobody has edited the Platform since. While the API server refuses
+// that, every pass fails.
+func TestPlatformReconciler_ALeftOverGrantGoes(t *testing.T) {
+	ctx := context.Background()
+	r, p := attributedOn(ctx, t, isolationNamespace, awsfake.NewIAM())
+	name := impersonateName(p)
+	mustCreate(ctx, t, &rbacv1.ClusterRole{
+		ObjectMeta: metav1.ObjectMeta{Name: name},
+		Rules:      []rbacv1.PolicyRule{{APIGroups: []string{""}, Resources: []string{"users"}, Verbs: []string{"impersonate"}, ResourceNames: []string{attributedOperator}}},
+	})
+	mustCreate(ctx, t, &rbacv1.ClusterRoleBinding{
+		ObjectMeta: metav1.ObjectMeta{Name: name},
+		RoleRef:    rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: name},
+		Subjects:   []rbacv1.Subject{{Kind: "ServiceAccount", Name: "tenant-runtime", Namespace: controller.PlatformNamespace(p)}},
+	})
+	r.Client = refusingClient(t, refuseGrantWrites)
+	if err := pass(ctx, r, p); !errors.Is(err, errRefused) {
+		t.Errorf("the pass returned %v while the grant is held, want the refusal", err)
+	}
+	r.Client = k8sClient
+	if err := errors.Join(pass(ctx, r, p), grantIs(ctx, p)); err != nil {
+		t.Error(err)
 	}
 }
 
@@ -856,7 +1031,7 @@ func cachedGrant(ctx context.Context, t *testing.T, p *platformv1alpha1.Platform
 
 // TestPlatformReconciler_TheGrantIsPutBack: what somebody else adds to the grant
 // comes off on the next pass, for a Platform nobody edited and for one the
-// kill-switch suspended. The people come off even on a pass that a step fails.
+// kill-switch suspended. It comes off even on a pass that a step fails.
 func TestPlatformReconciler_TheGrantIsPutBack(t *testing.T) {
 	for _, tc := range []struct {
 		phase string
@@ -901,6 +1076,9 @@ func TestPlatformReconciler_TheGrantIsPutBack(t *testing.T) {
 			if len(role.Rules) != 1 || !slices.Equal(role.Rules[0].ResourceNames, []string{attributedOperator}) {
 				t.Errorf("a pass that a step failed left tenant-runtime %+v, want %s alone", role.Rules, attributedOperator)
 			}
+			if err := k8sClient.Get(ctx, key, &binding); !apierrors.IsNotFound(err) {
+				t.Errorf("a pass that a step failed left the grant bound to %+v (err=%v)", binding.Subjects, err)
+			}
 
 			r.Client = k8sClient
 			if err := pass(ctx, r, p); err != nil {
@@ -913,26 +1091,46 @@ func TestPlatformReconciler_TheGrantIsPutBack(t *testing.T) {
 	}
 }
 
-// TestPlatformReconciler_AGrantBoundToAnotherRoleFailsThePass: a binding cannot be
-// pointed at another role, so one that somebody else created on a role of their own
-// stays. The pass must say so: Ready would vouch for what tenant-runtime holds.
-func TestPlatformReconciler_AGrantBoundToAnotherRoleFailsThePass(t *testing.T) {
+// TestPlatformReconciler_AGrantBoundToAnotherRoleIsWrittenAnew: a binding cannot be
+// pointed at another role, so one that somebody made anew on a role of their own is
+// deleted, before the steps that can fail. Whom the edit takes off comes off with it,
+// though the other role still names them, and the end of a pass writes the binding again.
+func TestPlatformReconciler_AGrantBoundToAnotherRoleIsWrittenAnew(t *testing.T) {
+	const bob = "bob@example.com"
 	ctx := context.Background()
-	ensureNs(ctx, t)
-	r := newScopingReconciler(awsfake.NewIAM())
-	p := attributedScopingPlatform(ctx, t)
-	binding := &rbacv1.ClusterRoleBinding{
-		ObjectMeta: metav1.ObjectMeta{Name: impersonateName(p)},
-		RoleRef:    rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: "view"},
-		Subjects:   []rbacv1.Subject{{Kind: "ServiceAccount", Name: "tenant-runtime", Namespace: controller.PlatformNamespace(p)}},
+	r, p := attributedOn(ctx, t, isolationNamespace, awsfake.NewIAM(), attributedOperator, bob)
+	key := types.NamespacedName{Name: impersonateName(p)}
+	var role rbacv1.ClusterRole
+	var binding rbacv1.ClusterRoleBinding
+	if err := errors.Join(k8sClient.Get(ctx, key, &role), k8sClient.Get(ctx, key, &binding)); err != nil {
+		t.Fatalf("read the grant: %v", err)
 	}
-	mustCreate(ctx, t, binding)
-	// The first pass takes the finalizer.
-	if err := errors.Join(pass(ctx, r, p), pass(ctx, r, p)); err == nil {
-		t.Error("the pass succeeded with tenant-runtime bound to a role the operator did not write")
+	other := &rbacv1.ClusterRole{ObjectMeta: metav1.ObjectMeta{Name: uniqueName(t, "other")}, Rules: role.Rules}
+	mustCreate(ctx, t, other)
+	if err := k8sClient.Delete(ctx, &binding); err != nil {
+		t.Fatalf("delete the binding: %v", err)
 	}
-	if got := getPlatform(ctx, t, p.Namespace, p.Name).Status.Phase; got == "Ready" {
-		t.Error("the Platform reports Ready with tenant-runtime bound to a role the operator did not write")
+	mustCreate(ctx, t, &rbacv1.ClusterRoleBinding{
+		ObjectMeta: metav1.ObjectMeta{Name: key.Name},
+		RoleRef:    rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "ClusterRole", Name: other.Name},
+		Subjects:   binding.Subjects,
+	})
+	declareOperators(ctx, t, p, attributedOperator)
+
+	r.Client = refusingClient(t, refuseGrantWrites)
+	if err := pass(ctx, r, p); !errors.Is(err, errRefused) {
+		t.Errorf("the pass returned %v while tenant-runtime is bound to a role the operator did not write, want the refusal", err)
+	}
+	r.Client = refusingClient(t, refuse[*corev1.ResourceQuota]("get"))
+	if err := pass(ctx, r, p); !errors.Is(err, errRefused) {
+		t.Fatalf("the pass returned %v, want the refused quota", err)
+	}
+	if err := k8sClient.Get(ctx, key, &binding); !apierrors.IsNotFound(err) {
+		t.Errorf("a pass that a step failed left tenant-runtime bound to %s (err=%v)", binding.RoleRef.Name, err)
+	}
+	r.Client = k8sClient
+	if err := errors.Join(pass(ctx, r, p), grantIs(ctx, p, attributedOperator)); err != nil {
+		t.Error(err)
 	}
 }
 
@@ -989,6 +1187,16 @@ func TestPlatformReconciler_DeletionRevokesTheAttributionGrantFirst(t *testing.T
 			t.Fatalf("phase %s, want Suspended", got)
 		}
 		f.DeleteReturnsErr = errDenied
+		revokedWhileHeld(ctx, t, r, p)
+	})
+
+	t.Run("while the grant cannot be read", func(t *testing.T) {
+		f := awsfake.NewIAM()
+		r, p := attributedOn(ctx, t, isolationNamespace, f, attributedOperator)
+		f.DeleteReturnsErr = errDenied
+		r.Client = refusingClient(t, func(verb string, obj runtime.Object) bool {
+			return refuse[*rbacv1.ClusterRole]("get")(verb, obj) || refuse[*rbacv1.ClusterRoleBinding]("get")(verb, obj)
+		})
 		revokedWhileHeld(ctx, t, r, p)
 	})
 
@@ -1068,39 +1276,61 @@ func TestPlatformReconciler_ARefusedRevocationHoldsTheFinalizerAlone(t *testing.
 		}
 	}
 
-	t.Run("namespace tier", func(t *testing.T) {
-		f := awsfake.NewIAM()
-		r := newScopingReconciler(f)
-		p := attributedScopingPlatform(ctx, t)
-		reconcileIAM(ctx, t, r, p)
-		session := roleNameFromARN(getPlatform(ctx, t, p.Namespace, p.Name).Status.SessionRoleArn)
-		deletePlatform(ctx, t, p)
-
-		r.Client = refusing
-		if err := pass(ctx, r, p); !errors.Is(err, errRefused) {
-			t.Errorf("the pass returned %v, want the refusal", err)
-		}
-		if got := getPlatform(ctx, t, p.Namespace, p.Name); len(got.Finalizers) == 0 {
-			t.Error("the finalizer went while the grant is held")
-		}
-		leaving(t, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: controller.PlatformNamespace(p)}})
-		for _, role := range []string{tenantRoleFor(p), session} {
-			if f.HasRole(role) {
-				t.Errorf("role %s waits on the revocation", role)
+	// Whatever the Platform's status says, the finalizer waits: one that went would
+	// leave the grant for good.
+	for name, before := range map[string]func(*testing.T, *controller.PlatformReconciler, *platformv1alpha1.Platform, *awsfake.IAM){
+		"namespace tier": func(*testing.T, *controller.PlatformReconciler, *platformv1alpha1.Platform, *awsfake.IAM) {},
+		"attribution removed just before": func(t *testing.T, _ *controller.PlatformReconciler, p *platformv1alpha1.Platform, _ *awsfake.IAM) {
+			declareOperators(ctx, t, p)
+		},
+		"no session role recorded": func(t *testing.T, _ *controller.PlatformReconciler, p *platformv1alpha1.Platform, _ *awsfake.IAM) {
+			stored := getPlatform(ctx, t, p.Namespace, p.Name)
+			stored.Status.SessionRoleArn = ""
+			if err := k8sClient.Status().Update(ctx, stored); err != nil {
+				t.Fatalf("clear the recorded session role: %v", err)
 			}
-		}
+		},
+		"suspended": func(t *testing.T, r *controller.PlatformReconciler, p *platformv1alpha1.Platform, f *awsfake.IAM) {
+			suspend(f, p)
+			reconcileIAM(ctx, t, r, p)
+			if got := getPlatform(ctx, t, p.Namespace, p.Name).Status.Phase; got != "Suspended" {
+				t.Fatalf("phase %s, want Suspended", got)
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := awsfake.NewIAM()
+			r, p := attributedOn(ctx, t, isolationNamespace, f, attributedOperator)
+			session := roleNameFromARN(getPlatform(ctx, t, p.Namespace, p.Name).Status.SessionRoleArn)
+			before(t, r, p, f)
+			deletePlatform(ctx, t, p)
 
-		r.Client = k8sClient
-		if err := pass(ctx, r, p); err != nil {
-			t.Fatalf("the pass after the API server allows the delete: %v", err)
-		}
-		if err := k8sClient.Get(ctx, client.ObjectKeyFromObject(p), &platformv1alpha1.Platform{}); !apierrors.IsNotFound(err) {
-			t.Errorf("the Platform is still there after its teardown: %v", err)
-		}
-		if err := grantIs(ctx, p); err != nil {
-			t.Error(err)
-		}
-	})
+			r.Client = refusingClient(t, refuseGrantWrites)
+			if err := pass(ctx, r, p); !errors.Is(err, errRefused) {
+				t.Errorf("the pass returned %v, want the refusal", err)
+			}
+			if got := getPlatform(ctx, t, p.Namespace, p.Name); len(got.Finalizers) == 0 {
+				t.Error("the finalizer went while the grant is held")
+			}
+			leaving(t, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: controller.PlatformNamespace(p)}})
+			for _, role := range []string{tenantRoleFor(p), session} {
+				if f.HasRole(role) {
+					t.Errorf("role %s waits on the revocation", role)
+				}
+			}
+
+			r.Client = k8sClient
+			if err := pass(ctx, r, p); err != nil {
+				t.Fatalf("the pass after the API server allows the delete: %v", err)
+			}
+			if err := k8sClient.Get(ctx, client.ObjectKeyFromObject(p), &platformv1alpha1.Platform{}); !apierrors.IsNotFound(err) {
+				t.Errorf("the Platform is still there after its teardown: %v", err)
+			}
+			if err := grantIs(ctx, p); err != nil {
+				t.Error(err)
+			}
+		})
+	}
 
 	t.Run("vcluster tier", func(t *testing.T) {
 		r, p := attributedOn(ctx, t, isolationVCluster, awsfake.NewIAM(), attributedOperator)
@@ -1140,7 +1370,8 @@ func TestPlatformReconciler_ARefusedRevocationHoldsTheFinalizerAlone(t *testing.
 // TestPlatformReconciler_TheGrantUnderTheOperatorsRights: the role the operator ships
 // with is enough to grant, narrow and revoke. The API server lets no one grant
 // or bind what they do not hold themselves, and the rest of these tests run as an
-// admin it does not hold to that.
+// admin it does not hold to that. Nor does it let the operator update a role that
+// somebody gave an aggregationRule. The operator deletes that one and writes its own.
 func TestPlatformReconciler_TheGrantUnderTheOperatorsRights(t *testing.T) {
 	const bob, carol = "bob@example.com", "carol@example.com"
 	ctx := context.Background()
@@ -1173,6 +1404,23 @@ func TestPlatformReconciler_TheGrantUnderTheOperatorsRights(t *testing.T) {
 		declareOperators(ctx, t, p, people...)
 		settle(people...)
 	}
+
+	var role rbacv1.ClusterRole
+	if err := k8sClient.Get(ctx, types.NamespacedName{Name: impersonateName(p)}, &role); err != nil {
+		t.Fatalf("read the grant: %v", err)
+	}
+	role.Rules[0].ResourceNames = []string{attributedOperator, bob}
+	role.AggregationRule = &rbacv1.AggregationRule{ClusterRoleSelectors: []metav1.LabelSelector{{MatchLabels: map[string]string{"gather": "me"}}}}
+	if err := k8sClient.Update(ctx, &role); err != nil {
+		t.Fatalf("have the role gather its rules from others: %v", err)
+	}
+	own := role.DeepCopy()
+	own.AggregationRule = nil
+	if err := r.Update(ctx, own); !apierrors.IsForbidden(err) {
+		t.Fatalf("the operator updates a role that gathers its rules from others: %v, want the API server to refuse", err)
+	}
+	settle(attributedOperator)
+
 	deletePlatform(ctx, t, p)
 	settle()
 }

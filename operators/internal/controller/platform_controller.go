@@ -259,8 +259,13 @@ func (r *PlatformReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 		return ctrl.Result{RequeueAfter: time.Millisecond * 100}, nil
 	}
 
-	// Mark Provisioning at the start of a generation transition.
-	if platform.Status.ObservedGeneration != platform.Generation {
+	// Mark Provisioning at the start of a generation transition. A Suspended or Failed
+	// Platform keeps that phase until a pass finds otherwise: an edit neither lifts the
+	// kill-switch nor installs Argo CD. Such a pass can end with the generation still
+	// unobserved, and each write of the status starts the next one, so a phase that
+	// went to Provisioning and back would keep the operator going round.
+	if platform.Status.ObservedGeneration != platform.Generation &&
+		platform.Status.Phase != phaseSuspended && platform.Status.Phase != phaseFailed {
 		platform.Status.Phase = phaseProvisioning
 		if err := r.Status().Update(ctx, platform); err != nil {
 			logger.Error(err, "status update to Provisioning")
@@ -351,6 +356,15 @@ func (r *PlatformReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 	if err != nil {
 		logger.Error(err, "ensureIamRole failed")
 		return ctrl.Result{}, err
+	}
+	// A suspension goes on status as soon as the tag is read. A step that fails below
+	// ends the pass before its status write, and the Platform's fleets, sandbox pools
+	// and sessions stop only once it is Suspended.
+	if susp.Suspended && platform.Status.Phase != phaseSuspended {
+		markSuspended(platform, susp)
+		if err := r.Status().Update(ctx, platform); err != nil {
+			logger.Error(err, "status update to Suspended")
+		}
 	}
 
 	// AWS-side: the tenant's S3 bucket-policy statement, which is the whole
@@ -447,13 +461,7 @@ func (r *PlatformReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 	}
 
 	if susp.Suspended {
-		platform.Status.Phase = phaseSuspended
-		if platform.Status.SuspendedAt == nil {
-			now := metav1.Now()
-			platform.Status.SuspendedAt = &now
-		}
-		platform.Status.SuspendedReason = susp.Reason
-		upsertCondition(&platform.Status.Conditions, suspendedCondition(platform, true, susp))
+		markSuspended(platform, susp)
 	} else {
 		platform.Status.Phase = phaseReady
 		platform.Status.SuspendedAt = nil
@@ -590,6 +598,18 @@ func suspendedCondition(p *platformv1alpha1.Platform, tagRead bool, susp iamReco
 		cond.Message = "kill-switch tag not set on the tenant role"
 	}
 	return cond
+}
+
+// markSuspended records on the Platform's status that its tenant role carries the
+// kill-switch tag.
+func markSuspended(p *platformv1alpha1.Platform, susp iamReconcileResult) {
+	p.Status.Phase = phaseSuspended
+	if p.Status.SuspendedAt == nil {
+		now := metav1.Now()
+		p.Status.SuspendedAt = &now
+	}
+	p.Status.SuspendedReason = susp.Reason
+	upsertCondition(&p.Status.Conditions, suspendedCondition(p, true, susp))
 }
 
 func setVClusterReady(p *platformv1alpha1.Platform, status metav1.ConditionStatus, reason, message string) {
