@@ -698,9 +698,10 @@ func TestNoProjectTakesApplicationsFromAnotherNamespace(t *testing.T) {
 // in it changed, and the Platform's stored condition says why. That holds when the
 // API server refuses the operator the switch or the Applications, since a list left
 // open would stay open for as long as the operator's role lacked the read. A read
-// that fails any other way leaves the list as it was. The withdrawal opens no list,
-// and it neither asks why an empty one is empty nor changes a project another
-// writer holds.
+// that fails any other way leaves the list as it was. So does a write that fails,
+// and the stored condition then goes on saying that the project admits the kinds.
+// The withdrawal opens no list, and it neither asks why an empty one is empty nor
+// changes a project another writer holds.
 func TestTenantProjectIsTakenBackAlone(t *testing.T) {
 	ctx := context.Background()
 	isApplicationList := func(list client.ObjectList) bool {
@@ -726,6 +727,7 @@ func TestTenantProjectIsTakenBackAlone(t *testing.T) {
 		return apierrors.NewForbidden(schema.GroupResource{Resource: resource}, "", errors.New("no grant"))
 	}
 	timedOut := apierrors.NewServerTimeout(schema.GroupResource{Resource: "anything"}, "read", 1)
+	changed := apierrors.NewConflict(schema.GroupResource{Resource: "appprojects"}, "", errors.New("it has been modified"))
 	switchTo := func(value string) func(*testing.T, client.Client, *platformv1alpha1.Platform) {
 		return func(t *testing.T, cl client.Client, _ *platformv1alpha1.Platform) {
 			t.Helper()
@@ -756,6 +758,7 @@ func TestTenantProjectIsTakenBackAlone(t *testing.T) {
 		{name: "the operator may not list the Applications", funcs: failApplications(forbidden("applications")), reason: "ReadForbidden", mentions: "applications"},
 		{name: "the switch does not read for now", funcs: failSwitch(timedOut), err: timedOut, open: true, reason: "Admitted"},
 		{name: "the Applications do not read for now", funcs: failApplications(timedOut), err: timedOut, open: true, reason: "Admitted"},
+		{name: "the project cannot be written", change: switchTo("false"), funcs: refuseProjectPatch(changed), err: changed, open: true, reason: "Admitted"},
 		{name: "another writer holds the project", open: true, reason: "Admitted",
 			change: func(t *testing.T, cl client.Client, p *platformv1alpha1.Platform) {
 				t.Helper()
@@ -914,6 +917,58 @@ func TestAPassTakesTheListBackBeforeItsFirstStep(t *testing.T) {
 			})
 		}
 	}
+}
+
+// TestAWithdrawalThatFailsHoldsUpNoStep: a pass whose withdrawal the API server
+// refuses runs its steps all the same, and the last of them, which writes the whole
+// project, empties the list.
+func TestAWithdrawalThatFailsHoldsUpNoStep(t *testing.T) {
+	ctx := context.Background()
+	s := syncIdentityScheme(t)
+	p := syncIdentityPlatform(isolationVCluster)
+	p.Finalizers = []string{finalizerName}
+	cl := fake.NewClientBuilder().WithScheme(s).WithStatusSubresource(p).WithObjects(p, argoCDSettings("true")).Build()
+	r := &PlatformReconciler{Client: cl, Scheme: s, VClusterCfg: testVClusterCfg}
+	if err := r.ensureAppProject(ctx, p); err != nil {
+		t.Fatalf("ensureAppProject: %v", err)
+	}
+	if err := cl.Update(ctx, argoCDSettings("false")); err != nil {
+		t.Fatalf("turn the switch off: %v", err)
+	}
+	refusals := 0
+	refuse := refuseProjectPatch(errors.New("the API server refused the patch"))
+	r.Client = interceptor.NewClient(cl, interceptor.Funcs{Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+		err := refuse.Patch(ctx, c, obj, patch, opts...)
+		if err != nil {
+			refusals++
+		}
+		return err
+	}})
+	// With no vcluster client the pass ends once its steps have run.
+	if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(p)}); !errors.Is(err, errVClusterFactoryUnset) {
+		t.Fatalf("Reconcile: %v, want the pass to end at the vcluster tier", err)
+	}
+	if refusals != 1 {
+		t.Fatalf("the API server refused %d patches of the project, want the withdrawal's alone", refusals)
+	}
+	if got := projectClusterScopedKinds(t, cl, p); len(got) != 0 {
+		t.Errorf("after a pass whose withdrawal was refused the project admits %v", got)
+	}
+	stored := &platformv1alpha1.Platform{}
+	if err := cl.Get(ctx, client.ObjectKeyFromObject(p), stored); err != nil {
+		t.Fatalf("get the Platform: %v", err)
+	}
+	checkAdmittedCondition(t, stored, metav1.ConditionFalse, "SyncImpersonationOff", argoCDImpersonationKey)
+}
+
+// refuseProjectPatch answers every patch of a project with err.
+func refuseProjectPatch(err error) interceptor.Funcs {
+	return interceptor.Funcs{Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+		if obj.GetObjectKind().GroupVersionKind() == appProjectGVK {
+			return err
+		}
+		return c.Patch(ctx, obj, patch, opts...)
+	}}
 }
 
 // TestTenantProjectIsNotOpenedUnread: a pass that cannot read the impersonation
