@@ -348,6 +348,15 @@ type PlatformStatus struct {
 	// +optional
 	IamRoleArn string `json:"iamRoleArn,omitempty"`
 
+	// PermissionsBoundaryArn is the permissions boundary the operator is
+	// configured to create status.iamRoleArn with. It comes from that
+	// configuration and never from the role, so an audit that compares the two
+	// finds a role that carries another boundary, or none. Each pass that
+	// finishes writes it together with status.iamRoleArn. Empty next to that
+	// ARN means it is not recorded yet, never that the role needs no boundary.
+	// +optional
+	PermissionsBoundaryArn string `json:"permissionsBoundaryArn,omitempty"`
+
 	// SessionRoleArn is the per-Platform attribution session role, created when
 	// spec.attribution is set. Empty when attribution is off.
 	// +optional
