@@ -12,6 +12,7 @@ import (
 	"go/token"
 	"io/fs"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"regexp"
@@ -73,8 +74,9 @@ var networkPolicySpecTypes = map[string]bool{
 
 // networkPolicySpecFields are the fields of those types that nothing else the
 // operator writes has. A file can write one of them on a policy another file
-// built, or read from the API server, without naming a type. The Go types of
-// Cilium's policies, and of the other network policy kinds, have the same ones.
+// built, or read from the API server, without naming a type. A Go type of another
+// policy kind, such as Cilium's, is seen where a file writes a field of the same
+// name, and not by the fields it has of its own.
 var networkPolicySpecFields = map[string]bool{
 	"PolicyTypes":       true,
 	"PodSelector":       true,
@@ -173,11 +175,19 @@ func isAuthorizationType(expr ast.Expr, sc scope) bool {
 //     assignment, or in a call that sets or removes it;
 //   - one of those keys in a JSON or YAML document, or a JSON patch's path.
 //
-// Reading any of them, or building a NetworkPolicy to delete it, is not a write.
+// Reading any of them, or building a NetworkPolicy to delete it, is not a write. Nor
+// is a field or a key of the same name in something else, where the file itself shows
+// what it is: another Kubernetes API type's, such as a pod affinity's
+// NamespaceSelector, a load balancer's Ingress, or a chart value's ingress, which is
+// no list.
 func writesNetworkPolicy(file *ast.File, sc scope) bool {
 	isKey := func(expr ast.Expr) bool {
 		value, ok := sc.stringValue(expr)
 		return ok && networkPolicyKeys[value]
+	}
+	setsKey := func(key, value ast.Expr) bool {
+		name, _ := sc.stringValue(key)
+		return isKey(key) && (name != "ingress" && name != "egress" || !isScalarOrMap(value))
 	}
 	isField := func(expr ast.Expr) bool {
 		id, ok := expr.(*ast.Ident)
@@ -203,7 +213,7 @@ func writesNetworkPolicy(file *ast.File, sc scope) bool {
 		case *ast.CompositeLit:
 			for _, elt := range x.Elts {
 				kv, keyed := elt.(*ast.KeyValueExpr)
-				if keyed && (isKey(kv.Key) || isField(kv.Key)) {
+				if keyed && (setsKey(kv.Key, kv.Value) || isField(kv.Key) && !sc.isOtherKubernetesType(x.Type)) {
 					found = true
 				}
 				if isPolicy(x.Type) && (!keyed || isIdent(kv.Key, "Spec")) {
@@ -211,8 +221,8 @@ func writesNetworkPolicy(file *ast.File, sc scope) bool {
 				}
 			}
 		case *ast.AssignStmt:
-			for _, lhs := range x.Lhs {
-				if ix, ok := lhs.(*ast.IndexExpr); ok && isKey(ix.Index) {
+			for i, lhs := range x.Lhs {
+				if ix, ok := lhs.(*ast.IndexExpr); ok && (len(x.Rhs) != len(x.Lhs) && isKey(ix.Index) || len(x.Rhs) == len(x.Lhs) && setsKey(ix.Index, x.Rhs[i])) {
 					found = true
 				}
 				found = found || selectsThrough(lhs, networkPolicySpecFields)
@@ -229,12 +239,31 @@ func writesNetworkPolicy(file *ast.File, sc scope) bool {
 	return found
 }
 
+// isScalarOrMap reports whether an expression is written out as a string, a number, a
+// boolean or a map, none of which is a policy's list of rules.
+func isScalarOrMap(expr ast.Expr) bool {
+	switch x := expr.(type) {
+	case *ast.BasicLit:
+		return true
+	case *ast.Ident:
+		return x.Name == "true" || x.Name == "false"
+	case *ast.CompositeLit:
+		_, isMap := x.Type.(*ast.MapType)
+		return isMap
+	}
+	return false
+}
+
 // selectsThrough reports whether an expression reaches what it names through one
-// of fields: np.Spec.Egress, np.Spec.Egress[0].To, *peer.IPBlock.
+// of fields: np.Spec.Egress, np.Spec.Egress[0].To, *peer.IPBlock. A load balancer's
+// Ingress is where it is reached, not a rule.
 func selectsThrough(expr ast.Expr, fields map[string]bool) bool {
 	for {
 		switch x := expr.(type) {
 		case *ast.SelectorExpr:
+			if of, ok := x.X.(*ast.SelectorExpr); ok && of.Sel.Name == "LoadBalancer" {
+				return false
+			}
 			if fields[x.Sel.Name] {
 				return true
 			}
@@ -299,15 +328,45 @@ func isIdent(expr ast.Expr, name string) bool {
 	return ok && id.Name == name
 }
 
-// authorizationRenderers walks internal/ and returns the module-relative path
-// of every non-test Go file that renders an authorization document, plus the
-// number of files it parsed.
+// authorizationRenderers returns the module-relative paths of the files under
+// internal/ that render an authorization document, and how many files it judged. A file
+// that only declares values is not among them: it has no statement for a floor to cover,
+// and the gate refuses a floor on a file it has no coverage of.
 func authorizationRenderers(t *testing.T) ([]string, int) {
 	t.Helper()
 	consts := moduleStringConstants(t)
 	return internalFilesWhere(t, func(pkgPath string, file *ast.File) bool {
-		return rendersAuthorization(file, pkgPath, consts)
+		return hasStatements(file) && rendersAuthorization(file, pkgPath, consts)
 	})
+}
+
+// hasStatements reports whether a file has a function with anything in its body.
+func hasStatements(file *ast.File) bool {
+	found := false
+	ast.Inspect(file, func(n ast.Node) bool {
+		if block, ok := n.(*ast.BlockStmt); ok && len(block.List) > 0 {
+			found = true
+		}
+		return !found
+	})
+	return found
+}
+
+func TestHasStatements(t *testing.T) {
+	for src, want := range map[string]bool{
+		"package x\nvar allowed = []string{\"443\"}": false,
+		"package x\nfunc f() {}":                     false,
+		"package x\nfunc f() { g() }":                true,
+		"package x\nvar f = func() { g() }":          true,
+	} {
+		file, err := parser.ParseFile(token.NewFileSet(), "x.go", src, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := hasStatements(file); got != want {
+			t.Errorf("hasStatements(%q) = %v, want %v", src, got, want)
+		}
+	}
 }
 
 // internalFilesWhere is filesWhere over internal/.
@@ -370,7 +429,7 @@ func TestAuthorizationRenderersCarryTheFileFloor(t *testing.T) {
 	for _, path := range renderers {
 		floor, ok := floors.fileFloors[path]
 		if !ok {
-			t.Errorf("%s renders an authorization document and has no fileFloors entry; add it at 100", path)
+			t.Errorf("%s renders an authorization document and has no fileFloors entry; add it at 100, or narrow rendersAuthorization if it renders none", path)
 			continue
 		}
 		if floor != 100 {
@@ -380,23 +439,26 @@ func TestAuthorizationRenderersCarryTheFileFloor(t *testing.T) {
 	t.Logf("%d authorization renderers in %d files examined under internal/", len(renderers), examined)
 }
 
-// TestAuthorizationIsRenderedUnderInternal fails on an authorization renderer in
-// the module's other packages, the operator's command among them. The gate
-// measures internal/ alone, so no floor would hold one there.
+// TestAuthorizationIsRenderedUnderInternal fails on an authorization renderer anywhere
+// else in the module, the operator's command among it. The gate measures internal/
+// alone, so no floor would hold one there. test/ holds what the tests run against, and
+// no part of the operator.
 func TestAuthorizationIsRenderedUnderInternal(t *testing.T) {
-	consts := moduleStringConstants(t)
-	examined := 0
-	for _, dir := range []string{"api", "cmd", "hack"} {
-		renderers, n := filesWhere(t, dir, func(pkgPath string, file *ast.File) bool {
-			return rendersAuthorization(file, pkgPath, consts)
-		})
-		examined += n
-		for _, path := range renderers {
-			t.Errorf("%s renders an authorization document outside internal/, where no coverage is measured; move it there", path)
+	consts, module := moduleStringConstants(t), modulePath(t)
+	outside := 0
+	renderers, _ := filesWhere(t, ".", func(pkgPath string, file *ast.File) bool {
+		top, _, _ := strings.Cut(strings.TrimPrefix(pkgPath, module+"/"), "/")
+		if top == "internal" || top == "test" {
+			return false
 		}
+		outside++
+		return rendersAuthorization(file, pkgPath, consts)
+	})
+	for _, path := range renderers {
+		t.Errorf("%s renders an authorization document outside internal/, where no coverage is measured; move it there, or narrow rendersAuthorization if it renders none", path)
 	}
-	if examined == 0 {
-		t.Fatal("parsed no Go files in the module's other packages; the walk found nothing to judge")
+	if outside == 0 {
+		t.Fatal("parsed no Go files outside internal/; the walk found nothing to judge")
 	}
 }
 
@@ -410,10 +472,10 @@ func holdsAuthorizationDocument(body string) bool {
 	return authorizationDocument.MatchString(body) || networkPolicyDocument.MatchString("\n"+body)
 }
 
-// TestNoAuthorizationDocumentIsKeptOutsideGo fails on one in a file the operator
-// could embed. The gate measures Go statements, so no floor would hold it, and
-// the detector reads Go alone.
-func TestNoAuthorizationDocumentIsKeptOutsideGo(t *testing.T) {
+// TestNoEmbeddedFileHoldsAnAuthorizationDocument fails on one in a file the module's
+// binaries embed, wherever it is kept. The gate measures Go statements, so no floor
+// would hold it, and the detector reads Go alone.
+func TestNoEmbeddedFileHoldsAnAuthorizationDocument(t *testing.T) {
 	for body, want := range map[string]bool{
 		"podSelector: {}\n": true,
 		"kind: CiliumNetworkPolicy\nspec:\n  egress:\n    - {}\n": true,
@@ -427,28 +489,23 @@ func TestNoAuthorizationDocumentIsKeptOutsideGo(t *testing.T) {
 			t.Errorf("holdsAuthorizationDocument(%q) = %v, want %v", body, got, want)
 		}
 	}
-	for _, dir := range []string{"api", "cmd", "hack", "internal"} {
-		root := filepath.Join(moduleRoot, dir)
-		err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
-			switch {
-			case err != nil:
-				return err
-			case d.IsDir() && d.Name() == "testdata":
-				return filepath.SkipDir
-			case d.IsDir() || strings.HasSuffix(path, ".go"):
-				return nil
-			}
-			body, err := os.ReadFile(path)
-			if err != nil {
-				return err
-			}
-			if holdsAuthorizationDocument(string(body)) {
-				t.Errorf("%s holds an authorization document, where no coverage is measured; render it in Go under internal/", path)
-			}
-			return nil
-		})
+	list := exec.Command("go", "list", "-f", `{{range .EmbedFiles}}{{$.Dir}}/{{.}}{{"\n"}}{{end}}`, "./...")
+	list.Dir = moduleRoot
+	out, err := list.Output()
+	if err != nil {
+		t.Fatalf("list the files the module embeds: %v", err)
+	}
+	embedded := strings.Fields(string(out))
+	if len(embedded) == 0 {
+		t.Fatal("found no embedded file, and agentctl embeds its model defaults")
+	}
+	for _, path := range embedded {
+		body, err := os.ReadFile(path)
 		if err != nil {
-			t.Fatalf("walk %s: %v", root, err)
+			t.Fatal(err)
+		}
+		if holdsAuthorizationDocument(string(body)) {
+			t.Errorf("%s holds an authorization document and is embedded, where no coverage is measured; render it in Go under internal/", path)
 		}
 	}
 }
@@ -563,6 +620,11 @@ var _ = &networkingv1.NetworkPolicy{ObjectMeta: named("x")}`, false},
 import networkingv1 "k8s.io/api/networking/v1"
 func f() { remove(&networkingv1.NetworkPolicy{ObjectMeta: named("x")}) }
 func g() { deploy := fetch(); deploy.Spec = built() }`, false},
+		{"a pod affinity's namespaces", `package x
+import corev1 "k8s.io/api/core/v1"
+var _ = corev1.PodAffinityTerm{NamespaceSelector: everywhere()}`, false},
+		{"a load balancer's address handed on", `package x
+func f() { svc := fetch(); address(&svc.Status.LoadBalancer.Ingress[0]) }`, false},
 		{"network policy only read", `package x
 import networkingv1 "k8s.io/api/networking/v1"
 func f(np *networkingv1.NetworkPolicy) int { return len(np.Spec.Egress) }`, false},
@@ -591,6 +653,10 @@ func f(obj map[string]any) { unstructured.RemoveNestedField(obj, "spec", "ingres
 func f(spec map[string]any) { delete(spec, "egress") }`, true},
 		{"network policy as an unstructured object", `package x
 var _ = map[string]any{"podSelector": map[string]any{}}`, true},
+		{"a chart value named ingress", `package x
+var _ = map[string]any{"ingress": map[string]any{"enabled": false}, "egress": 0.09}`, false},
+		{"a chart value named ingress, assigned", `package x
+func f(values map[string]any) { values["ingress"] = false }`, false},
 		{"cilium endpoint selector only read", `package x
 func f(spec map[string]any) any { return spec["endpointSelector"] }`, false},
 		{"cilium egress only read, by a nested-field helper", `package x
@@ -705,6 +771,17 @@ func (sc scope) namesType(expr ast.Expr, paths []string, types map[string]bool) 
 		return ok && types[x.Sel.Name] && slices.Contains(paths, sc.imported[pkg.Name])
 	}
 	return false
+}
+
+// isOtherKubernetesType reports whether an expression names a type of a Kubernetes API
+// group other than networking's.
+func (sc scope) isOtherKubernetesType(expr ast.Expr) bool {
+	sel, ok := expr.(*ast.SelectorExpr)
+	if !ok {
+		return false
+	}
+	pkg, ok := sel.X.(*ast.Ident)
+	return ok && strings.HasPrefix(sc.imported[pkg.Name], "k8s.io/api/") && !slices.Contains(networkingAPIPaths, sc.imported[pkg.Name])
 }
 
 // stringValue is the string a constant expression spells out: a string

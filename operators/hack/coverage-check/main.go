@@ -49,8 +49,9 @@ import (
 //
 //   - each Platform namespace's tenant egress, gateway egress, and tenant
 //     ingress with the metrics scrapers it admits;
-//   - each fleet's, sandbox pool worker's, metrics bridge's and session pod's;
-//   - the vcluster control plane's egress and its API access.
+//   - each fleet's, sandbox pool's, metrics bridge's and session's;
+//   - the vcluster control plane's egress, and the namespace's to the
+//     vcluster's own API server and DNS.
 //
 // Together they are the tenant isolation boundary; a single uncovered branch
 // there is an unproven security control.
@@ -63,15 +64,16 @@ import (
 // Allow. A file that renders an authorization document belongs here: an IAM,
 // KMS or S3 policy, Kubernetes RBAC, or a network policy, which authorizes
 // traffic, as a NetworkPolicy or a CiliumNetworkPolicy. One that only reads
-// them, or deletes one by name, does not. Each network policy renderer sits in
-// a file of its own beside the reconciler that calls it, so an entry holds the
+// them, or deletes one by name, does not. The network policy renderers sit in
+// files apart from the reconcilers that call them, so an entry holds the
 // renderers without the reconcilers around them, and metrics_scrapers.go also
 // the scraper list's parser, at the same floor.
 // TestAuthorizationRenderersCarryTheFileFloor parses internal/ and fails when a
 // file it detects rendering one has no entry at 100. The gate measures Go under
 // internal/, so TestAuthorizationIsRenderedUnderInternal fails on a renderer in
-// the module's other packages, and TestNoAuthorizationDocumentIsKeptOutsideGo on
-// a document in a file the operator could embed.
+// the module's other packages, and
+// TestNoEmbeddedFileHoldsAnAuthorizationDocument on a document the module's
+// binaries embed.
 //
 // One file is here for what it enforces rather than what it authorizes: the
 // model gateway reconciler. It sets the Bedrock guardrail where each guarded
