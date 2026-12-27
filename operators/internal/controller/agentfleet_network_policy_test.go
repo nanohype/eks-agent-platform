@@ -46,10 +46,10 @@ func TestFleetNetworkPolicyAdmitsNoIngressSource(t *testing.T) {
 	}
 }
 
-// TestFleetEgressAllowsTheTenantsFourDestinations: the fleet policy's egress
-// is tenant-egress's without the datastore rule, which tenant-egress alone
-// carries. The two are written apart, one per fleet and one per namespace, so
-// a destination changed in one and not the other fails here.
+// TestFleetEgressAllowsTheTenantsFourDestinations: on the kubernetes engine the
+// fleet policy's egress is tenant-egress's without the datastore rule, which
+// tenant-egress alone carries. The two are written apart, one per fleet and one
+// per namespace, so a destination changed in one and not the other fails here.
 func TestFleetEgressAllowsTheTenantsFourDestinations(t *testing.T) {
 	ctx := context.Background()
 	p := newPlatform(ctrlTestPlatform, "team")

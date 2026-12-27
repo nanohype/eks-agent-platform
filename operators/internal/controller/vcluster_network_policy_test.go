@@ -94,12 +94,13 @@ func asObject(t *testing.T, v interface{}, what string) map[string]interface{} {
 	return m
 }
 
-// TestVClusterPoliciesOnTheKubernetesEngine: the standard twins scope their
-// reach as the Cilium ones do. The control plane's egress selects that pod
-// alone and reaches the host apiserver on 443 and 6443 and kube-dns on 53. The
-// API access reaches the control-plane pod alone on its backend port, and the
-// vcluster's own CoreDNS on its DNS ports. Selecting every pod would hand each
-// tenant workload the host API, which the tier exists to keep from them.
+// TestVClusterPoliciesOnTheKubernetesEngine: a standard policy cannot name the
+// host apiserver, and the operator does not know its address, so the control
+// plane's egress opens 443 and 6443 on any address, and kube-dns on 53. It selects
+// that pod alone: selecting every pod would hand each tenant workload the host
+// API, which the tier exists to keep from them, and any other service on those two
+// ports. The API access reaches the control-plane pod alone on its backend port,
+// and the vcluster's own CoreDNS on its DNS ports.
 func TestVClusterPoliciesOnTheKubernetesEngine(t *testing.T) {
 	ctx := context.Background()
 	p := newPlatform(ctrlTestPlatform, "team")
@@ -119,12 +120,13 @@ func TestVClusterPoliciesOnTheKubernetesEngine(t *testing.T) {
 	if len(cp.Spec.Egress) != 2 {
 		t.Fatalf("vcluster-control-plane carries %d egress rules, want the host apiserver and kube-dns: %+v", len(cp.Spec.Egress), cp.Spec.Egress)
 	}
+	if to := cp.Spec.Egress[0].To; len(to) != 1 || to[0].IPBlock == nil || to[0].IPBlock.CIDR != "0.0.0.0/0" {
+		t.Errorf("the host apiserver rule reaches %+v, want any address", to)
+	}
 	if got := policyPorts(cp.Spec.Egress[0].Ports); !slices.Equal(got, []string{"443/TCP", "6443/TCP"}) {
 		t.Errorf("the host apiserver rule opens %v, want 443 and 6443 over TCP alone", got)
 	}
-	if got := policyPorts(cp.Spec.Egress[1].Ports); !slices.Equal(got, []string{"53/UDP", "53/TCP"}) {
-		t.Errorf("the DNS rule opens %v, want 53 over UDP and TCP", got)
-	}
+	assertKubeDNSRule(t, "vcluster-control-plane", cp.Spec.Egress[1])
 
 	access := fetchPolicy(t, cl, p, "vcluster-api-access")
 	if len(access.Spec.Egress) != 2 {
@@ -135,18 +137,14 @@ func TestVClusterPoliciesOnTheKubernetesEngine(t *testing.T) {
 		!maps.Equal(toAPI.To[0].PodSelector.MatchLabels, vclusterControlPlaneSelector()) {
 		t.Errorf("the API rule reaches %+v, want the control-plane pod alone, %v", toAPI.To, vclusterControlPlaneSelector())
 	}
-	if got := policyPorts(toAPI.Ports); !slices.Equal(got, []string{fmt.Sprintf("%d/TCP", vclusterAPIBackendPort)}) {
-		t.Errorf("the API rule opens %v, want the backend port %d over TCP alone", got, vclusterAPIBackendPort)
+	if got := policyPorts(toAPI.Ports); !slices.Equal(got, []string{"8443/TCP"}) {
+		t.Errorf("the API rule opens %v, want the backend port 8443 over TCP alone", got)
 	}
 	if len(toDNS.To) != 1 || toDNS.To[0].PodSelector == nil || toDNS.To[0].NamespaceSelector != nil ||
-		!maps.Equal(toDNS.To[0].PodSelector.MatchLabels, map[string]string{"k8s-app": vclusterDNSLabel}) {
+		!maps.Equal(toDNS.To[0].PodSelector.MatchLabels, map[string]string{"k8s-app": "vcluster-kube-dns"}) {
 		t.Errorf("the DNS rule reaches %+v, want the vcluster's own CoreDNS", toDNS.To)
 	}
-	wantDNS := make([]string, 0, 2*len(vclusterDNSBackendPorts))
-	for _, port := range vclusterDNSBackendPorts {
-		wantDNS = append(wantDNS, fmt.Sprintf("%d/UDP", port), fmt.Sprintf("%d/TCP", port))
-	}
-	if got := policyPorts(toDNS.Ports); !slices.Equal(got, wantDNS) {
-		t.Errorf("the DNS rule opens %v, want %v", got, wantDNS)
+	if got := policyPorts(toDNS.Ports); !slices.Equal(got, []string{"1053/UDP", "1053/TCP", "53/UDP", "53/TCP"}) {
+		t.Errorf("the DNS rule opens %v, want 1053 and 53, each over UDP and TCP", got)
 	}
 }

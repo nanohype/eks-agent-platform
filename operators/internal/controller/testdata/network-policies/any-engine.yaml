@@ -1,5 +1,5 @@
-# Every network policy the operator writes on either engine, for the Platform, fleet,
-# sandbox pool and session that network_policy_record_test.go reconciles.
+# The network policies the operator writes the same on both engines, for the Platform,
+# fleet, sandbox pool and session that network_policy_record_test.go reconciles.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -12,6 +12,7 @@ metadata:
     app.kubernetes.io/component: tenant
     app.kubernetes.io/managed-by: eks-agent-platform
     app.kubernetes.io/part-of: eks-agent-platform
+    platform.nanohype.dev/environment: production
     platform.nanohype.dev/team: team
 spec:
   # Every pod in the tenant namespace.
@@ -50,8 +51,8 @@ spec:
         - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: kube-system}}
           podSelector: {matchLabels: {k8s-app: kube-dns}}
       ports: [{port: 53, protocol: UDP}, {port: 53, protocol: TCP}]
-    # HTTPS to any address but the instance-metadata endpoint, whose credentials are the
-    # node's.
+    # HTTPS to any address, Bedrock's among them, but the instance-metadata endpoint,
+    # whose credentials are the node's.
     - to: [{ipBlock: {cidr: 0.0.0.0/0, except: [169.254.169.254/32]}}]
       ports: [{port: 443, protocol: TCP}]
 ---
@@ -80,8 +81,8 @@ spec:
         - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: kube-system}}
           podSelector: {matchLabels: {k8s-app: kube-dns}}
       ports: [{port: 53, protocol: UDP}, {port: 53, protocol: TCP}]
-    # HTTPS to any address but the instance-metadata endpoint, whose credentials are the
-    # node's.
+    # HTTPS to any address, Bedrock's among them, but the instance-metadata endpoint,
+    # whose credentials are the node's.
     - to: [{ipBlock: {cidr: 0.0.0.0/0, except: [169.254.169.254/32]}}]
       ports: [{port: 443, protocol: TCP}]
 ---
@@ -106,7 +107,7 @@ spec:
         - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: kube-system}}
           podSelector: {matchLabels: {k8s-app: kube-dns}}
       ports: [{port: 53, protocol: UDP}, {port: 53, protocol: TCP}]
-    # HTTPS to any address but the instance-metadata endpoint, whose credentials are the
-    # node's.
+    # HTTPS to any address, Bedrock's among them, but the instance-metadata endpoint,
+    # whose credentials are the node's.
     - to: [{ipBlock: {cidr: 0.0.0.0/0, except: [169.254.169.254/32]}}]
       ports: [{port: 443, protocol: TCP}]

@@ -11,6 +11,7 @@ metadata:
     app.kubernetes.io/component: tenant
     app.kubernetes.io/managed-by: eks-agent-platform
     app.kubernetes.io/part-of: eks-agent-platform
+    platform.nanohype.dev/environment: production
     platform.nanohype.dev/team: team
 spec:
   # The vcluster's control plane, whose syncer writes to the host.
@@ -35,6 +36,7 @@ metadata:
     app.kubernetes.io/component: tenant
     app.kubernetes.io/managed-by: eks-agent-platform
     app.kubernetes.io/part-of: eks-agent-platform
+    platform.nanohype.dev/environment: production
     platform.nanohype.dev/team: team
 spec:
   # Every pod in the tenant namespace.

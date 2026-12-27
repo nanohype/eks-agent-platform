@@ -13,6 +13,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -24,9 +25,9 @@ import (
 //
 // A NetworkPolicy that omits Ingress from PolicyTypes does not deny ingress —
 // it says nothing about ingress, which reads identically to a correct policy
-// and differs in exactly the way that matters. AgentFleet, AgentSandbox and
-// SandboxPool pods each carry their own deny-all, so the pods this covers that
-// nothing else does are the tenant's own application pods.
+// and differs in exactly the way that matters. This policy selects every pod in
+// the namespace, and it is the only one the operator writes that holds the
+// tenant's own application pods at ingress.
 func TestTenantIngressPolicyDeniesByDefault(t *testing.T) {
 	scraper := MetricsScraper{Namespace: "otel-agent"}
 	np := renderTenantIngress(t, &PlatformReconciler{TenantMetricsScrapers: []MetricsScraper{scraper}})
@@ -54,22 +55,14 @@ func TestTenantIngressPolicyDeniesByDefault(t *testing.T) {
 	if len(np.Spec.Ingress) != 2 {
 		t.Fatalf("tenant-ingress carries %d rules, want the gateway's and the scrapers': %+v", len(np.Spec.Ingress), np.Spec.Ingress)
 	}
-	var sameNamespaceGateway bool
-	for _, peer := range np.Spec.Ingress[0].From {
-		// No NamespaceSelector means this namespace. Scoped to the gateway
-		// port: an application pod may reach its own Envoy, and the egress rule
-		// that lets it send is useless without this.
-		if peer.NamespaceSelector == nil && peer.PodSelector != nil {
-			for _, port := range np.Spec.Ingress[0].Ports {
-				if port.Port != nil && port.Port.IntValue() == 8080 {
-					sameNamespaceGateway = true
-				}
-			}
-		}
-	}
-	if !sameNamespaceGateway {
-		t.Errorf("tenant-ingress does not allow same-namespace ingress to the gateway on 8080; "+
-			"model calls would time out against a Gateway reporting healthy (rules: %+v)", np.Spec.Ingress)
+	// No NamespaceSelector means this namespace. Scoped to the gateway port: an
+	// application pod may reach its own Envoy, and the egress rule that lets it
+	// send is useless without this.
+	gateway := np.Spec.Ingress[0]
+	if !reflect.DeepEqual(gateway.From, []networkingv1.NetworkPolicyPeer{{PodSelector: &metav1.LabelSelector{}}}) ||
+		!reflect.DeepEqual(policyPorts(gateway.Ports), []string{"8080/TCP"}) {
+		t.Errorf("tenant-ingress admits %+v, want the namespace's own pods to the gateway on 8080 over TCP alone; "+
+			"without it model calls time out against a Gateway reporting healthy", gateway)
 	}
 	if got := scrapersAdmitted(t, np.Spec.Ingress[1]); !reflect.DeepEqual(got, []MetricsScraper{scraper}) {
 		t.Errorf("tenant-ingress admits scrapes from %+v, want the scraper it was given, %+v; a metrics "+
@@ -79,7 +72,8 @@ func TestTenantIngressPolicyDeniesByDefault(t *testing.T) {
 
 // The scrapers the chart lists are the ones admitted, each as it is written:
 // an entry with pod labels admits only the pods in its namespace that carry
-// them, not the namespace.
+// them, not the namespace. Two that name one namespace stay two, since one peer
+// for both would admit pods that neither names.
 func TestTenantIngressPolicyAdmitsEachScraperAsItIsListed(t *testing.T) {
 	scrapers := []MetricsScraper{
 		{Namespace: "monitoring"},
@@ -87,6 +81,7 @@ func TestTenantIngressPolicyAdmitsEachScraperAsItIsListed(t *testing.T) {
 			"app.kubernetes.io/name":     "otel-agent",
 			"app.kubernetes.io/instance": "node",
 		}},
+		{Namespace: "otel-agent", PodLabels: map[string]string{"app.kubernetes.io/name": "target-allocator"}},
 	}
 	np := renderTenantIngress(t, &PlatformReconciler{TenantMetricsScrapers: scrapers})
 

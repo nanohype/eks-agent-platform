@@ -20,11 +20,27 @@ import (
 	agentsv1alpha1 "github.com/nanohype/eks-agent-platform/operators/api/agents/v1alpha1"
 )
 
+// TestAnotherEngineTakesTheStandardPolicies: main hands the reconcilers the network
+// engine as it was set, whatever it says. A NetworkPolicy is what every engine enforces,
+// so under a name that is not Cilium's the operator writes the standard policies. A
+// renderer that wrote them for the kubernetes engine by name would leave a cluster on
+// any other with no egress policy and no error.
+func TestAnotherEngineTakesTheStandardPolicies(t *testing.T) {
+	for _, engine := range []string{"", "calico"} {
+		for _, isolation := range []string{"namespace", isolationVCluster} {
+			t.Run(engine+"/"+isolation, func(t *testing.T) {
+				comparePolicies(t, writtenPolicies(t, restoredPolicies(t, engine, isolation).host), policiesOnRecord(t, kubernetesEngine, isolation))
+			})
+		}
+	}
+}
+
 // TestCiliumPoliciesAreSkippedWhereTheirKindIsNotServed: each Cilium renderer
 // skips a write whose kind the API server does not serve, and returns no error.
 // So under the cilium engine, the default, a cluster without Cilium's CRDs
-// reconciles with neither engine's policy in place: the standard policies stand
-// aside for the engine, and the Cilium ones for the missing kind.
+// reconciles with no egress policy for the namespace, its gateway or its fleets:
+// the standard policies stand aside for the engine, and the Cilium ones for the
+// missing kind.
 //
 // The client answers as a real one does when discovery finds no such kind. The
 // fake client alone stores an unstructured object of any kind, so the writes

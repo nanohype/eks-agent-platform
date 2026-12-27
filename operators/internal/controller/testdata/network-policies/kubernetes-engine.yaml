@@ -11,6 +11,7 @@ metadata:
     app.kubernetes.io/component: tenant
     app.kubernetes.io/managed-by: eks-agent-platform
     app.kubernetes.io/part-of: eks-agent-platform
+    platform.nanohype.dev/environment: production
     platform.nanohype.dev/team: team
 spec:
   # Every pod in the tenant namespace.
@@ -90,6 +91,7 @@ metadata:
     app.kubernetes.io/component: tenant
     app.kubernetes.io/managed-by: eks-agent-platform
     app.kubernetes.io/part-of: eks-agent-platform
+    platform.nanohype.dev/environment: production
     platform.nanohype.dev/team: team
 spec:
   # The model gateway's Envoy proxy, by the labels Envoy Gateway gives it.

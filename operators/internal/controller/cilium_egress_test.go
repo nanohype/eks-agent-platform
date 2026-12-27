@@ -9,13 +9,16 @@ package controller
 import (
 	"context"
 	"maps"
+	"reflect"
 	"sort"
 	"strconv"
+	"strings"
 	"testing"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -36,44 +39,54 @@ func ciliumTestClient(t *testing.T) client.Client {
 	return fake.NewClientBuilder().WithScheme(scheme).Build()
 }
 
+// getCNP reads a policy by the group, version and kind Cilium serves, spelled out: read
+// through ciliumNetworkPolicyGVK, one written under another name would be found by that
+// name, where Cilium reads none.
 func getCNP(t *testing.T, cl client.Client, namespace, name string) *unstructured.Unstructured {
 	t.Helper()
 	u := &unstructured.Unstructured{}
-	u.SetGroupVersionKind(ciliumNetworkPolicyGVK)
+	u.SetGroupVersionKind(schema.GroupVersionKind{Group: "cilium.io", Version: "v2", Kind: "CiliumNetworkPolicy"})
 	if err := cl.Get(context.Background(), types.NamespacedName{Namespace: namespace, Name: name}, u); err != nil {
 		t.Fatalf("get CiliumNetworkPolicy %s/%s: %v", namespace, name, err)
 	}
 	return u
 }
 
+// ciliumPorts is the toPorts of a Cilium rule that opens the ports given, each as
+// number/protocol.
+func ciliumPorts(ports ...string) []interface{} {
+	out := make([]interface{}, 0, len(ports))
+	for _, port := range ports {
+		number, protocol, _ := strings.Cut(port, "/")
+		out = append(out, map[string]interface{}{"port": number, "protocol": protocol})
+	}
+	return []interface{}{map[string]interface{}{"ports": out}}
+}
+
+// rulesToEntities is the rules of a Cilium allow-list that name an entity, which
+// stands for addresses rather than for pods.
+func rulesToEntities(t *testing.T, rules []interface{}) []interface{} {
+	t.Helper()
+	var out []interface{}
+	for i, raw := range rules {
+		if rule := asObject(t, raw, "egress rule "+strconv.Itoa(i)); rule["toEntities"] != nil {
+			out = append(out, rule)
+		}
+	}
+	return out
+}
+
 // TestTenantEgressCiliumRules_AllowsPodIdentityCreds is the regression guard for
 // the bug this whole path fixes: a tenant-runtime pod under cilium must reach
 // the EKS Pod Identity creds endpoint, which is the reserved host entity on TCP
-// 80 — a vanilla NetworkPolicy ipBlock cannot match it.
+// 80 — a vanilla NetworkPolicy ipBlock cannot match it. A Platform that declares
+// nothing has no other rule to an entity, and this one opens that port alone, on
+// the host alone: the kubelet answers on the host too, and an entity beside it
+// would open port 80 on every address that entity stands for.
 func TestTenantEgressCiliumRules_AllowsPodIdentityCreds(t *testing.T) {
-	found := false
-	for _, raw := range tenantEgressCiliumRules(nil, nil) {
-		rule := raw.(map[string]interface{})
-		ents, ok := rule["toEntities"].([]interface{})
-		if !ok {
-			continue
-		}
-		hasHost := false
-		for _, e := range ents {
-			if e == "host" {
-				hasHost = true
-			}
-		}
-		if !hasHost {
-			continue
-		}
-		port := rule["toPorts"].([]interface{})[0].(map[string]interface{})["ports"].([]interface{})[0].(map[string]interface{})
-		if port["port"] == "80" && port["protocol"] == protoTCP {
-			found = true
-		}
-	}
-	if !found {
-		t.Fatal("tenant cilium egress must allow toEntities:[host] on TCP 80 (the Pod Identity creds endpoint)")
+	want := []interface{}{map[string]interface{}{"toEntities": []interface{}{"host"}, "toPorts": ciliumPorts("80/TCP")}}
+	if got := rulesToEntities(t, tenantEgressCiliumRules(nil, nil)); !reflect.DeepEqual(got, want) {
+		t.Fatalf("tenant cilium egress to an entity = %v, want the host on TCP 80 alone (the Pod Identity creds endpoint): %v", got, want)
 	}
 }
 
@@ -184,8 +197,9 @@ func TestTenantEgressCiliumRules_ReachesTheModelGateway(t *testing.T) {
 // calls were denied at the network.
 //
 // The pair of assertions is the actual contract. The gateway must have outbound
-// TLS, and the shared tenant list must NOT — because that is what makes the
-// gateway the only route to a model rather than the preferred one.
+// TLS and nothing else on any address, and the shared tenant list must NOT have it
+// — because that is what makes the gateway an application's only route to a model
+// rather than the preferred one.
 func TestGatewayEgress_ReachesBedrockAndTenantsDoNot(t *testing.T) {
 	tlsFrom := func(rules []interface{}) bool {
 		for _, raw := range rules {
@@ -212,8 +226,9 @@ func TestGatewayEgress_ReachesBedrockAndTenantsDoNot(t *testing.T) {
 		return false
 	}
 
-	if !tlsFrom(gatewayEgressCiliumRules()) {
-		t.Error("the gateway must be allowed outbound TLS — without it every model call is denied at the network while the Gateway reports healthy")
+	want := []interface{}{map[string]interface{}{"toEntities": []interface{}{"all"}, "toPorts": ciliumPorts("443/TCP")}}
+	if got := rulesToEntities(t, gatewayEgressCiliumRules()); !reflect.DeepEqual(got, want) {
+		t.Errorf("the gateway reaches any address by %v, want outbound TLS alone, %v — without it every model call is denied at the network while the Gateway reports healthy", got, want)
 	}
 	if tlsFrom(tenantEgressCiliumRules(nil, nil)) {
 		t.Error("the shared tenant allow-list must not carry 443: that hands every application pod a direct path to Bedrock and demotes the gateway to a convention")
@@ -330,7 +345,7 @@ func TestVClusterAPIAccess_NamesBackendPortsNotServicePorts(t *testing.T) {
 		for _, e := range eps {
 			m, _ := e.(map[string]interface{})
 			labels, _, _ := unstructured.NestedStringMap(m, "matchLabels")
-			if labels["app"] == "vcluster" {
+			if maps.Equal(labels, map[string]string{"app": "vcluster", "release": "vcluster"}) {
 				sawVCluster = true
 			}
 			if labels["k8s:k8s-app"] == "vcluster-kube-dns" {
@@ -343,9 +358,9 @@ func TestVClusterAPIAccess_NamesBackendPortsNotServicePorts(t *testing.T) {
 			pl, _, _ := unstructured.NestedSlice(m, "ports")
 			for _, pe := range pl {
 				pm, _ := pe.(map[string]interface{})
-				if s, ok := pm["port"].(string); ok {
-					ports[s] = true
-				}
+				port, _ := pm["port"].(string)
+				protocol, _ := pm["protocol"].(string)
+				ports[port+"/"+protocol] = true
 			}
 		}
 	}
@@ -367,11 +382,11 @@ func TestVClusterAPIAccess_NamesBackendPortsNotServicePorts(t *testing.T) {
 	if !sawDNS {
 		t.Error(`no rule targets k8s-app "vcluster-kube-dns"; tenant pods resolve through the vcluster's own CoreDNS, not the host resolver`)
 	}
-	if !ports["8443"] {
-		t.Errorf("apiserver backend port 8443 absent (ports=%v). The Service publishes 443, but policy is evaluated after ClusterIP translation", keysOf(ports))
+	if !ports["8443/TCP"] {
+		t.Errorf("apiserver backend port 8443/TCP absent (ports=%v). The Service publishes 443, but policy is evaluated after ClusterIP translation", keysOf(ports))
 	}
-	if !ports["1053"] {
-		t.Errorf("DNS backend port 1053 absent (ports=%v). The Service publishes 53 and targets 1053, because that CoreDNS runs unprivileged", keysOf(ports))
+	if !ports["1053/UDP"] || !ports["1053/TCP"] {
+		t.Errorf("DNS backend port 1053 absent over UDP or TCP (ports=%v). The Service publishes 53 and targets 1053, because that CoreDNS runs unprivileged", keysOf(ports))
 	}
 }
 
