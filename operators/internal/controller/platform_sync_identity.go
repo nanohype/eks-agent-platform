@@ -9,11 +9,14 @@ package controller
 import (
 	"context"
 	"fmt"
+	"slices"
+	"strings"
 
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 
@@ -48,6 +51,12 @@ const (
 	// release.
 	tenantSyncClusterRole = "eks-agent-platform-tenant-sync"
 
+	// tenantNoAccessServiceAccount is who a vcluster-tier Platform's project has
+	// Argo CD write as on any cluster but the Platform's vcluster: a ServiceAccount
+	// name in the tenant namespace on the host that the operator neither creates
+	// nor binds, so it holds no grant.
+	tenantNoAccessServiceAccount = "argocd-no-access"
+
 	// vclusterSyncServiceAccount is the identity the operator's vcluster
 	// Application syncs as, in the tenant namespace on the host. It is not the
 	// tenant's: the Application syncs through a project of its own
@@ -76,17 +85,149 @@ const (
 // sync ServiceAccount inside it, and holds no destination on the host, so no
 // tenant Application writes beside the vcluster's control plane (ADR 0008). A
 // vcluster-tier Platform with no vcluster configured has no destination at all.
+//
+// The vcluster tier's identities end in one for every other cluster, which holds
+// no grant. An Application changed to name another cluster can still be written
+// there (tenantClusterScopedKinds), and where no entry matches, its deletion runs
+// with the Argo CD controller's own rights even with impersonation on.
 func (r *PlatformReconciler) tenantDestinations(p *platformv1alpha1.Platform) (destinations, accounts []interface{}) {
-	server, namespace, account := hostClusterServer, PlatformNamespace(p), tenantSyncServiceAccount
-	if p.Spec.Isolation == isolationVCluster {
-		if r.VClusterCfg.ChartRepoURL == "" {
-			return []interface{}{}, []interface{}{}
-		}
-		server, namespace, account = vclusterInClusterServer(p), "*", metav1.NamespaceSystem+":"+tenantSyncServiceAccount
+	entry := func(server, namespace, account string) interface{} {
+		return map[string]interface{}{"server": server, "namespace": namespace, "defaultServiceAccount": account}
 	}
-	destinations = []interface{}{map[string]interface{}{"server": server, "namespace": namespace}}
-	accounts = []interface{}{map[string]interface{}{"server": server, "namespace": namespace, "defaultServiceAccount": account}}
-	return destinations, accounts
+	if p.Spec.Isolation != isolationVCluster {
+		destinations = []interface{}{map[string]interface{}{"server": hostClusterServer, "namespace": PlatformNamespace(p)}}
+		return destinations, []interface{}{entry(hostClusterServer, PlatformNamespace(p), tenantSyncServiceAccount)}
+	}
+	if r.VClusterCfg.ChartRepoURL == "" {
+		return []interface{}{}, []interface{}{}
+	}
+	destinations = []interface{}{map[string]interface{}{"server": vclusterInClusterServer(p), "namespace": "*"}}
+	return destinations, []interface{}{
+		entry(vclusterInClusterServer(p), "*", metav1.NamespaceSystem+":"+tenantSyncServiceAccount),
+		// Argo CD takes the first entry that matches, so this one comes last.
+		entry("*", "*", PlatformNamespace(p)+":"+tenantNoAccessServiceAccount),
+	}
+}
+
+// tenantClusterScopedKinds is the list of cluster-scoped kinds a Platform's
+// AppProject admits, given its destinations. It is every kind while the
+// Platform's own vcluster is the one destination, Argo CD's sync impersonation is
+// on, and every Application in the project names that vcluster. Otherwise it is
+// empty, and on the vcluster tier the ClusterScopedKindsAdmitted condition says
+// why.
+//
+// Argo CD holds a cluster-scoped kind to this list alone. It checks an
+// Application's destination when it refreshes the Application, not when it
+// writes, so when one is changed to name the host, the rest of a sync already
+// running is written there, and so are the hooks of its deletion. The tenant
+// writes the source both come from, and one ClusterRoleBinding in it would make
+// the tenant cluster-admin on the host.
+//
+// With impersonation on, the project's identity for every cluster but the
+// vcluster holds nothing (tenantDestinations), so neither lands. An Application
+// that already names another cluster keeps the list empty even so. One left from
+// a namespace-tier Platform of the same name, say, whose sync or deletion Argo CD
+// goes on retrying, would land as soon as impersonation was switched off, before
+// the operator's next pass.
+//
+// Inside its vcluster a tenant's syncs run as cluster-admin
+// (ensureVClusterSyncIdentity). Nothing they write there becomes a cluster-scoped
+// object on the host, because the vcluster is granted nothing on the host outside
+// the tenant namespace. scripts/check-vcluster-chart.py holds the pinned chart to
+// that.
+func (r *PlatformReconciler) tenantClusterScopedKinds(ctx context.Context, p *platformv1alpha1.Platform, destinations []interface{}) ([]interface{}, error) {
+	none := []interface{}{}
+	outsideVCluster := func(destination interface{}) bool {
+		d, _ := destination.(map[string]interface{})
+		return d["server"] != vclusterInClusterServer(p)
+	}
+	if len(destinations) == 0 || slices.ContainsFunc(destinations, outsideVCluster) {
+		return none, nil
+	}
+	impersonates, err := r.argoCDImpersonates(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if !impersonates {
+		setClusterScopedKindsAdmitted(p, metav1.ConditionFalse, "SyncImpersonationOff",
+			"the project admits no cluster-scoped kind until Argo CD's sync impersonation is on: "+
+				argoCDImpersonationKey+" in "+argoCDSettingsConfigMap)
+		return none, nil
+	}
+	elsewhere, err := r.applicationsOutsideVCluster(ctx, p)
+	if err != nil {
+		return nil, err
+	}
+	if len(elsewhere) > 0 {
+		setClusterScopedKindsAdmitted(p, metav1.ConditionFalse, "ApplicationElsewhere", fmt.Sprintf(
+			"the project admits no cluster-scoped kind until every Application in it names the Platform's own vcluster: %d do not, %s the first of them",
+			len(elsewhere), elsewhere[0]))
+		return none, nil
+	}
+	setClusterScopedKindsAdmitted(p, metav1.ConditionTrue, "Admitted",
+		"the project admits every cluster-scoped kind, into the Platform's own vcluster")
+	return []interface{}{map[string]interface{}{"group": "*", "kind": "*"}}, nil
+}
+
+// conditionClusterScopedKindsAdmitted reports whether a vcluster-tier Platform's
+// project admits cluster-scoped kinds.
+const conditionClusterScopedKindsAdmitted = "ClusterScopedKindsAdmitted"
+
+func setClusterScopedKindsAdmitted(p *platformv1alpha1.Platform, status metav1.ConditionStatus, reason, message string) {
+	upsertCondition(&p.Status.Conditions, metav1.Condition{
+		Type:               conditionClusterScopedKindsAdmitted,
+		Status:             status,
+		Reason:             reason,
+		Message:            message,
+		LastTransitionTime: metav1.Now(),
+		ObservedGeneration: p.Generation,
+	})
+}
+
+// Where Argo CD keeps the sync impersonation switch.
+const (
+	argoCDSettingsConfigMap = "argocd-cm"
+	argoCDImpersonationKey  = "application.sync.impersonation.enabled"
+)
+
+// argoCDImpersonates reports whether Argo CD's sync impersonation is on. Argo CD
+// takes "true" alone as on, and so does this.
+func (r *PlatformReconciler) argoCDImpersonates(ctx context.Context) (bool, error) {
+	var settings corev1.ConfigMap
+	key := client.ObjectKey{Namespace: argoCDNamespace, Name: argoCDSettingsConfigMap}
+	if err := r.directReads().Get(ctx, key, &settings); client.IgnoreNotFound(err) != nil {
+		return false, fmt.Errorf("read whether Argo CD's sync impersonation is on: %w", err)
+	}
+	return settings.Data[argoCDImpersonationKey] == "true", nil
+}
+
+// applicationsOutsideVCluster names each Application in the Platform's project
+// whose destination is not the Platform's own vcluster, by the server or the name
+// it is registered under (ensureVClusterClusterSecret). It reads argocd alone:
+// the project names no sourceNamespaces, so Argo CD refuses one of its
+// Applications in any other namespace. The manager caches no unstructured object,
+// so the list is what the API server holds now.
+func (r *PlatformReconciler) applicationsOutsideVCluster(ctx context.Context, p *platformv1alpha1.Platform) ([]string, error) {
+	var apps unstructured.UnstructuredList
+	apps.SetGroupVersionKind(argoApplicationListGVK)
+	if err := r.List(ctx, &apps, client.InNamespace(argoCDNamespace)); err != nil {
+		return nil, fmt.Errorf("list the Applications in the Platform's project: %w", err)
+	}
+	var elsewhere []string
+	for i := range apps.Items {
+		app := &apps.Items[i]
+		if project, _, _ := unstructured.NestedString(app.Object, "spec", "project"); project != p.Name {
+			continue
+		}
+		server, _, _ := unstructured.NestedString(app.Object, "spec", "destination", "server")
+		name, _, _ := unstructured.NestedString(app.Object, "spec", "destination", "name")
+		// Argo CD finds a cluster by its server with or without a trailing slash.
+		if strings.TrimRight(server, "/") == vclusterInClusterServer(p) || (server == "" && name == PlatformNamespace(p)) {
+			continue
+		}
+		elsewhere = append(elsewhere, app.GetName())
+	}
+	return elsewhere, nil
 }
 
 // ensureTenantSyncIdentity writes the Platform's sync ServiceAccount and binds it

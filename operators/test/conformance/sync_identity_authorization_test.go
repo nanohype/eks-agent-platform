@@ -25,6 +25,7 @@ import (
 	networkingv1 "k8s.io/api/networking/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/labels"
@@ -517,6 +518,84 @@ func vclusterAuthorizationPlatform(ctx context.Context, t *testing.T, suffix str
 	seedVClusterKubeconfig(ctx, t, p)
 	seedSyncedSA(ctx, t, p)
 	return p
+}
+
+// TestVClusterTierProject_AdmitsClusterScopedKindsWhileArgoCDImpersonates: the
+// operator, holding only the role its markers generate, reads Argo CD's sync
+// impersonation switch and the Applications in the Platform's project, and has the
+// project admit every cluster-scoped kind only while the switch is on and every
+// one of those Applications names the Platform's vcluster. Each pass here is a
+// whole reconcile, so the project is what the installed AppProject schema keeps,
+// and the reason is what the Platform's stored status carries.
+func TestVClusterTierProject_AdmitsClusterScopedKindsWhileArgoCDImpersonates(t *testing.T) {
+	ctx := context.Background()
+	ensureNs(ctx, t)
+	for _, role := range tenantSyncRoles(t) {
+		if err := k8sClient.Create(ctx, role.DeepCopy()); err != nil && !apierrors.IsAlreadyExists(err) {
+			t.Fatalf("install ClusterRole %s: %v", role.Name, err)
+		}
+	}
+	p := vclusterAuthorizationPlatform(ctx, t, "vckinds")
+	r := newVClusterPlatformReconciler(newFakeVCluster())
+	r.Client = actingAs(t, boundServiceAccount(ctx, t, uniqueName(t, "vckindsop"), generatedOperatorRules(t)))
+
+	every := []interface{}{map[string]interface{}{"group": "*", "kind": "*"}}
+	pass := func(when string, want []interface{}, reason, mentions string) {
+		t.Helper()
+		reconcileVCluster(ctx, t, r, p)
+		project := &unstructured.Unstructured{}
+		project.SetGroupVersionKind(schema.GroupVersionKind{Group: "argoproj.io", Version: "v1alpha1", Kind: "AppProject"})
+		if err := k8sClient.Get(ctx, types.NamespacedName{Name: p.Name, Namespace: "argocd"}, project); err != nil {
+			t.Fatalf("%s: get the Platform's project: %v", when, err)
+		}
+		got, _, err := unstructured.NestedSlice(project.Object, "spec", "clusterResourceWhitelist")
+		if err != nil || len(got) != len(want) || (len(want) > 0 && !reflect.DeepEqual(got, want)) {
+			t.Errorf("%s: the project admits cluster-scoped kinds %v (%v), want %v", when, got, err, want)
+		}
+		accounts, _, _ := unstructured.NestedSlice(project.Object, "spec", "destinationServiceAccounts")
+		if len(accounts) == 0 || !reflect.DeepEqual(accounts[len(accounts)-1], map[string]interface{}{
+			"server": "*", "namespace": "*", "defaultServiceAccount": controller.PlatformNamespace(p) + ":argocd-no-access",
+		}) {
+			t.Errorf("%s: the project's destinationServiceAccounts are %v, want the last to name argocd-no-access for every other cluster", when, accounts)
+		}
+		var stored platformv1alpha1.Platform
+		if err := k8sClient.Get(ctx, types.NamespacedName{Name: p.Name, Namespace: p.Namespace}, &stored); err != nil {
+			t.Fatalf("%s: get the Platform: %v", when, err)
+		}
+		cond := apimeta.FindStatusCondition(stored.Status.Conditions, "ClusterScopedKindsAdmitted")
+		if cond == nil || cond.Reason != reason || (cond.Status == metav1.ConditionTrue) != (len(want) > 0) || !strings.Contains(cond.Message, mentions) {
+			t.Errorf("%s: the Platform's ClusterScopedKindsAdmitted condition is %+v, want reason %s naming %q", when, cond, reason, mentions)
+		}
+	}
+	pass("with no argocd-cm", nil, "SyncImpersonationOff", "application.sync.impersonation.enabled")
+
+	settings := &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: "argocd-cm", Namespace: "argocd"},
+		Data:       map[string]string{"application.sync.impersonation.enabled": "true"},
+	}
+	mustCreate(ctx, t, settings)
+	pass("with impersonation on", every, "Admitted", "")
+
+	stray := &unstructured.Unstructured{Object: map[string]interface{}{"spec": map[string]interface{}{
+		"project":     p.Name,
+		"source":      map[string]interface{}{"repoURL": "https://github.com/nanohype/example"},
+		"destination": map[string]interface{}{"server": "https://kubernetes.default.svc", "namespace": controller.PlatformNamespace(p)},
+	}}}
+	stray.SetGroupVersionKind(schema.GroupVersionKind{Group: "argoproj.io", Version: "v1alpha1", Kind: "Application"})
+	stray.SetNamespace("argocd")
+	stray.SetName(uniqueName(t, "stray"))
+	mustCreate(ctx, t, stray)
+	pass("with an Application naming the host", nil, "ApplicationElsewhere", stray.GetName())
+	if err := k8sClient.Delete(ctx, stray); err != nil {
+		t.Fatalf("delete the stray Application: %v", err)
+	}
+	pass("once that Application is gone", every, "Admitted", "")
+
+	settings.Data["application.sync.impersonation.enabled"] = "false"
+	if err := k8sClient.Update(ctx, settings); err != nil {
+		t.Fatalf("switch impersonation off: %v", err)
+	}
+	pass("with impersonation off again", nil, "SyncImpersonationOff", "application.sync.impersonation.enabled")
 }
 
 // TestSyncIdentity_VClusterTierUnderTheAPIServersAuthorization: on the vcluster

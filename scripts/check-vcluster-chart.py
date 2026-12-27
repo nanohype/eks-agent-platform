@@ -54,7 +54,15 @@ WHAT IT DOES
        object's kind, and nothing else, so it holds no more than the chart it
        installs needs. It must not be aggregated, since the API server would
        replace its rules with those of every ClusterRole its selector matches.
-       The ClusterRoles the operator binds must be the ones the chart ships.
+       The ClusterRoles the operator binds must be the ones the chart ships;
+    6. fails a render that grants the vcluster anything on the host outside the
+       tenant namespace: a ClusterRoleBinding, or a RoleBinding written to
+       another namespace, which the chart's own platform-rbac.yaml can do. The
+       vcluster tier's Platform project admits every cluster-scoped kind, on the
+       premise that what a tenant writes inside its vcluster stays there, and a
+       vcluster granted no more than its own namespace is what makes that true.
+       The inventory lists names, not what they grant or where, so --write
+       refuses to record such a render.
 
 Refresh the inventory with --write after reviewing the diff.
 """
@@ -261,6 +269,30 @@ def sync_identity_grants() -> tuple[set[tuple[str, str, str]], list[str], bool]:
     return grants(role.get("rules")), unshipped, "aggregationRule" in role
 
 
+def grants_outside_namespace(docs: list[dict]) -> list[str]:
+    """Each rendered binding that grants something outside the tenant namespace.
+
+    A RoleBinding grants inside the namespace it is written to, even one that
+    refers to a ClusterRole, so only a ClusterRoleBinding, or a RoleBinding
+    written to another namespace, reaches past the tenant's. An object that names
+    no namespace is installed into the release's."""
+    out = []
+    for d in docs:
+        kind, meta = d["kind"], d["metadata"]
+        namespace = meta.get("namespace") or NAMESPACE
+        if kind == "ClusterRoleBinding":
+            where = "across the cluster"
+        elif kind == "RoleBinding" and namespace != NAMESPACE:
+            where = f"in namespace {namespace}"
+        else:
+            continue
+        ref = d.get("roleRef") or {}
+        subjects = ", ".join(f"{s.get('kind')} {s.get('name')}" for s in d.get("subjects") or [])
+        out.append(f"{kind} {meta['name']} grants {ref.get('kind')} {ref.get('name')} "
+                   f"to {subjects or 'no subject'} {where}")
+    return out
+
+
 def main() -> int:
 
     ap = argparse.ArgumentParser(description=__doc__)
@@ -328,6 +360,20 @@ def main() -> int:
         print(f"  FAIL  an operator given no --vcluster-chart-version installs vcluster@{fallback}, which this")
         print(f"        gate does not render. Set the fallback in {MAIN_GO.relative_to(REPO_ROOT)} to {version}.")
         sync_failed = True
+
+    outside = grants_outside_namespace(docs)
+    for grant in outside:
+        print(f"  FAIL  the vcluster is granted host access outside its tenant namespace: {grant}.")
+    if outside:
+        print("        The vcluster tier's Platform project admits every cluster-scoped kind, because what a")
+        print("        tenant writes inside its vcluster stays there. This grant ends that. Turn off the")
+        print("        value that renders it, or narrow tenantClusterScopedKinds first.")
+        if args.write:
+            print(f"  FAIL  {INVENTORY.relative_to(REPO_ROOT)} is left as it was: --write records no such render")
+            return 1
+    else:
+        print("  ok    the vcluster is granted nothing on the host outside its tenant namespace")
+    sync_failed = sync_failed or bool(outside)
 
     if args.write:
         # Preserve the review record; only the object list is regenerated.

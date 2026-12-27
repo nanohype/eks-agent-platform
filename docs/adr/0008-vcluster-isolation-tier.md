@@ -394,6 +394,16 @@ vcluster Application's own `argocd-vcluster-sync`, and no tenant Application wri
 beside them. A pod a tenant makes inside the vcluster lands on the host under a
 ServiceAccount name the syncer translates, never one of those two (ADR 0003).
 
+While impersonation is on, the Platform's project also admits every cluster-scoped
+kind, so a tenant's chart can ship the Namespaces, ClusterRoles and
+CustomResourceDefinitions it needs inside its own vcluster. Argo CD holds such a kind
+to the project's list alone, not to the Application's destination. So for every cluster
+but the vcluster the project names an identity that holds no grant, `argocd-no-access`,
+and the operator empties the list while impersonation is off, or while an Application in
+the project names another cluster. The Platform's `ClusterScopedKindsAdmitted` condition
+says which. The [threat model](./0003-threat-model.md#tenant-attacks-operator) has the
+routes to the host this closes, and the one it leaves.
+
 Note the deliberate split, which mirrors the host tier exactly:
 
 - **operator-owned workload objects** (agent `Deployment`s, KEDA
@@ -451,7 +461,8 @@ it.**
   host API server. The syncer rewrites the `release` label of every pod it syncs
   (vcluster's single-namespace translator, `LabelsToTranslate`), so no pod a tenant
   makes inside its vcluster carries both on the host (ADR 0003). That rests on the
-  pinned vcluster release, 0.36.1, translating that label.
+  pinned vcluster release, 0.36.1, translating that label. The cluster-scoped kinds the
+  project admits rest on Argo CD's sync impersonation, and it admits none without it.
 - **This ADR is the source of truth for the tier's isolation claim.** `SECURITY.md`
   and `docs/architecture/tenant-isolation-tiers.md` state API-server-level isolation
   because this section decides it; a change here moves them. Kernel-level isolation
@@ -466,7 +477,7 @@ privileged component, one per tenant.
 
 | Threat                                                                        | STRIDE      | Mitigation                                                                                                                                                                                                                                                                                                                                                 |
 | ----------------------------------------------------------------------------- | ----------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Compromised syncer manipulates host objects in the tenant namespace           | **T**/**E** | The syncer's host RBAC is **namespace-scoped to `tenants-<platform>`** — this ADR mandates **single-namespace mode**, not multi-namespace (which would grant the syncer cross-namespace host power). Blast radius is one tenant's own host namespace; it cannot touch other namespaces, cluster-scoped resources, or other tenants.                        |
+| Compromised syncer manipulates host objects in the tenant namespace           | **T**/**E** | The syncer's host RBAC is **namespace-scoped to `tenants-<platform>`** — this ADR mandates **single-namespace mode**, not multi-namespace (which would grant the syncer cross-namespace host power). Blast radius is one tenant's own host namespace; it cannot touch other namespaces, cluster-scoped resources, or other tenants. `scripts/check-vcluster-chart.py` fails a render of the pinned chart that grants its accounts anything across the cluster or in another namespace. |
 | Compromised syncer creates privileged / quota-busting / open-egress host pods | **E**/**D** | The syncer's host creates are subject to the **same host admission and policy** as any pod in `tenants-<platform>`: PSS-`restricted` rejects privilege escalation, the `ResourceQuota` caps consumption, the default-deny `NetworkPolicy`/Cilium egress bounds reachability. A compromised syncer cannot exceed what the tenant namespace already permits. |
 | Compromised syncer reaches AWS                                                | **E**       | The syncer's host SA carries **no Pod Identity association** and thus no IAM role — only the tenant `tenant-runtime` synced SA and the ModelGateway's host `<platform>-gateway` SA (created by Envoy Gateway, outside the virtual cluster) are bound to the per-Platform role, both to the same role. A compromised syncer has no AWS credential path of its own.                                                                                                                                         |
 | vcluster control-plane pod as a per-tenant DoS surface                        | **D**       | If it OOMs/crashes the blast radius is **one Platform** (its own tenant's API), not the fleet; the host `ResourceQuota` caps its resource use so it cannot starve neighbors. See Failure modes.                                                                                                                                                            |

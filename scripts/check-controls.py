@@ -1290,6 +1290,28 @@ CONTROLS = [
     ),
     Control(
         gate="check-vcluster-chart.py",
+        path="operators/internal/controller/vcluster.go",
+        before='\t\t"exportKubeConfig": map[string]interface{}{\n',
+        after='\t\t"rbac": map[string]interface{}{"clusterRole": map[string]interface{}{"enabled": true}},\n'
+        '\t\t"exportKubeConfig": map[string]interface{}{\n',
+        catches="the vcluster granted a ClusterRole on the host. The vcluster tier's Platform project "
+        "admits every cluster-scoped kind on the premise that what a tenant writes inside its vcluster "
+        "stays there, which a syncer holding cluster-wide rights on the host could break",
+        expect_output="across the cluster",
+    ),
+    Control(
+        gate="check-vcluster-chart.py",
+        path="operators/internal/controller/vcluster.go",
+        before='\t\t"exportKubeConfig": map[string]interface{}{\n',
+        after='\t\t"platform": map[string]interface{}{"apiKey": map[string]interface{}{"namespace": "kube-system"}},\n'
+        '\t\t"exportKubeConfig": map[string]interface{}{\n',
+        catches="the vcluster granted a Role in a host namespace that is not its tenant's. The chart binds "
+        "one wherever its platform key's namespace points, as a Role and RoleBinding, kinds the gate "
+        "already expects, and the inventory lists an object's name without its namespace",
+        expect_output="in namespace kube-system",
+    ),
+    Control(
+        gate="check-vcluster-chart.py",
         path="operators/cmd/main.go",
         before='vclusterChartVersion = "',
         after='vclusterChartVersion = "9',

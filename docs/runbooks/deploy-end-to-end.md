@@ -223,7 +223,7 @@ The order:
    entry for each destination its Applications use, or a catch-all as its last entry.
 4. In landing-zone's `cluster-bootstrap`, set Argo CD's
    `configs.cm."application.sync.impersonation.enabled"` to `"true"` and apply it. The
-   switch only narrows what a sync may write, so it waits on nothing past step 3. For
+   switch narrows what a sync may write, so it waits on nothing past step 3. For
    every tenant Application it closes:
    - binding itself `edit` or `admin`, or any role whose grants it does not hold, since
      Kubernetes' escalation check holds every Role and RoleBinding a sync writes within
@@ -231,6 +231,18 @@ The order:
    - writing an External Secrets kind through a project that admits one, such as a
      shared `platform`, since those grants hold none. A Platform's own AppProject
      denies them with the switch on or off.
+
+   On the vcluster tier it also opens one thing. At its next pass over each Platform,
+   about a minute later, the operator has the Platform's project admit every
+   cluster-scoped kind, which then lands in the tenant's own vcluster alone
+   ([threat model](../adr/0003-threat-model.md#tenant-attacks-operator)). Each
+   vcluster-tier Platform says whether its project does, and if not, why:
+
+   ```bash
+   kubectl --context <cluster> get platforms.platform.nanohype.dev -A -o json \
+     | jq -r '.items[] | .metadata.name as $platform | .status.conditions[]?
+       | select(.type == "ClusterScopedKindsAdmitted") | "\($platform): \(.status), \(.message)"'
+   ```
 5. Sync a tenant's Application and a platform add-on's, and confirm both succeed. A
    tenant Application that writes a kind outside the tenant-sync ClusterRole now
    fails with a forbidden error naming the kind. Widen the role with a ClusterRole
@@ -260,7 +272,10 @@ The order:
      Platform's AppProject already refuses its Applications.
 
 To back out the switch, set it to `"false"`, and Argo CD syncs with its controller's
-rights again.
+rights again. Until the operator's next pass over each vcluster-tier Platform empties
+its project's list, a tenant Application changed to name the host could still write a
+cluster-scoped kind there, with those rights. So change no Application's destination
+until the command in step 4 shows `False` for every Platform.
 
 ### B3. Deploy tenants through the portal
 

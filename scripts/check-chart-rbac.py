@@ -151,10 +151,11 @@ INTO_ANOTHER_POD = {("", "pods/exec"), ("", "pods/attach"), ("", "pods/portforwa
 UNMARKED_GRANTS = {
     ("", "configmaps"): (
         "create delete get list patch update watch",
-        "The operator makes no ConfigMap API call. The only ConfigMap symbol in the source is "
-        "corev1.ResourceConfigMaps, a ResourceQuota quantity name; the remaining mentions are "
+        "On top of the get of argocd-cm a marker does generate, which reads whether Argo CD's sync "
+        "impersonation is on. The operator makes no other ConfigMap API call. "
+        "corev1.ResourceConfigMaps is a ResourceQuota quantity name, and the remaining mentions are "
         "comments, one of them recording that the operator embeds a template rather than reading "
-        "a chart-installed ConfigMap. Nothing in this repo breaks without it.",
+        "a chart-installed ConfigMap. Nothing in this repo breaks without the rest.",
     ),
     ("", "events"): (
         "delete get list update watch",

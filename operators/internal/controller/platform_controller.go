@@ -83,8 +83,9 @@ type PlatformReconciler struct {
 	// APIReader reads the Platform's sync RoleBinding past the manager's cache
 	// (ensureTenantSyncIdentity), so the operator runs no cluster-wide
 	// RoleBinding informer, and a binding it has just deleted is never read back
-	// from the cache. SetupWithManager sets it to the manager's API reader when
-	// it is unset; with none set, Client is read.
+	// from the cache. It reads Argo CD's sync impersonation switch the same way
+	// (argoCDImpersonates). SetupWithManager sets it to the manager's API reader
+	// when it is unset; with none set, Client is read.
 	APIReader client.Reader
 
 	// AWS — wired by main.go from operatorconfig + awsclients. May be nil
@@ -159,6 +160,9 @@ type PlatformReconciler struct {
 // +kubebuilder:rbac:groups="",resources=secrets,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups="",resources=serviceaccounts,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups="",resources=pods,verbs=get;list;watch
+// vcluster tier: read whether Argo CD's sync impersonation is on
+// (argoCDImpersonates).
+// +kubebuilder:rbac:groups="",resources=configmaps,verbs=get,resourceNames=argocd-cm
 // The finalizer suspends the Platform's eval schedules before it deletes the
 // eval ServiceAccount they run under (suspendEvalSchedules).
 // +kubebuilder:rbac:groups=argoproj.io,resources=cronworkflows,verbs=list;patch

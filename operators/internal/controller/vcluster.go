@@ -250,6 +250,9 @@ func buildVClusterValues(p *platformv1alpha1.Platform, cfg VClusterConfig) map[s
 // the operator gains no Helm code and no vcluster Go types.
 var argoApplicationGVK = schema.GroupVersionKind{Group: "argoproj.io", Version: "v1alpha1", Kind: "Application"}
 
+// argoApplicationListGVK is the kind a list of them reads as.
+var argoApplicationListGVK = argoApplicationGVK.GroupVersion().WithKind("ApplicationList")
+
 // argoCDResourcesFinalizer makes Argo CD delete an Application's resources
 // before the Application itself goes. Without it, deleting the Application
 // leaves the release running.
@@ -780,7 +783,7 @@ func (r *PlatformReconciler) deleteVClusterClusterSecret(ctx context.Context, p 
 // destination. Tolerates NoKindMatch/none.
 func (r *PlatformReconciler) deleteTenantAppApplications(ctx context.Context, p *platformv1alpha1.Platform) error {
 	var apps unstructured.UnstructuredList
-	apps.SetGroupVersionKind(schema.GroupVersionKind{Group: "argoproj.io", Version: "v1alpha1", Kind: "ApplicationList"})
+	apps.SetGroupVersionKind(argoApplicationListGVK)
 	if err := r.List(ctx, &apps, client.InNamespace(argoCDNamespace), client.MatchingLabels{LabelPlatform: p.Name}); err != nil {
 		if isNoKindMatch(err) || apierrors.IsNotFound(err) {
 			return nil

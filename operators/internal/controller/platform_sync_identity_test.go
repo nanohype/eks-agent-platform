@@ -9,14 +9,16 @@ package controller
 import (
 	"context"
 	"errors"
-	"path"
+	"fmt"
 	"reflect"
+	"regexp"
 	"strings"
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -31,8 +33,8 @@ import (
 )
 
 // syncIdentityScheme serves the sync identity's kinds, the Platform, the
-// SLOPolicies the AppProject's hold windows are read from, and the AppProject,
-// which the operator reads as unstructured.
+// SLOPolicies the AppProject's hold windows are read from, and the AppProject
+// and Application, which the operator reads as unstructured.
 func syncIdentityScheme(t *testing.T) *runtime.Scheme {
 	t.Helper()
 	s := runtime.NewScheme()
@@ -47,6 +49,8 @@ func syncIdentityScheme(t *testing.T) *runtime.Scheme {
 	}
 	s.AddKnownTypeWithName(appProjectGVK, &unstructured.Unstructured{})
 	s.AddKnownTypeWithName(appProjectGVK.GroupVersion().WithKind("AppProjectList"), &unstructured.UnstructuredList{})
+	s.AddKnownTypeWithName(argoApplicationGVK, &unstructured.Unstructured{})
+	s.AddKnownTypeWithName(argoApplicationListGVK, &unstructured.UnstructuredList{})
 	return s
 }
 
@@ -57,20 +61,70 @@ func syncIdentityPlatform(isolation string) *platformv1alpha1.Platform {
 	}
 }
 
+// argoCDSettings is argocd-cm with the sync impersonation switch set to value.
+func argoCDSettings(value string) *corev1.ConfigMap {
+	return &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: argoCDSettingsConfigMap, Namespace: argoCDNamespace},
+		Data:       map[string]string{argoCDImpersonationKey: value},
+	}
+}
+
+// everyClusterScopedKind is a project's list that admits all of them.
+func everyClusterScopedKind() []interface{} {
+	return []interface{}{map[string]interface{}{"group": "*", "kind": "*"}}
+}
+
+// projectClusterScopedKinds is the list of cluster-scoped kinds the project the
+// operator wrote for p admits.
+func projectClusterScopedKinds(t *testing.T, cl client.Client, p *platformv1alpha1.Platform) []interface{} {
+	t.Helper()
+	ap := &unstructured.Unstructured{}
+	ap.SetGroupVersionKind(appProjectGVK)
+	if err := cl.Get(context.Background(), client.ObjectKey{Namespace: argoCDNamespace, Name: p.Name}, ap); err != nil {
+		t.Fatalf("get AppProject: %v", err)
+	}
+	kinds, found, err := unstructured.NestedSlice(ap.Object, "spec", "clusterResourceWhitelist")
+	if err != nil || !found {
+		t.Fatalf("read the project's clusterResourceWhitelist: found %v, %v", found, err)
+	}
+	return kinds
+}
+
+// checkAdmittedCondition holds the Platform's ClusterScopedKindsAdmitted
+// condition to status and reason, and its message to every one of mentions.
+func checkAdmittedCondition(t *testing.T, p *platformv1alpha1.Platform, status metav1.ConditionStatus, reason string, mentions ...string) {
+	t.Helper()
+	cond := apimeta.FindStatusCondition(p.Status.Conditions, conditionClusterScopedKindsAdmitted)
+	if cond == nil {
+		t.Fatalf("no %s condition, want %s (%s)", conditionClusterScopedKindsAdmitted, status, reason)
+	}
+	if cond.Status != status || cond.Reason != reason {
+		t.Errorf("the %s condition is %s (%s), want %s (%s)", conditionClusterScopedKindsAdmitted, cond.Status, cond.Reason, status, reason)
+	}
+	for _, m := range mentions {
+		if !strings.Contains(cond.Message, m) {
+			t.Errorf("the %s condition says %q, want it to name %q", conditionClusterScopedKindsAdmitted, cond.Message, m)
+		}
+	}
+}
+
 // argoCDSyncServiceAccount names the ServiceAccount Argo CD syncs to a
 // destination as under impersonation, choosing as Argo CD does: the first of a
 // project's destinationServiceAccounts whose server and namespace each match as
 // a glob, its namespace the destination's unless the account names one. It
-// reports false when none matches, which fails the sync.
+// reports false when none matches, which fails the sync. A glob's * matches a
+// slash too, as Argo CD's does.
 func argoCDSyncServiceAccount(accounts []interface{}, server, namespace string) (string, string, bool) {
+	matches := func(glob, value string) bool {
+		pattern := strings.ReplaceAll(regexp.QuoteMeta(glob), `\*`, `.*`)
+		return regexp.MustCompile("^(?:" + pattern + ")$").MatchString(value)
+	}
 	for _, raw := range accounts {
 		a, _ := raw.(map[string]interface{})
 		s, _ := a["server"].(string)
 		n, _ := a["namespace"].(string)
 		sa, _ := a["defaultServiceAccount"].(string)
-		serverMatches, _ := path.Match(s, server)
-		namespaceMatches, _ := path.Match(n, namespace)
-		if !serverMatches || !namespaceMatches {
+		if !matches(s, server) || !matches(n, namespace) {
 			continue
 		}
 		if ns, name, qualified := strings.Cut(sa, ":"); qualified {
@@ -317,6 +371,356 @@ func TestVClusterTierWritesNoHostSyncIdentity(t *testing.T) {
 			t.Errorf("destinations %v and accounts %v with no vcluster configured, want none", destinations, accounts)
 		}
 	})
+}
+
+// TestTenantProjectAdmitsClusterScopedKindsInItsVClusterAlone: a Platform's
+// project admits every cluster-scoped kind only when its own vcluster is the one
+// place it reaches. With any other destination in the list, the host beside the
+// vcluster among them, it admits none, whatever the Platform's tier, since Argo
+// CD would let a tenant Application write each admitted kind there. Argo CD's
+// sync impersonation is on throughout.
+func TestTenantProjectAdmitsClusterScopedKindsInItsVClusterAlone(t *testing.T) {
+	p := syncIdentityPlatform(isolationVCluster)
+	other := syncIdentityPlatform(isolationVCluster)
+	other.Name = "another"
+	if vclusterInClusterServer(p) == vclusterInClusterServer(other) {
+		t.Fatalf("two Platforms' vclusters share the server %s", vclusterInClusterServer(p))
+	}
+	destination := func(key, value string) interface{} {
+		return map[string]interface{}{key: value, "namespace": "*"}
+	}
+	own := destination("server", vclusterInClusterServer(p))
+	every, none := everyClusterScopedKind(), []interface{}{}
+	r := &PlatformReconciler{Client: fake.NewClientBuilder().WithScheme(syncIdentityScheme(t)).WithObjects(argoCDSettings("true")).Build()}
+	for _, tc := range []struct {
+		name         string
+		destinations []interface{}
+		want         []interface{}
+	}{
+		{"its own vcluster", []interface{}{own}, every},
+		{"the host cluster", []interface{}{destination("server", hostClusterServer)}, none},
+		{"its own vcluster, then the host cluster", []interface{}{own, destination("server", hostClusterServer)}, none},
+		{"the host cluster, then its own vcluster", []interface{}{destination("server", hostClusterServer), own}, none},
+		{"its own vcluster and another tenant's", []interface{}{own, destination("server", vclusterInClusterServer(other))}, none},
+		{"its own vcluster and every server", []interface{}{own, destination("server", "*")}, none},
+		{"its own vcluster and a cluster by name", []interface{}{own, destination("name", "in-cluster")}, none},
+		{"no destination", none, none},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := r.tenantClusterScopedKinds(context.Background(), p, tc.destinations)
+			if err != nil {
+				t.Fatalf("tenantClusterScopedKinds: %v", err)
+			}
+			if !reflect.DeepEqual(got, tc.want) {
+				t.Errorf("a project reaching %v admits cluster-scoped kinds %v, want %v", tc.destinations, got, tc.want)
+			}
+		})
+	}
+}
+
+// TestTenantProjectAdmitsClusterScopedKindsOnlyWhileArgoCDImpersonates: with
+// impersonation off, Argo CD writes with its controller's own rights wherever an
+// Application names, and a project's destinations do not stop a sync that is
+// already running or a deletion. So the vcluster tier's project admits
+// cluster-scoped kinds only while the switch reads "true", the one value Argo CD
+// takes as on, and closes the list again at the first pass after it goes off. The
+// Platform's condition says which. The namespace tier's project admits none
+// whatever the switch says, and reports nothing.
+func TestTenantProjectAdmitsClusterScopedKindsOnlyWhileArgoCDImpersonates(t *testing.T) {
+	ctx := context.Background()
+	s := syncIdentityScheme(t)
+	p := syncIdentityPlatform(isolationVCluster)
+	cl := fake.NewClientBuilder().WithScheme(s).Build()
+	r := &PlatformReconciler{Client: cl, Scheme: s, VClusterCfg: testVClusterCfg}
+	pass := func(p *platformv1alpha1.Platform) []interface{} {
+		t.Helper()
+		if err := r.ensureAppProject(ctx, p); err != nil {
+			t.Fatalf("ensureAppProject: %v", err)
+		}
+		return projectClusterScopedKinds(t, cl, p)
+	}
+
+	if got := pass(p); len(got) != 0 {
+		t.Errorf("with no %s, the project admits cluster-scoped kinds %v, want none", argoCDSettingsConfigMap, got)
+	}
+	checkAdmittedCondition(t, p, metav1.ConditionFalse, "SyncImpersonationOff", argoCDSettingsConfigMap, argoCDImpersonationKey)
+
+	unset := argoCDSettings("")
+	unset.Data = nil
+	if err := cl.Create(ctx, unset); err != nil {
+		t.Fatalf("create %s: %v", argoCDSettingsConfigMap, err)
+	}
+	if got := pass(p); len(got) != 0 {
+		t.Errorf("with the switch unset, the project admits cluster-scoped kinds %v, want none", got)
+	}
+	// "true" comes before each value that closes the list again.
+	for _, value := range []string{"", "true", "false", "true", "True", "true", "1", "true", " true"} {
+		settings := argoCDSettings(value)
+		if err := cl.Update(ctx, settings); err != nil {
+			t.Fatalf("set the switch to %q: %v", value, err)
+		}
+		got := pass(p)
+		if value == "true" {
+			if !reflect.DeepEqual(got, everyClusterScopedKind()) {
+				t.Errorf("with the switch %q, the project admits cluster-scoped kinds %v, want every kind", value, got)
+			}
+			checkAdmittedCondition(t, p, metav1.ConditionTrue, "Admitted")
+			continue
+		}
+		if len(got) != 0 {
+			t.Errorf("with the switch %q, the project admits cluster-scoped kinds %v, want none", value, got)
+		}
+		checkAdmittedCondition(t, p, metav1.ConditionFalse, "SyncImpersonationOff")
+	}
+
+	if err := cl.Update(ctx, argoCDSettings("true")); err != nil {
+		t.Fatalf("switch impersonation on: %v", err)
+	}
+	onHost := syncIdentityPlatform("namespace")
+	onHost.Name = "on-the-host"
+	if got := pass(onHost); len(got) != 0 {
+		t.Errorf("the namespace tier's project admits cluster-scoped kinds %v with impersonation on, want none", got)
+	}
+	if len(onHost.Status.Conditions) != 0 {
+		t.Errorf("the namespace tier's Platform reports %v, want no condition from its project", onHost.Status.Conditions)
+	}
+}
+
+// TestTenantProjectReadsTheImpersonationSwitchPastTheCache: a cache that still
+// holds the switch on after it went off would keep the list open with nothing
+// behind it.
+func TestTenantProjectReadsTheImpersonationSwitchPastTheCache(t *testing.T) {
+	ctx := context.Background()
+	s := syncIdentityScheme(t)
+	p := syncIdentityPlatform(isolationVCluster)
+	api := fake.NewClientBuilder().WithScheme(s).WithObjects(argoCDSettings("false")).Build()
+	cached := interceptor.NewClient(api, interceptor.Funcs{
+		Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if cm, ok := obj.(*corev1.ConfigMap); ok {
+				argoCDSettings("true").DeepCopyInto(cm)
+				return nil
+			}
+			return c.Get(ctx, key, obj, opts...)
+		},
+	})
+	r := &PlatformReconciler{Client: cached, APIReader: api, Scheme: s, VClusterCfg: testVClusterCfg}
+	if err := r.ensureAppProject(ctx, p); err != nil {
+		t.Fatalf("ensureAppProject: %v", err)
+	}
+	if got := projectClusterScopedKinds(t, api, p); len(got) != 0 {
+		t.Errorf("the project admits cluster-scoped kinds %v on a cached switch, want none", got)
+	}
+}
+
+// argoCDApplication is an Application in namespace, of project, with that
+// destination.
+func argoCDApplication(namespace, name, project string, destination map[string]interface{}) *unstructured.Unstructured {
+	app := &unstructured.Unstructured{Object: map[string]interface{}{
+		"spec": map[string]interface{}{"project": project, "destination": destination},
+	}}
+	app.SetGroupVersionKind(argoApplicationGVK)
+	app.SetNamespace(namespace)
+	app.SetName(name)
+	return app
+}
+
+// TestTenantProjectWithholdsClusterScopedKindsFromAnApplicationElsewhere: an
+// Application in the vcluster tier's project that names another cluster keeps the
+// project from admitting any cluster-scoped kind, with impersonation on, because
+// Argo CD goes on retrying its sync or its deletion there and would write with its
+// own rights once the switch went off. One already being deleted counts, since
+// that is when its hooks run. An Application of another project, or outside
+// argocd, where Argo CD refuses this project's, closes nothing. Once each names
+// the vcluster or is gone, the next pass admits every kind.
+func TestTenantProjectWithholdsClusterScopedKindsFromAnApplicationElsewhere(t *testing.T) {
+	ctx := context.Background()
+	p := syncIdentityPlatform(isolationVCluster)
+	server := func(s string) map[string]interface{} { return map[string]interface{}{"server": s, "namespace": "x"} }
+	name := func(n string) map[string]interface{} { return map[string]interface{}{"name": n, "namespace": "x"} }
+	own := vclusterInClusterServer(p)
+	deleting := argoCDApplication(argoCDNamespace, "stray", p.Name, server(hostClusterServer))
+	deleting.SetFinalizers([]string{"post-delete-finalizer.argocd.argoproj.io"})
+	now := metav1.Now()
+	deleting.SetDeletionTimestamp(&now)
+
+	for _, tc := range []struct {
+		name      string
+		app       *unstructured.Unstructured
+		elsewhere bool
+	}{
+		{"its vcluster by server", argoCDApplication(argoCDNamespace, "app", p.Name, server(own)), false},
+		{"its vcluster by server, with a trailing slash", argoCDApplication(argoCDNamespace, "app", p.Name, server(own+"/")), false},
+		{"its vcluster by the name it is registered under", argoCDApplication(argoCDNamespace, "app", p.Name, name(PlatformNamespace(p))), false},
+		{"the host by server", argoCDApplication(argoCDNamespace, "stray", p.Name, server(hostClusterServer)), true},
+		{"the host by name", argoCDApplication(argoCDNamespace, "stray", p.Name, name("in-cluster")), true},
+		{"the host, being deleted", deleting, true},
+		{"the host by server under the vcluster's name", argoCDApplication(argoCDNamespace, "stray", p.Name,
+			map[string]interface{}{"server": hostClusterServer, "name": PlatformNamespace(p)}), true},
+		{"another tenant's vcluster", argoCDApplication(argoCDNamespace, "stray", p.Name, server("https://vcluster.tenants-other.svc")), true},
+		{"a server that only begins with its vcluster's", argoCDApplication(argoCDNamespace, "stray", p.Name, server(own+".example")), true},
+		{"no destination", argoCDApplication(argoCDNamespace, "stray", p.Name, nil), true},
+		{"the host, in another project", argoCDApplication(argoCDNamespace, "app", vclusterProjectName(p), server(hostClusterServer)), false},
+		{"the host, outside argocd", argoCDApplication("elsewhere", "app", p.Name, server(hostClusterServer)), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := syncIdentityScheme(t)
+			p := p.DeepCopy()
+			// An Application in its place is there throughout, so one elsewhere
+			// closes the list whatever else the project holds.
+			cl := fake.NewClientBuilder().WithScheme(s).WithObjects(argoCDSettings("true"),
+				argoCDApplication(argoCDNamespace, "alongside", p.Name, server(own)), tc.app).Build()
+			r := &PlatformReconciler{Client: cl, Scheme: s, VClusterCfg: testVClusterCfg}
+			if err := r.ensureAppProject(ctx, p); err != nil {
+				t.Fatalf("ensureAppProject: %v", err)
+			}
+			got := projectClusterScopedKinds(t, cl, p)
+			if !tc.elsewhere {
+				if !reflect.DeepEqual(got, everyClusterScopedKind()) {
+					t.Errorf("the project admits cluster-scoped kinds %v, want every kind", got)
+				}
+				checkAdmittedCondition(t, p, metav1.ConditionTrue, "Admitted")
+				return
+			}
+			if len(got) != 0 {
+				t.Errorf("the project admits cluster-scoped kinds %v while an Application in it names %v, want none", got, tc.app.Object["spec"])
+			}
+			checkAdmittedCondition(t, p, metav1.ConditionFalse, "ApplicationElsewhere", "1 do not", "stray the first")
+
+			tc.app.SetFinalizers(nil)
+			if err := cl.Update(ctx, tc.app); client.IgnoreNotFound(err) != nil {
+				t.Fatalf("clear the Application's finalizers: %v", err)
+			}
+			if err := cl.Delete(ctx, tc.app); client.IgnoreNotFound(err) != nil {
+				t.Fatalf("delete the Application: %v", err)
+			}
+			if err := r.ensureAppProject(ctx, p); err != nil {
+				t.Fatalf("ensureAppProject once it is gone: %v", err)
+			}
+			if got := projectClusterScopedKinds(t, cl, p); !reflect.DeepEqual(got, everyClusterScopedKind()) {
+				t.Errorf("the project admits cluster-scoped kinds %v once the Application is gone, want every kind", got)
+			}
+			checkAdmittedCondition(t, p, metav1.ConditionTrue, "Admitted")
+		})
+	}
+}
+
+// TestTenantProjectIsNotOpenedUnread: a pass that cannot read the impersonation
+// switch, or the project's Applications, fails and leaves the project as it was,
+// rather than opening the list on what it did not see.
+func TestTenantProjectIsNotOpenedUnread(t *testing.T) {
+	ctx := context.Background()
+	refused := errors.New("the API server refused the read")
+	for name, funcs := range map[string]interceptor.Funcs{
+		"the switch": {Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if _, ok := obj.(*corev1.ConfigMap); ok {
+				return refused
+			}
+			return c.Get(ctx, key, obj, opts...)
+		}},
+		"the Applications": {List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+			if list.GetObjectKind().GroupVersionKind() == argoApplicationListGVK {
+				return refused
+			}
+			return c.List(ctx, list, opts...)
+		}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := syncIdentityScheme(t)
+			p := syncIdentityPlatform(isolationVCluster)
+			cl := fake.NewClientBuilder().WithScheme(s).WithObjects(argoCDSettings("true")).WithInterceptorFuncs(funcs).Build()
+			r := &PlatformReconciler{Client: cl, Scheme: s, VClusterCfg: testVClusterCfg}
+			if err := r.ensureAppProject(ctx, p); !errors.Is(err, refused) {
+				t.Errorf("ensureAppProject = %v, want the refused read", err)
+			}
+			ap := &unstructured.Unstructured{}
+			ap.SetGroupVersionKind(appProjectGVK)
+			if err := cl.Get(ctx, client.ObjectKey{Namespace: argoCDNamespace, Name: p.Name}, ap); !apierrors.IsNotFound(err) {
+				t.Errorf("the project after a refused read: %v, want none written", err)
+			}
+		})
+	}
+}
+
+// TestVClusterTierProjectNamesNoRightsOnAnyOtherCluster: where a project names
+// no identity for an Application's destination, Argo CD runs the Application's
+// deletion there with its controller's own rights, impersonation on or off. So
+// the vcluster tier's project names, for every cluster but the Platform's
+// vcluster, a ServiceAccount the operator neither writes nor binds anywhere,
+// and still the one inside the vcluster for the vcluster itself. The namespace
+// tier's project, which admits no cluster-scoped kind, names its one destination
+// alone.
+func TestVClusterTierProjectNamesNoRightsOnAnyOtherCluster(t *testing.T) {
+	ctx := context.Background()
+	s := syncIdentityScheme(t)
+	p := syncIdentityPlatform(isolationVCluster)
+	host := fake.NewClientBuilder().WithScheme(s).Build()
+	vc := fake.NewClientBuilder().WithScheme(s).Build()
+	r := &PlatformReconciler{Client: host, Scheme: s, VClusterCfg: testVClusterCfg}
+	for step, write := range map[string]func() error{
+		"ensureTenantSyncIdentity":   func() error { return r.ensureTenantSyncIdentity(ctx, p) },
+		"ensureVClusterSyncIdentity": func() error { return r.ensureVClusterSyncIdentity(ctx, vc, p) },
+		"ensureVClusterSyncProject":  func() error { return r.ensureVClusterSyncProject(ctx, p, r.VClusterCfg) },
+	} {
+		if err := write(); err != nil {
+			t.Fatalf("%s: %v", step, err)
+		}
+	}
+	_, accounts := r.tenantDestinations(p)
+	resolves := func(server, namespace string) string {
+		ns, name, ok := argoCDSyncServiceAccount(accounts, server, namespace)
+		if !ok {
+			return "no identity: the Argo CD controller's own rights"
+		}
+		return ns + "/" + name
+	}
+	for _, server := range []string{hostClusterServer, "https://vcluster.tenants-other.svc", "https://203.0.113.7:6443"} {
+		for _, namespace := range []string{PlatformNamespace(p), metav1.NamespaceSystem, argoCDNamespace, ""} {
+			if got, want := resolves(server, namespace), PlatformNamespace(p)+"/"+tenantNoAccessServiceAccount; got != want {
+				t.Errorf("an Application naming %s, namespace %q, is deleted as %s, want %s", server, namespace, got, want)
+			}
+		}
+	}
+	for _, namespace := range []string{"default", metav1.NamespaceSystem} {
+		if got, want := resolves(vclusterInClusterServer(p), namespace), metav1.NamespaceSystem+"/"+tenantSyncServiceAccount; got != want {
+			t.Errorf("an Application naming the Platform's vcluster, namespace %q, runs as %s, want %s", namespace, got, want)
+		}
+	}
+	if destinations, accounts := r.tenantDestinations(syncIdentityPlatform("")); len(destinations) != 1 || len(accounts) != 1 {
+		t.Errorf("the namespace tier's project names %v and identities for %v, want its one destination in each", destinations, accounts)
+	}
+
+	for cluster, cl := range map[string]client.Client{"host": host, "vcluster": vc} {
+		var sas corev1.ServiceAccountList
+		var bindings rbacv1.RoleBindingList
+		var clusterBindings rbacv1.ClusterRoleBindingList
+		for _, list := range []client.ObjectList{&sas, &bindings, &clusterBindings} {
+			if err := cl.List(ctx, list); err != nil {
+				t.Fatalf("list %T on the %s: %v", list, cluster, err)
+			}
+		}
+		for _, sa := range sas.Items {
+			if sa.Name == tenantNoAccessServiceAccount {
+				t.Errorf("the operator wrote the ServiceAccount %s/%s on the %s, want it nowhere", sa.Namespace, sa.Name, cluster)
+			}
+		}
+		if len(sas.Items) == 0 || len(bindings.Items)+len(clusterBindings.Items) == 0 {
+			t.Errorf("the %s holds %d ServiceAccounts and %d bindings; this check would pass vacuously", cluster, len(sas.Items), len(bindings.Items)+len(clusterBindings.Items))
+		}
+		subjects := map[string][]rbacv1.Subject{}
+		for _, b := range bindings.Items {
+			subjects[b.Namespace+"/"+b.Name] = b.Subjects
+		}
+		for _, b := range clusterBindings.Items {
+			subjects[b.Name] = b.Subjects
+		}
+		for binding, bound := range subjects {
+			for _, subject := range bound {
+				if subject.Kind != rbacv1.ServiceAccountKind || subject.Name == tenantNoAccessServiceAccount {
+					t.Errorf("the %s's binding %s covers %s", cluster, binding, fmt.Sprintf("%s %s/%s", subject.Kind, subject.Namespace, subject.Name))
+				}
+			}
+		}
+	}
 }
 
 // TestTenantSyncIdentityReadsItsBindingPastTheCache: the binding is read

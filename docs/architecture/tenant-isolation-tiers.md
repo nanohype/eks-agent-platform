@@ -36,7 +36,7 @@ tiers are not "wrong" — they're the right default until a need forces the next
 per-Platform virtual cluster on top of the unchanged host-side provisioning:
 
 - **Install.** The operator declares the vcluster as an ArgoCD `Application` whose
-  source is the upstream vcluster chart, pinned to a resolved `0.35.x`
+  source is the upstream vcluster chart, pinned to one version
   (`vcluster.chart.version` on the operator chart; Renovate bumps, a human reviews).
   ArgoCD does the Helm install — the operator never runs Helm, the same
   precedent as its `AppProject` declaration. **ArgoCD is a hard prerequisite**: on a
@@ -65,7 +65,10 @@ per-Platform virtual cluster on top of the unchanged host-side provisioning:
 - **Deliver tenant apps.** The operator registers the vcluster as an ArgoCD cluster
   Secret scoped to the Platform's `AppProject`, so the tenant's ApplicationSet entry
   targets the virtual cluster like any other destination — the platform-tenant
-  contract is unchanged.
+  contract is unchanged. While Argo CD's sync impersonation is on, that project also
+  admits every cluster-scoped kind, so a tenant's chart can ship the Namespaces,
+  ClusterRoles and CRDs it needs inside its own virtual cluster. The Platform's
+  `ClusterScopedKindsAdmitted` condition says whether it does and, if not, why.
 - **Teardown.** Finalizer-first, reverse order: delete tenant Applications → the
   ArgoCD cluster Secret → the vcluster Application, whose Argo CD finalizer uninstalls
   the release → the synced-SA Pod Identity association (AWS-side state a namespace
