@@ -402,8 +402,11 @@ func TestPlatformReconciler_AWithdrawalWaitsForNoOtherStep(t *testing.T) {
 		{name: "the session role's trust cannot be written", attributionOnly: true, failStep: func(_ context.Context, _ *testing.T, _ *controller.PlatformReconciler, _ *platformv1alpha1.Platform, f *awsfake.IAM) {
 			f.UpdateAssumeErr = errDenied
 		}},
-		{name: "the status cannot be written", afterTheGrant: true, failStep: func(_ context.Context, t *testing.T, r *controller.PlatformReconciler, _ *platformv1alpha1.Platform, _ *awsfake.IAM) {
-			r.Client = refusingClient(t, refuse[*platformv1alpha1.Platform]("status"))
+		{name: "the status that ends the pass cannot be written", afterTheGrant: true, failStep: func(_ context.Context, t *testing.T, r *controller.PlatformReconciler, _ *platformv1alpha1.Platform, _ *awsfake.IAM) {
+			r.Client = refusingClient(t, func(verb string, obj runtime.Object) bool {
+				p, ok := obj.(*platformv1alpha1.Platform)
+				return ok && verb == "status" && p.Status.ObservedGeneration == p.Generation
+			})
 		}},
 	} {
 		for _, tier := range []string{isolationNamespace, isolationVCluster} {
