@@ -145,7 +145,9 @@ kubectl -n "$NS" delete serviceaccount vc-vcluster vc-workload-vcluster
 
 Never remove the `Platform`'s own finalizer to unstick it. The host cleanup after the
 gates deletes the namespace, the IAM role and the Pod Identity associations, and a
-dropped finalizer leaves them behind.
+dropped finalizer leaves them behind. The operator revokes the impersonation grant, the
+ClusterRole and ClusterRoleBinding `$NS-impersonate`, before the gates; while the log
+shows `impersonate RBAC cleanup failed; will retry`, a dropped finalizer leaves that too.
 
 ## Postmortem
 

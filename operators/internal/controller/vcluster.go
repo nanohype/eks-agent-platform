@@ -899,8 +899,8 @@ func (r *PlatformReconciler) reconcileVClusterTier(ctx context.Context, p *platf
 // same for both isolation tiers: Reconcile calls cleanupTenantResources and the
 // steps after it, which remove the namespace and AppProject, the bucket-policy
 // statements, the Pod Identity associations, the tenant, scheduler-invoke and
-// session roles, and the eval identity. The impersonation RBAC is gone before this
-// runs, since the gates above can hold all of that. The Platform's schedule group
+// session roles, and the eval identity. It has deleted the impersonation RBAC
+// already, since the gates above can hold all of that. The Platform's schedule group
 // is never deleted (see ensureScheduleGroup).
 func (r *PlatformReconciler) cleanupVClusterResources(ctx context.Context, p *platformv1alpha1.Platform, cfg IAMConfig) error {
 	if r.VCluster != nil {

@@ -9,10 +9,13 @@ package controller
 import (
 	"context"
 	"errors"
+	"maps"
+	"slices"
 	"strings"
 	"testing"
 
 	rbacv1 "k8s.io/api/rbac/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -101,6 +104,139 @@ func TestEnsureOperatorImpersonateRBAC_UpdatesOperators(t *testing.T) {
 	got := cr.Rules[0].ResourceNames
 	if len(got) != 1 || got[0] != "carol@acme.com" {
 		t.Errorf("resourceNames after operator change: got %v want [carol@acme.com]", got)
+	}
+}
+
+// TestEnsureOperatorImpersonateRBAC_ReadsPastTheCache: the manager's cache can
+// trail the withdrawal the same pass just wrote. Ensure works from what the API
+// server holds, so its write is not refused as a second create.
+func TestEnsureOperatorImpersonateRBAC_ReadsPastTheCache(t *testing.T) {
+	p := attributedPlatform("acme", "reliability", []string{"alice@acme.com"}, nil)
+	live := rbacTestClient(t)
+	if err := (&PlatformReconciler{Client: live}).ensureOperatorImpersonateRBAC(context.Background(), p); err != nil {
+		t.Fatalf("first ensure: %v", err)
+	}
+	p.Spec.Attribution.Operators = []string{"alice@acme.com", "carol@acme.com"}
+	r := &PlatformReconciler{Client: emptyCache{live}, APIReader: live}
+	if err := r.ensureOperatorImpersonateRBAC(context.Background(), p); err != nil {
+		t.Fatalf("ensure behind the cache: %v", err)
+	}
+	var cr rbacv1.ClusterRole
+	if err := live.Get(context.Background(), types.NamespacedName{Name: impersonateResourceName(p)}, &cr); err != nil {
+		t.Fatalf("get ClusterRole: %v", err)
+	}
+	if got := cr.Rules[0].ResourceNames; !slices.Equal(got, p.Spec.Attribution.Operators) {
+		t.Errorf("resourceNames: got %v want %v", got, p.Spec.Attribution.Operators)
+	}
+}
+
+// emptyCache is a client whose reads find nothing, as a cache's do before it has
+// seen an object. Its writes reach the client it wraps.
+type emptyCache struct{ client.Client }
+
+func (emptyCache) Get(_ context.Context, key client.ObjectKey, _ client.Object, _ ...client.GetOption) error {
+	return apierrors.NewNotFound(rbacv1.Resource("clusterroles"), key.Name)
+}
+
+// TestWithdrawOperatorImpersonateRBAC: the grant keeps whoever is both on it and
+// declared, and no one else: not a person the edit adds, not one in a rule somebody
+// else wrote. When that is no one, the grant goes, since a rule that names no one
+// covers everyone.
+func TestWithdrawOperatorImpersonateRBAC(t *testing.T) {
+	const alice, bob, carol = "alice@acme.com", "bob@acme.com", "carol@acme.com"
+	impersonate := func(resource string, names ...string) rbacv1.PolicyRule {
+		return rbacv1.PolicyRule{APIGroups: []string{""}, Resources: []string{resource}, Verbs: []string{"impersonate"}, ResourceNames: names}
+	}
+	for name, tc := range map[string]struct {
+		held     []rbacv1.PolicyRule
+		declared []string
+		want     []rbacv1.PolicyRule
+		writes   int
+	}{
+		"nothing changed":                          {[]rbacv1.PolicyRule{impersonate("users", alice, bob)}, []string{bob, alice}, []rbacv1.PolicyRule{impersonate("users", alice, bob)}, 0},
+		"one taken off":                            {[]rbacv1.PolicyRule{impersonate("users", alice, bob)}, []string{alice}, []rbacv1.PolicyRule{impersonate("users", alice)}, 1},
+		"one added":                                {[]rbacv1.PolicyRule{impersonate("users", alice)}, []string{alice, carol}, []rbacv1.PolicyRule{impersonate("users", alice)}, 0},
+		"one replaced":                             {[]rbacv1.PolicyRule{impersonate("users", alice, bob)}, []string{alice, carol}, []rbacv1.PolicyRule{impersonate("users", alice)}, 1},
+		"everyone replaced":                        {[]rbacv1.PolicyRule{impersonate("users", bob)}, []string{carol}, nil, 2},
+		"attribution removed":                      {[]rbacv1.PolicyRule{impersonate("users", alice)}, nil, nil, 2},
+		"a rule somebody else added":               {[]rbacv1.PolicyRule{impersonate("users", alice), impersonate("groups", "on-call")}, []string{alice}, []rbacv1.PolicyRule{impersonate("users", alice)}, 1},
+		"the declared person in the wrong rule":    {[]rbacv1.PolicyRule{impersonate("groups", alice)}, []string{alice}, []rbacv1.PolicyRule{impersonate("users", alice)}, 1},
+		"declared people in two rules":             {[]rbacv1.PolicyRule{impersonate("users", alice), impersonate("users", bob)}, []string{alice, bob}, []rbacv1.PolicyRule{impersonate("users", alice, bob)}, 1},
+		"a rule that names no one":                 {[]rbacv1.PolicyRule{impersonate("users")}, []string{alice}, nil, 2},
+		"no grant, attribution declared":           {nil, []string{alice}, nil, 0},
+		"no grant, attribution was never declared": {nil, nil, nil, 0},
+	} {
+		t.Run(name, func(t *testing.T) {
+			p := attributedPlatform("acme", "reliability", tc.declared, nil)
+			if tc.declared == nil {
+				p.Spec.Attribution = nil
+			}
+			key := types.NamespacedName{Name: impersonateResourceName(p)}
+			labels := map[string]string{"left": "alone"}
+			var seed []client.Object
+			if tc.held != nil {
+				seed = []client.Object{
+					&rbacv1.ClusterRole{ObjectMeta: metav1.ObjectMeta{Name: key.Name, Labels: labels}, Rules: tc.held},
+					&rbacv1.ClusterRoleBinding{ObjectMeta: metav1.ObjectMeta{Name: key.Name}},
+				}
+			}
+			writes := 0
+			live := writeCountingClient(t, &writes, nil, seed...)
+			r := &PlatformReconciler{Client: emptyCache{live}, APIReader: live}
+
+			if err := r.withdrawOperatorImpersonateRBAC(context.Background(), p); err != nil {
+				t.Fatalf("withdrawOperatorImpersonateRBAC: %v", err)
+			}
+			if writes != tc.writes {
+				t.Errorf("sent %d writes, want %d", writes, tc.writes)
+			}
+			var cr rbacv1.ClusterRole
+			roleErr := live.Get(context.Background(), key, &cr)
+			bindingErr := live.Get(context.Background(), key, &rbacv1.ClusterRoleBinding{})
+			if tc.want == nil {
+				if !apierrors.IsNotFound(roleErr) || !apierrors.IsNotFound(bindingErr) {
+					t.Errorf("the grant is not gone: ClusterRole %v (%+v), ClusterRoleBinding %v", roleErr, cr.Rules, bindingErr)
+				}
+				return
+			}
+			if roleErr != nil || bindingErr != nil {
+				t.Fatalf("the grant is gone: ClusterRole %v, ClusterRoleBinding %v", roleErr, bindingErr)
+			}
+			if !equality.Semantic.DeepEqual(cr.Rules, tc.want) {
+				t.Errorf("rules: got %+v want %+v", cr.Rules, tc.want)
+			}
+			// Labels carry the Platform's own settings, and one that is not a label
+			// value would have the write refused.
+			if !maps.Equal(cr.Labels, labels) {
+				t.Errorf("labels: got %v want them left as %v", cr.Labels, labels)
+			}
+		})
+	}
+}
+
+func TestWithdrawOperatorImpersonateRBAC_ReturnsFailures(t *testing.T) {
+	p := attributedPlatform("acme", "reliability", []string{"alice@acme.com"}, nil)
+	held := &rbacv1.ClusterRole{
+		ObjectMeta: metav1.ObjectMeta{Name: impersonateResourceName(p)},
+		Rules:      impersonateRules([]string{"alice@acme.com", "bob@acme.com"}),
+	}
+	writes := 0
+	for name, cl := range map[string]client.Client{
+		"read impersonate ClusterRole ":   writeCountingClient(t, &writes, apierrors.NewInternalError(errors.New("injected read failure")), held),
+		"narrow impersonate ClusterRole ": rbacFailingClient(t, "ClusterRole", held),
+	} {
+		t.Run(name, func(t *testing.T) {
+			err := (&PlatformReconciler{Client: cl}).withdrawOperatorImpersonateRBAC(context.Background(), p)
+			if err == nil {
+				t.Fatal("a failed call returned nil, so a person still on the grant could be reported withdrawn")
+			}
+			if !strings.Contains(err.Error(), name) {
+				t.Errorf("error %q does not name the call that failed", err)
+			}
+		})
+	}
+	if writes != 0 {
+		t.Errorf("sent %d writes after a failed read, want 0", writes)
 	}
 }
 
@@ -234,9 +370,9 @@ func TestDeleteOperatorImpersonateRBAC_ReturnsDeleteFailures(t *testing.T) {
 	}
 }
 
-// deleteCountingClient counts Delete calls and fails every Get with err when
-// err is set.
-func deleteCountingClient(t *testing.T, deletes *int, getErr error, seed ...client.Object) client.Client {
+// writeCountingClient counts Create, Update and Delete calls and fails every Get
+// with getErr when it is set.
+func writeCountingClient(t *testing.T, writes *int, getErr error, seed ...client.Object) client.Client {
 	t.Helper()
 	scheme := runtime.NewScheme()
 	if err := rbacv1.AddToScheme(scheme); err != nil {
@@ -250,8 +386,16 @@ func deleteCountingClient(t *testing.T, deletes *int, getErr error, seed ...clie
 				}
 				return c.Get(ctx, key, obj, opts...)
 			},
+			Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+				*writes++
+				return c.Create(ctx, obj, opts...)
+			},
+			Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+				*writes++
+				return c.Update(ctx, obj, opts...)
+			},
 			Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
-				*deletes++
+				*writes++
 				return c.Delete(ctx, obj, opts...)
 			},
 		}).Build()
@@ -259,7 +403,7 @@ func deleteCountingClient(t *testing.T, deletes *int, getErr error, seed ...clie
 
 func TestRevokeOperatorImpersonateRBAC_WithNoGrantSendsNoDelete(t *testing.T) {
 	deletes := 0
-	r := &PlatformReconciler{Client: deleteCountingClient(t, &deletes, nil)}
+	r := &PlatformReconciler{Client: writeCountingClient(t, &deletes, nil)}
 	p := attributedPlatform("acme", "reliability", nil, nil)
 	p.Spec.Attribution = nil
 
@@ -289,7 +433,7 @@ func TestRevokeOperatorImpersonateRBAC_RemovesAHeldGrant(t *testing.T) {
 	for label, seed := range cases {
 		t.Run(label, func(t *testing.T) {
 			deletes := 0
-			cl := deleteCountingClient(t, &deletes, nil, seed...)
+			cl := writeCountingClient(t, &deletes, nil, seed...)
 			r := &PlatformReconciler{Client: cl}
 
 			if err := r.revokeOperatorImpersonateRBAC(context.Background(), p); err != nil {
@@ -311,7 +455,7 @@ func TestRevokeOperatorImpersonateRBAC_RemovesAHeldGrant(t *testing.T) {
 func TestRevokeOperatorImpersonateRBAC_ReturnsReadFailures(t *testing.T) {
 	deletes := 0
 	readErr := apierrors.NewInternalError(errors.New("injected read failure"))
-	r := &PlatformReconciler{Client: deleteCountingClient(t, &deletes, readErr)}
+	r := &PlatformReconciler{Client: writeCountingClient(t, &deletes, readErr)}
 	p := attributedPlatform("acme", "reliability", nil, nil)
 
 	err := r.revokeOperatorImpersonateRBAC(context.Background(), p)

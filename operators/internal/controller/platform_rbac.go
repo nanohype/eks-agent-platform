@@ -9,8 +9,10 @@ package controller
 import (
 	"context"
 	"fmt"
+	"slices"
 
 	rbacv1 "k8s.io/api/rbac/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -28,14 +30,58 @@ func impersonateResourceName(p *platformv1alpha1.Platform) string {
 	return PlatformNamespace(p) + "-impersonate"
 }
 
-// settleOperatorImpersonateRBAC has a Platform's impersonate grant name exactly
-// the operators spec.attribution declares, and removes the grant when it
-// declares none. The grant waits on no session role, in either direction.
-func (r *PlatformReconciler) settleOperatorImpersonateRBAC(ctx context.Context, p *platformv1alpha1.Platform) error {
+// impersonateRules lets their holder act as the operators named and as no one
+// else. The list must not be empty: a rule that names no one covers everyone.
+func impersonateRules(operators []string) []rbacv1.PolicyRule {
+	return []rbacv1.PolicyRule{{
+		APIGroups:     []string{""},
+		Resources:     []string{"users"},
+		Verbs:         []string{"impersonate"},
+		ResourceNames: operators,
+	}}
+}
+
+// withdrawOperatorImpersonateRBAC takes everyone off a Platform's impersonate
+// grant whom spec.attribution does not name, and removes the grant when no one is
+// left on it. It adds no one: ensureOperatorImpersonateRBAC does, and writes the
+// rest of the grant.
+//
+// It writes nothing else the Platform declares, its labels included, so no other
+// setting can have the write refused. And it reads past the manager's cache, which
+// can trail the operator's own last write: a person added and at once taken off
+// again would look never to have been on the grant.
+func (r *PlatformReconciler) withdrawOperatorImpersonateRBAC(ctx context.Context, p *platformv1alpha1.Platform) error {
 	if p.Spec.Attribution == nil {
 		return r.revokeOperatorImpersonateRBAC(ctx, p)
 	}
-	return r.ensureOperatorImpersonateRBAC(ctx, p)
+	name := impersonateResourceName(p)
+	cr := &rbacv1.ClusterRole{}
+	if err := r.directReads().Get(ctx, types.NamespacedName{Name: name}, cr); err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil
+		}
+		return fmt.Errorf("read impersonate ClusterRole %s: %w", name, err)
+	}
+	var kept []string
+	for _, rule := range cr.Rules {
+		for _, operator := range rule.ResourceNames {
+			if slices.Contains(p.Spec.Attribution.Operators, operator) {
+				kept = append(kept, operator)
+			}
+		}
+	}
+	if len(kept) == 0 {
+		return r.deleteOperatorImpersonateRBAC(ctx, p)
+	}
+	rules := impersonateRules(kept)
+	if equality.Semantic.DeepEqual(cr.Rules, rules) {
+		return nil
+	}
+	cr.Rules = rules
+	if err := r.Update(ctx, cr); err != nil {
+		return fmt.Errorf("narrow impersonate ClusterRole %s: %w", name, err)
+	}
+	return nil
 }
 
 // ensureOperatorImpersonateRBAC provisions the apiserver half of attribution:
@@ -54,24 +100,21 @@ func (r *PlatformReconciler) ensureOperatorImpersonateRBAC(ctx context.Context, 
 		return nil
 	}
 	name := impersonateResourceName(p)
-	operators := p.Spec.Attribution.Operators
+	// Read past the cache, as withdrawOperatorImpersonateRBAC does, whose own write
+	// earlier in the pass the cache may not hold yet.
+	c := r.directReads()
 
 	cr := &rbacv1.ClusterRole{ObjectMeta: metav1.ObjectMeta{Name: name}}
-	if _, err := controllerutil.CreateOrUpdate(ctx, r.Client, cr, func() error {
+	if _, err := controllerutil.CreateOrUpdate(ctx, c, cr, func() error {
 		cr.Labels = r.labelsForPlatform(p)
-		cr.Rules = []rbacv1.PolicyRule{{
-			APIGroups:     []string{""},
-			Resources:     []string{"users"},
-			Verbs:         []string{"impersonate"},
-			ResourceNames: operators,
-		}}
+		cr.Rules = impersonateRules(p.Spec.Attribution.Operators)
 		return nil
 	}); err != nil {
 		return fmt.Errorf("ensure impersonate ClusterRole %s: %w", name, err)
 	}
 
 	crb := &rbacv1.ClusterRoleBinding{ObjectMeta: metav1.ObjectMeta{Name: name}}
-	if _, err := controllerutil.CreateOrUpdate(ctx, r.Client, crb, func() error {
+	if _, err := controllerutil.CreateOrUpdate(ctx, c, crb, func() error {
 		crb.Labels = r.labelsForPlatform(p)
 		crb.RoleRef = rbacv1.RoleRef{
 			APIGroup: rbacv1.GroupName,
@@ -107,13 +150,14 @@ func (r *PlatformReconciler) deleteOperatorImpersonateRBAC(ctx context.Context, 
 }
 
 // revokeOperatorImpersonateRBAC removes a Platform's impersonate grant. It
-// reads both objects first, so a Platform that never held the grant sends no
-// delete.
+// reads both objects first, past the manager's cache, so a Platform that never
+// held the grant sends no delete.
 func (r *PlatformReconciler) revokeOperatorImpersonateRBAC(ctx context.Context, p *platformv1alpha1.Platform) error {
 	key := types.NamespacedName{Name: impersonateResourceName(p)}
+	reads := r.directReads()
 	held := false
 	for _, obj := range []client.Object{&rbacv1.ClusterRoleBinding{}, &rbacv1.ClusterRole{}} {
-		err := r.Get(ctx, key, obj)
+		err := reads.Get(ctx, key, obj)
 		if err == nil {
 			held = true
 			continue
