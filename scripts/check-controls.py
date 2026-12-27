@@ -1289,6 +1289,16 @@ CONTROLS = [
         expect_output="renders a StatefulSet",
     ),
     Control(
+        gate="check-vcluster-chart.py",
+        path="operators/cmd/main.go",
+        before='vclusterChartVersion = "',
+        after='vclusterChartVersion = "9',
+        catches="an operator given no chart version installing one the gate never renders. What the chart "
+        "grants on the host changes by version: from the same values, 0.35.2 binds the syncer a ClusterRole "
+        "that writes VolumeSnapshotContents, and the operator chart's pin does not",
+        expect_output="installs vcluster@9",
+    ),
+    Control(
         gate="check-chart-version-bump.py",
         path="charts/operator/Chart.yaml",
         # Derived, and this is the control that taught the distinction: it

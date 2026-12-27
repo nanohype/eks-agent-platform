@@ -33,7 +33,8 @@ is the record of that decision.
 WHAT IT DOES
     1. reads the pinned chart repo + version out of charts/operator/values.yaml
        — the same pin the operator hands ArgoCD, so the gate cannot drift from
-       what ships;
+       what ships — and requires it of the version the operator falls back to
+       when it is given none (operators/cmd/main.go);
     2. exports the operator's own values through TestExportVClusterValues, which
        calls buildVClusterValues rather than restating it;
     3. renders the chart against them, failing on a non-zero helm exit. It
@@ -84,6 +85,7 @@ SYNC_TEMPLATE = "templates/tenant-sync-rbac.yaml"
 INVENTORY = REPO_ROOT / "scripts" / "vcluster-render-inventory.txt"
 OPERATORS = REPO_ROOT / "operators"
 SYNC_IDENTITY_GO = OPERATORS / "internal" / "controller" / "platform_sync_identity.go"
+MAIN_GO = OPERATORS / "cmd" / "main.go"
 # The org's EKS cluster version target, as this repository states it: the range
 # renovate.json holds the eval-runner image's kubectl to, naming landing-zone's
 # cluster_version default as its source. The image's own pin may sit a minor
@@ -115,6 +117,16 @@ def pinned_chart() -> tuple[str, str]:
         sys.exit(f"FAIL  {CHART_VALUES.relative_to(REPO_ROOT)} declares no "
                  f"vcluster.chart.repoURL/version")
     return repo, str(version)
+
+
+def fallback_version() -> str:
+    """The chart version the operator installs when --vcluster-chart-version is
+    empty, which charts/operator's schema admits."""
+    m = re.search(r'^\s*vclusterChartVersion = "([^"]+)"', MAIN_GO.read_text(), re.M)
+    if not m:
+        sys.exit(f"FAIL  {MAIN_GO.relative_to(REPO_ROOT)} assigns no vclusterChartVersion, so this gate "
+                 "cannot tell which chart an operator given no version installs")
+    return m.group(1)
 
 
 def cluster_version() -> str:
@@ -310,6 +322,12 @@ def main() -> int:
     if not sync_failed:
         print(f"  ok    the vcluster Application's sync identity holds all {len(needed)} "
               "grants the chart needs, its host Role's among them, and none beyond them")
+
+    fallback = fallback_version()
+    if fallback != version:
+        print(f"  FAIL  an operator given no --vcluster-chart-version installs vcluster@{fallback}, which this")
+        print(f"        gate does not render. Set the fallback in {MAIN_GO.relative_to(REPO_ROOT)} to {version}.")
+        sync_failed = True
 
     if args.write:
         # Preserve the review record; only the object list is regenerated.

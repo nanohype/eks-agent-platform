@@ -320,7 +320,9 @@ func main() {
 		vclusterChartRepo = "https://charts.loft.sh"
 	}
 	if vclusterChartVersion == "" {
-		vclusterChartVersion = "0.35.2"
+		// The version the operator chart pins, which is the one
+		// scripts/check-vcluster-chart.py renders. It fails when the two differ.
+		vclusterChartVersion = "0.36.1"
 	}
 	vclusterCfg := controller.VClusterConfig{
 		ChartRepoURL: vclusterChartRepo,

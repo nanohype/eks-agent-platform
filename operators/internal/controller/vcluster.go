@@ -48,7 +48,7 @@ type VClusterConfig struct {
 	// the OCI mirror oci://ghcr.io/loft-sh/charts/vcluster). Also the only
 	// repository the vcluster Application's own project admits.
 	ChartRepoURL string
-	// ChartVersion pins the vcluster chart's targetRevision (e.g. 0.35.2).
+	// ChartVersion pins the vcluster chart's targetRevision (e.g. 0.36.1).
 	// Renovate proposes bumps; a human reviews — the operator never auto-upgrades.
 	ChartVersion string
 	// InitCharts are deployed INSIDE each per-Platform vcluster on startup via the
