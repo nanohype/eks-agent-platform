@@ -379,10 +379,11 @@ func TestModelGatewayRouteMatchIsExact(t *testing.T) {
 
 // TestModelGatewayBedrockBackendEndpoint pins the upstream the gateway dials.
 //
-// The port is a second construction of a number that lives in cilium_egress.go,
-// where the gateway's Envoy pods are allowed egress on TCP/443 and nothing else
-// — that rule plus the pod selector is the model boundary. Nothing in Go
-// compares the two, so they are compared here.
+// The port is a second construction of a number that lives in
+// platform_network_policy.go and cilium_egress.go, where the gateway's Envoy
+// pods are allowed egress to any address on TCP/443 and no other port — that
+// rule plus the pod selector is the model boundary. Nothing in Go compares the
+// two, so they are compared here.
 func TestModelGatewayBedrockBackendEndpoint(t *testing.T) {
 	s := mgwScheme(t)
 	cl := readyPlatform(t, s)

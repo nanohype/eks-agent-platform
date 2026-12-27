@@ -178,35 +178,6 @@ func (r *SandboxPoolReconciler) ensureWorkerDeployment(ctx context.Context, pool
 // own paths instead.
 const workerHomeDir = "/home/worker"
 
-// ensureSandboxNetworkPolicy installs a NetworkPolicy selecting worker
-// pods: ingress is denied entirely; egress narrows to kube-dns and
-// outbound HTTPS (the worker's poll loop to api.anthropic.com). A plain
-// NetworkPolicy cannot match an FQDN, so the HTTPS rule is any address
-// except the cloud instance-metadata endpoint, which agent tool calls
-// must never reach.
-func (r *SandboxPoolReconciler) ensureSandboxNetworkPolicy(ctx context.Context, pool *agentsv1alpha1.SandboxPool, p *platformv1alpha1.Platform) error {
-	np := &networkingv1.NetworkPolicy{
-		ObjectMeta: metav1.ObjectMeta{Name: sandboxResourceName(pool), Namespace: PlatformNamespace(p)},
-	}
-	_, err := controllerutil.CreateOrUpdate(ctx, r.Client, np, func() error {
-		np.Labels = sandboxPodLabels(pool, p)
-		np.Spec = networkingv1.NetworkPolicySpec{
-			PodSelector: metav1.LabelSelector{
-				MatchLabels: map[string]string{LabelSandboxPool: pool.Name},
-			},
-			PolicyTypes: []networkingv1.PolicyType{networkingv1.PolicyTypeEgress, networkingv1.PolicyTypeIngress},
-			Egress:      sandboxEgressRules(),
-			// Ingress nil with PolicyTypes including Ingress = deny-all.
-			Ingress: nil,
-		}
-		return nil
-	})
-	if err != nil {
-		return fmt.Errorf("network policy: %w", err)
-	}
-	return nil
-}
-
 // workerReadyCount reads the worker Deployment's ready replica count. A
 // missing Deployment (not yet created) reports zero, not an error.
 func (r *SandboxPoolReconciler) workerReadyCount(ctx context.Context, pool *agentsv1alpha1.SandboxPool, p *platformv1alpha1.Platform) (int32, error) {
@@ -349,40 +320,6 @@ func (r *SandboxPoolReconciler) ensureMetricsBridgeService(ctx context.Context, 
 	})
 	if err != nil {
 		return fmt.Errorf("metrics bridge service: %w", err)
-	}
-	return nil
-}
-
-// ensureMetricsBridgeNetworkPolicy installs a NetworkPolicy selecting the
-// metrics bridge pod. The tenant namespace is default-deny, so the bridge
-// needs explicit rules: ingress only from the keda namespace (its scaler
-// scrapes the bridge), egress only to kube-dns and outbound HTTPS (the
-// call to api.anthropic.com), the instance-metadata endpoint excluded.
-func (r *SandboxPoolReconciler) ensureMetricsBridgeNetworkPolicy(ctx context.Context, pool *agentsv1alpha1.SandboxPool, p *platformv1alpha1.Platform) error {
-	np := &networkingv1.NetworkPolicy{
-		ObjectMeta: metav1.ObjectMeta{Name: metricsBridgeName(pool), Namespace: PlatformNamespace(p)},
-	}
-	tcp := corev1.ProtocolTCP
-	shimPort := intstr.FromInt(metricsShimPort)
-	_, err := controllerutil.CreateOrUpdate(ctx, r.Client, np, func() error {
-		np.Labels = metricsBridgeLabels(pool, p)
-		np.Spec = networkingv1.NetworkPolicySpec{
-			PodSelector: metav1.LabelSelector{
-				MatchLabels: map[string]string{LabelMetricsBridge: pool.Name},
-			},
-			PolicyTypes: []networkingv1.PolicyType{networkingv1.PolicyTypeEgress, networkingv1.PolicyTypeIngress},
-			Ingress: []networkingv1.NetworkPolicyIngressRule{{
-				From: []networkingv1.NetworkPolicyPeer{{
-					NamespaceSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"kubernetes.io/metadata.name": "keda"}},
-				}},
-				Ports: []networkingv1.NetworkPolicyPort{{Protocol: &tcp, Port: &shimPort}},
-			}},
-			Egress: sandboxEgressRules(),
-		}
-		return nil
-	})
-	if err != nil {
-		return fmt.Errorf("metrics bridge network policy: %w", err)
 	}
 	return nil
 }
