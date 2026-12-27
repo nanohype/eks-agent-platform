@@ -194,7 +194,15 @@ func (r *PlatformReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 	// wedge on a datastore, which is the point.
 	if !platform.DeletionTimestamp.IsZero() {
 		if controllerutil.ContainsFinalizer(platform, finalizerName) {
-			// vcluster tier: tear the virtual cluster down first (reverse of
+			// The grant to impersonate people goes first. No step below needs it,
+			// and each can hold the ones after it: the vcluster's teardown waits
+			// for it to drain, and an AWS call can go on failing. A no-op when
+			// attribution was never enabled.
+			if err := r.deleteOperatorImpersonateRBAC(ctx, platform); err != nil {
+				logger.Error(err, "impersonate RBAC cleanup failed; will retry")
+				return ctrl.Result{}, err
+			}
+			// vcluster tier: tear the virtual cluster down next (reverse of
 			// provisioning) and gate the finalizer on it being fully drained, so a
 			// deleted Platform can orphan neither the vcluster nor the host objects
 			// its syncer created (nor the synced-SA Pod Identity association on the
@@ -217,17 +225,13 @@ func (r *PlatformReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 				logger.Error(err, "IAM role cleanup failed; will retry")
 				return ctrl.Result{}, err
 			}
-			// Attribution resources (no-ops when attribution was never enabled).
+			// A no-op when attribution was never enabled.
 			if err := r.deleteSessionRole(ctx, platform, r.IAMCfg.ClusterName); err != nil {
 				logger.Error(err, "session role cleanup failed; will retry")
 				return ctrl.Result{}, err
 			}
 			if err := r.deleteEvalIdentity(ctx, platform); err != nil {
 				logger.Error(err, "eval identity cleanup failed; will retry")
-				return ctrl.Result{}, err
-			}
-			if err := r.deleteOperatorImpersonateRBAC(ctx, platform); err != nil {
-				logger.Error(err, "impersonate RBAC cleanup failed; will retry")
 				return ctrl.Result{}, err
 			}
 			controllerutil.RemoveFinalizer(platform, finalizerName)
@@ -257,12 +261,16 @@ func (r *PlatformReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 		}
 	}
 
-	// k8s-side reconcile. Ordered: namespace must exist before
-	// quota/limits/networkpolicy can land in it.
+	// k8s-side reconcile, in order. The grant to impersonate people is settled
+	// first. It needs nothing from another step, and a step that fails ends the
+	// pass, so after any of them a person taken off spec.attribution would stay
+	// impersonable for as long as that step failed. Then the namespace, which must
+	// exist before quota/limits/networkpolicy can land in it.
 	steps := []struct {
 		name string
 		fn   func(context.Context, *platformv1alpha1.Platform) error
 	}{
+		{"settleOperatorImpersonateRBAC", r.settleOperatorImpersonateRBAC},
 		{"ensureNamespace", r.ensureNamespace},
 		{"ensureQuota", r.ensureQuota},
 		{"ensureLimitRange", r.ensureLimitRange},
@@ -391,12 +399,12 @@ func (r *PlatformReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 		}
 	}
 
-	// Per-session human attribution (optional). Provision the session role
-	// (assumable by the tenant role with the operator as STS
-	// SourceIdentity) + the apiserver impersonate RBAC. Reconciles in both
-	// directions: removing spec.attribution tears the pair back down. The
-	// session role honors the kill-switch via the susp.Suspended flag (baseline
-	// detached when suspended, like the tenant role).
+	// Per-session human attribution (optional): the session role, assumable by
+	// the tenant role with the operator as STS SourceIdentity. The other half, the
+	// apiserver impersonate RBAC, is the pass's first step. Reconciles in both
+	// directions: removing spec.attribution deletes the role. It honors the
+	// kill-switch via the susp.Suspended flag (baseline detached when suspended,
+	// like the tenant role).
 	if platform.Spec.Attribution != nil {
 		if susp.RoleARN != "" {
 			sessionARN, err := r.ensureSessionRole(ctx, platform, susp.RoleARN, susp.Suspended, r.IAMCfg)
@@ -408,25 +416,12 @@ func (r *PlatformReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 				platform.Status.SessionRoleArn = sessionARN
 			}
 		}
-		if err := r.ensureOperatorImpersonateRBAC(ctx, platform); err != nil {
-			logger.Error(err, "ensureOperatorImpersonateRBAC failed")
+	} else if platform.Status.SessionRoleArn != "" {
+		if err := r.deleteSessionRole(ctx, platform, r.IAMCfg.ClusterName); err != nil {
+			logger.Error(err, "deleteSessionRole (attribution removed) failed")
 			return ctrl.Result{}, err
 		}
-	} else {
-		// Without attribution the Platform holds no impersonate grant. The
-		// grant is written whether or not a session role was minted, so
-		// revoking it does not wait on one.
-		if err := r.revokeOperatorImpersonateRBAC(ctx, platform); err != nil {
-			logger.Error(err, "revokeOperatorImpersonateRBAC failed")
-			return ctrl.Result{}, err
-		}
-		if platform.Status.SessionRoleArn != "" {
-			if err := r.deleteSessionRole(ctx, platform, r.IAMCfg.ClusterName); err != nil {
-				logger.Error(err, "deleteSessionRole (attribution removed) failed")
-				return ctrl.Result{}, err
-			}
-			platform.Status.SessionRoleArn = ""
-		}
+		platform.Status.SessionRoleArn = ""
 	}
 
 	if susp.Suspended {

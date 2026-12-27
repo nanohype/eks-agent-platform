@@ -28,6 +28,16 @@ func impersonateResourceName(p *platformv1alpha1.Platform) string {
 	return PlatformNamespace(p) + "-impersonate"
 }
 
+// settleOperatorImpersonateRBAC has a Platform's impersonate grant name exactly
+// the operators spec.attribution declares, and removes the grant when it
+// declares none. The grant waits on no session role, in either direction.
+func (r *PlatformReconciler) settleOperatorImpersonateRBAC(ctx context.Context, p *platformv1alpha1.Platform) error {
+	if p.Spec.Attribution == nil {
+		return r.revokeOperatorImpersonateRBAC(ctx, p)
+	}
+	return r.ensureOperatorImpersonateRBAC(ctx, p)
+}
+
 // ensureOperatorImpersonateRBAC provisions the apiserver half of attribution:
 // a ClusterRole granting `impersonate` on exactly the Platform's operator
 // users, bound to the tenant-runtime ServiceAccount. fab's session kubeconfig
