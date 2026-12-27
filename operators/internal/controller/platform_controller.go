@@ -80,13 +80,13 @@ type PlatformReconciler struct {
 	// would admit every source.
 	TenantMetricsScrapers []MetricsScraper
 
-	// APIReader reads past the manager's cache. The Platform's sync RoleBinding is
-	// read through it (ensureTenantSyncIdentity), so the operator runs no
-	// cluster-wide RoleBinding informer, and a binding it has just deleted is never
-	// read back from the cache. So is the impersonate grant (platform_rbac.go), so
-	// a person the operator has just added can be taken off again at once.
-	// SetupWithManager sets it to the manager's API reader when it is unset; with
-	// none set, Client is read.
+	// APIReader reads the impersonate grant past the manager's cache, which can
+	// trail the operator's own last write (platform_rbac.go). It is also what the
+	// Platform's sync RoleBinding is read through, rather than that cache
+	// (ensureTenantSyncIdentity), so the operator runs no cluster-wide
+	// RoleBinding informer, and a binding it has just deleted is never read back
+	// from the cache. SetupWithManager sets it to the manager's API reader when
+	// it is unset; with none set, Client is read.
 	APIReader client.Reader
 
 	// AWS — wired by main.go from operatorconfig + awsclients. May be nil

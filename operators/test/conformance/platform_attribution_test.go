@@ -31,11 +31,15 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/apiutil"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+	"sigs.k8s.io/controller-runtime/pkg/config"
 	"sigs.k8s.io/controller-runtime/pkg/log"
+	"sigs.k8s.io/controller-runtime/pkg/manager"
+	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
 	platformv1alpha1 "github.com/nanohype/eks-agent-platform/operators/api/platform/v1alpha1"
 	"github.com/nanohype/eks-agent-platform/operators/internal/awsclients"
@@ -795,6 +799,28 @@ func TestPlatformReconciler_TheGrantIsWithdrawnPastTheCache(t *testing.T) {
 				t.Error(err)
 			}
 		})
+	}
+}
+
+// TestPlatformReconciler_ReadsTheGrantFromTheAPIServer: the reconciler the operator
+// sets up reads the grant through the manager's uncached reader. The other tests here
+// build theirs on a client that has no cache to read past.
+func TestPlatformReconciler_ReadsTheGrantFromTheAPIServer(t *testing.T) {
+	mgr, err := ctrl.NewManager(cfg, manager.Options{
+		Scheme:  scheme,
+		Metrics: metricsserver.Options{BindAddress: "0"},
+		// TestSetupWithManager_RegistersEveryReconciler registers this name too.
+		Controller: config.Controller{SkipNameValidation: ptr.To(true)},
+	})
+	if err != nil {
+		t.Fatalf("new manager: %v", err)
+	}
+	r := &controller.PlatformReconciler{Client: mgr.GetClient(), Scheme: scheme}
+	if err := r.SetupWithManager(mgr); err != nil {
+		t.Fatalf("SetupWithManager: %v", err)
+	}
+	if r.APIReader != mgr.GetAPIReader() {
+		t.Errorf("APIReader = %v after SetupWithManager, want the manager's API reader", r.APIReader)
 	}
 }
 
