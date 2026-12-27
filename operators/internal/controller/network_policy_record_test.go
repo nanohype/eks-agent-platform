@@ -73,13 +73,17 @@ const (
 // tier's policies and two of its own. None goes into the virtual cluster, where
 // nothing enforces it.
 //
-// Every policy is changed between two passes, as a tenant that may update one can
-// (ADR 0003), so what is compared is what the reconcilers put back. It is changed in
-// each way policyEdits has, since a renderer that finds part of what it writes in place
-// may take the policy as written.
+// They are compared as the first pass creates them, and again as a later pass puts them
+// back: every policy is changed between two passes, as a tenant that may update one can
+// (ADR 0003). It is changed in each way policyEdits has, since a renderer that finds
+// part of what it writes in place may take the policy as written.
 func TestNetworkPoliciesMatchTheRecord(t *testing.T) {
 	onEachEngineAndTier(t, func(t *testing.T, engine, isolation string) {
-		run := restoredPolicies(t, engine, isolation)
+		run := newPolicyRun(t, engine, isolation)
+		if err := run.pass(); err != nil {
+			t.Fatal(err)
+		}
+		run.wantPhase(t, phaseReady)
 		recorded := policiesOnRecord(t, engine, isolation)
 		comparePolicies(t, writtenPolicies(t, run.host), recorded)
 		if run.workloads != run.host {
@@ -278,7 +282,8 @@ func TestWhatComesAndGoesLeavesTheOtherPolicies(t *testing.T) {
 // TestAHeldPlatformPutsItsPoliciesBack: what stops a Platform's fleets, pools and
 // sessions, or its deploys, leaves the application's own pods running. So the Platform's
 // own policies are written on every pass, whether the kill-switch has suspended it, an
-// SLO holds it, or AWS refuses the calls the rest of the pass makes.
+// SLO holds it, an earlier pass reported it Failed, its virtual cluster is down, or AWS
+// refuses the calls the rest of the pass makes.
 func TestAHeldPlatformPutsItsPoliciesBack(t *testing.T) {
 	refused := errors.New("refused by AWS")
 	ofWorkloads := []string{"fleet-" + recordFleet, "sandbox-" + recordPool, "sandbox-" + recordPool + "-metrics", agentSandboxResourceName(sessionToRun())}
@@ -297,6 +302,21 @@ func TestAHeldPlatformPutsItsPoliciesBack(t *testing.T) {
 			}
 			if windows, err := run.platforms.sloHoldWindows(context.Background(), run.platform); err != nil || len(windows) == 0 {
 				t.Fatalf("the Platform is held by %v (%v), want one deny window", windows, err)
+			}
+		}, nil},
+		{"as Failed", func(t *testing.T, run policyRun) {
+			run.setStatus(t, func(status *platformv1alpha1.PlatformStatus) { status.Phase = phaseFailed })
+		}, nil},
+		{"by its virtual cluster", func(t *testing.T, run policyRun) {
+			if run.workloads == run.host {
+				return
+			}
+			kubeconfig := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: vclusterKubeconfigSecretName(), Namespace: PlatformNamespace(run.platform)}}
+			if err := run.host.Delete(context.Background(), kubeconfig); err != nil {
+				t.Fatal(err)
+			}
+			if ready, err := run.platforms.reconcileVClusterTier(context.Background(), run.platform); ready || err != nil {
+				t.Fatalf("the virtual cluster is ready: %v (%v), want it down", ready, err)
 			}
 		}, nil},
 		{"by AWS", func(_ *testing.T, run policyRun) {
@@ -323,13 +343,22 @@ func TestAHeldPlatformPutsItsPoliciesBack(t *testing.T) {
 // not in place, so the reconciler that writes it returns the refusal, whether it
 // was putting the policy back or creating it. One that went on would report its
 // pods as held to a policy that is not there. The refusals are the API server's
-// own: the operator's role or an admission policy does not allow the write, or the
-// policy is not a valid one. The vcluster tier writes every policy the namespace
-// tier does, so it stands for both.
+// own: the operator's role or an admission policy does not allow the write, the policy
+// is not a valid one, another writer came first, or the server cannot take the write
+// now. The vcluster tier writes every policy the namespace tier does, so it stands for
+// both.
 func TestARefusedPolicyWriteFailsTheReconcile(t *testing.T) {
+	policies := schema.GroupResource{Resource: "networkpolicies"}
 	refusals := map[string]error{
-		"forbidden": apierrors.NewForbidden(schema.GroupResource{Resource: "networkpolicies"}, "any", errors.New("not allowed")),
-		"invalid":   apierrors.NewInvalid(schema.GroupKind{Kind: "NetworkPolicy"}, "any", nil),
+		"forbidden":         apierrors.NewForbidden(policies, "any", errors.New("not allowed")),
+		"invalid":           apierrors.NewInvalid(schema.GroupKind{Kind: "NetworkPolicy"}, "any", nil),
+		"conflict":          apierrors.NewConflict(policies, "any", errors.New("changed meanwhile")),
+		"already exists":    apierrors.NewAlreadyExists(policies, "any"),
+		"not found":         apierrors.NewNotFound(policies, "any"),
+		"too many requests": apierrors.NewTooManyRequests("later", 1),
+		"server timeout":    apierrors.NewServerTimeout(policies, "update", 1),
+		"unavailable":       apierrors.NewServiceUnavailable("no leader"),
+		"internal error":    apierrors.NewInternalError(errors.New("a webhook did not answer")),
 	}
 	for _, engine := range []string{kubernetesEngine, NetworkEngineCilium} {
 		run := restoredPolicies(t, engine, isolationVCluster)
@@ -461,6 +490,19 @@ func (run policyRun) suspend(t *testing.T) {
 		t.Fatal(err)
 	}
 	run.wantPhase(t, phaseSuspended)
+}
+
+// setStatus changes the status an earlier pass left on the Platform.
+func (run policyRun) setStatus(t *testing.T, change func(*platformv1alpha1.PlatformStatus)) {
+	t.Helper()
+	p := &platformv1alpha1.Platform{}
+	if err := run.host.Get(context.Background(), client.ObjectKeyFromObject(run.platform), p); err != nil {
+		t.Fatalf("read the Platform back: %v", err)
+	}
+	change(&p.Status)
+	if err := run.host.Status().Update(context.Background(), p); err != nil {
+		t.Fatalf("change the Platform's status: %v", err)
+	}
 }
 
 func (run policyRun) wantPhase(t *testing.T, phase string) {
@@ -669,16 +711,18 @@ var policyEdits = map[string]func(spec map[string]any, cilium bool) map[string]a
 	},
 	// A selector with a label more matches no pod, and the policy holds none.
 	"selecting no pod": func(spec map[string]any, cilium bool) map[string]any {
-		field := "podSelector"
-		if cilium {
-			field = "endpointSelector"
-		}
-		selector, _ := spec[field].(map[string]any)
-		labels, _ := selector["matchLabels"].(map[string]any)
-		narrowed := map[string]any{"held": "no"}
-		maps.Copy(narrowed, labels)
-		spec[field] = map[string]any{"matchLabels": narrowed}
-		return spec
+		return withSelector(spec, cilium, func(selector map[string]any) {
+			labels, _ := selector["matchLabels"].(map[string]any)
+			narrowed := map[string]any{"held": "no"}
+			maps.Copy(narrowed, labels)
+			selector["matchLabels"] = narrowed
+		})
+	},
+	// Nor does one with an expression beside the labels the operator writes.
+	"selecting no pod by an expression": func(spec map[string]any, cilium bool) map[string]any {
+		return withSelector(spec, cilium, func(selector map[string]any) {
+			selector["matchExpressions"] = []any{map[string]any{"key": "held", "operator": "Exists"}}
+		})
 	},
 	"with a rule more": func(spec map[string]any, cilium bool) map[string]any {
 		return withEachRuleList(spec, func(rules []any) []any { return append(rules, anywhereOnPort22(cilium)) })
@@ -691,6 +735,20 @@ var policyEdits = map[string]func(spec map[string]any, cilium bool) map[string]a
 			return rules
 		})
 	},
+}
+
+func withSelector(spec map[string]any, cilium bool, change func(selector map[string]any)) map[string]any {
+	field := "podSelector"
+	if cilium {
+		field = "endpointSelector"
+	}
+	selector, ok := spec[field].(map[string]any)
+	if !ok {
+		selector = map[string]any{}
+	}
+	change(selector)
+	spec[field] = selector
+	return spec
 }
 
 func withEachRuleList(spec map[string]any, change func([]any) []any) map[string]any {
@@ -861,7 +919,7 @@ func recordedPolicies(t *testing.T, name string) map[string]map[string]any {
 	out := map[string]map[string]any{}
 	for _, doc := range strings.Split(string(body), "\n---\n") {
 		var policy map[string]any
-		if err := yaml.Unmarshal([]byte(doc), &policy); err != nil {
+		if err := yaml.UnmarshalStrict([]byte(doc), &policy); err != nil {
 			t.Fatalf("parse %s: %v", path, err)
 		}
 		u := unstructured.Unstructured{Object: policy}

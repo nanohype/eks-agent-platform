@@ -100,8 +100,9 @@ var networkPolicyKeys = map[string]bool{
 	"podSelector": true, "namespaceSelector": true, "policyTypes": true, "ipBlock": true,
 }
 
-// networkPolicyDocument matches a string that writes one of those keys as JSON,
-// as YAML, or as the path of a JSON patch.
+// networkPolicyDocument matches a string that writes one of those keys as JSON, as YAML
+// in either of its styles, as the path of a JSON patch, or as the name a struct's tag
+// gives a field.
 var networkPolicyDocument = func() *regexp.Regexp {
 	keys := make([]string, 0, len(networkPolicyKeys))
 	for key := range networkPolicyKeys {
@@ -109,7 +110,7 @@ var networkPolicyDocument = func() *regexp.Regexp {
 	}
 	sort.Strings(keys)
 	anyKey := "(?:" + strings.Join(keys, "|") + ")"
-	return regexp.MustCompile(`"` + anyKey + `"\s*:|\n[ \t-]*` + anyKey + `:|/spec/` + anyKey + `\b`)
+	return regexp.MustCompile(`"` + anyKey + `"\s*:|\n[ \t-]*` + anyKey + `:|[{,]\s*` + anyKey + `\s*:|/spec/` + anyKey + `\b|json:"` + anyKey + `[",]`)
 }()
 
 // minRenderers sits below the number of authorization renderers under
@@ -173,7 +174,8 @@ func isAuthorizationType(expr ast.Expr, sc scope) bool {
 //     handed on by its address;
 //   - one of the spec's keys in an unstructured object: in a map literal, by
 //     assignment, or in a call that sets or removes it;
-//   - one of those keys in a JSON or YAML document, or a JSON patch's path.
+//   - one of those keys in a JSON or YAML document, a JSON patch's path or a struct's
+//     tag.
 //
 // Reading any of them, or building a NetworkPolicy to delete it, is not a write. Nor
 // is a field or a key of the same name in something else, where the file itself shows
@@ -665,6 +667,8 @@ func f(obj map[string]any) { _, _, _ = unstructured.NestedSlice(obj, "spec", "eg
 
 		{"network policy rule in a merge patch", "package x\nvar _ = []byte(`{\"spec\": {\"egress\": [{}]}}`)", true},
 		{"network policy in a YAML document", "package x\nvar _ = `\nspec:\n  policyTypes: [Egress]\n`", true},
+		{"network policy in a YAML document in one line", "package x\nvar _ = `{kind: Any, spec: {podSelector: {}, egress: [{}]}}`", true},
+		{"cilium rule through a type of the package's own", "package x\ntype rule struct {\n\tTo []string `json:\"toEntities,omitempty\"`\n}", true},
 		{"network policy rule removed by a JSON patch", "package x\nvar _ = `[{\"op\":\"remove\",\"path\":\"/spec/ingress/0\"}]`", true},
 		{"a message about egress", `package x
 func f(err error) error { return errorf("gateway egress: %w", err) }`, false},

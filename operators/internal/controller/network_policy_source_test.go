@@ -24,7 +24,8 @@ import (
 // The record holds what the reconcilers write for one Platform, and
 // TestNoOtherSettingChangesAPolicy for every other value of its settings. The tests here
 // read the operator's source for what neither can show: a policy that run does not
-// reach, a step passed over, and something a policy depends on that is no setting.
+// reach, a step passed over, and something a policy depends on that is no setting. Each
+// finds the forms it names, and no other.
 
 // policyDeclarations is every function, variable, constant and type of the module that
 // names a network policy's kind, or has ensureCiliumEgress write one, with the policies
@@ -94,9 +95,9 @@ func TestEveryDeclarationOfAPolicyIsRecorded(t *testing.T) {
 }
 
 // policyInputs is what a network policy is built from: each field that the files with a
-// writer in them read, of a reconciler or of the object a policy is for, and each
-// function they call that is declared in another file or another package, Kubernetes' own
-// aside.
+// writer in them read, of a reconciler or of the object a policy is for, each variable
+// of this package they use, and each function they call that is declared in another file
+// or another package, those of Kubernetes' types and client aside.
 var policyInputs = []string{
 	// Which pods it is for, and where they run.
 	"Platform.Name", "PlatformNamespace", "PlatformReconciler.labelsForPlatform",
@@ -110,6 +111,7 @@ var policyInputs = []string{
 	"PlatformReconciler.IAMCfg.Region", "AgentFleetReconciler.Region",
 	"PlatformReconciler.TenantMetricsScrapers", "scraperRules",
 	// What it is written with.
+	"ciliumNetworkPolicyGVK", "vclusterDNSBackendPorts",
 	"PlatformReconciler.Client", "AgentFleetReconciler.Client", "SandboxPoolReconciler.Client", "AgentSandboxReconciler.Client",
 	"isNoKindMatch", "fmt.Errorf", "strconv.Itoa", "strings.Contains",
 }
@@ -121,14 +123,23 @@ var policyInputs = []string{
 // can have, unless it is one of the settings TestNoOtherSettingChangesAPolicy varies.
 func TestEveryInputOfAPolicyIsListed(t *testing.T) {
 	var files []*ast.File
-	declared := map[string]bool{}
+	declared, variables := map[string]bool{}, map[string]bool{}
 	forEachPackageFile(t, func(f *ast.File) {
 		var here []string
 		writes := false
 		for _, decl := range f.Decls {
-			if fn, ok := decl.(*ast.FuncDecl); ok {
-				here = append(here, functionName(fn))
-				writes = writes || len(policyDeclarations[functionName(fn)]) > 0
+			switch decl := decl.(type) {
+			case *ast.FuncDecl:
+				here = append(here, functionName(decl))
+				writes = writes || len(policyDeclarations[functionName(decl)]) > 0
+			case *ast.GenDecl:
+				for _, spec := range decl.Specs {
+					if value, ok := spec.(*ast.ValueSpec); ok && decl.Tok == token.VAR {
+						for _, name := range value.Names {
+							variables[name.Name] = true
+						}
+					}
+				}
 			}
 		}
 		if writes {
@@ -140,7 +151,7 @@ func TestEveryInputOfAPolicyIsListed(t *testing.T) {
 	})
 	got := map[string]bool{}
 	for _, f := range files {
-		for _, input := range inputsOf(f) {
+		for _, input := range inputsOf(f, variables) {
 			if !declared[input] {
 				got[input] = true
 			}
@@ -159,8 +170,14 @@ func TestEveryInputOfAPolicyIsListed(t *testing.T) {
 }
 
 // inputsOf is what a file's functions read through their receiver and parameters, each
-// field by the type it is read from, and the functions they call.
-func inputsOf(f *ast.File) []string {
+// field by the type it is read from, the package's variables they use, and the functions
+// they call.
+func inputsOf(f *ast.File, variables map[string]bool) []string {
+	isOurAPI := func(path string) bool { return strings.Contains(path, "/operators/api/") }
+	isKubernetes := func(path string) bool {
+		return slices.ContainsFunc([]string{"k8s.io/api/", "k8s.io/apimachinery/", "sigs.k8s.io/controller-runtime/"},
+			func(of string) bool { return strings.HasPrefix(path, of) })
+	}
 	packages := map[string]string{}
 	for _, imported := range f.Imports {
 		path, _ := strconv.Unquote(imported.Path.Value)
@@ -189,21 +206,32 @@ func inputsOf(f *ast.File) []string {
 		}
 		ast.Inspect(fn.Body, func(n ast.Node) bool {
 			switch x := n.(type) {
+			case *ast.Ident:
+				if variables[x.Name] {
+					out = append(out, x.Name)
+				}
 			case *ast.SelectorExpr:
 				root, field, _ := strings.Cut(types.ExprString(x), ".")
 				path := packages[root]
 				switch {
 				case typed[root] != "":
 					out = append(out, typed[root]+"."+field)
-				case path != "" && !strings.Contains(path, "k8s.io/") && !strings.Contains(path, "/operators/api/"):
+				case path != "" && !isKubernetes(path) && !isOurAPI(path):
 					out = append(out, root+"."+field)
 				default:
 					return true
 				}
 				return false
 			case *ast.CallExpr:
-				if called, ok := x.Fun.(*ast.Ident); ok && types.Universe.Lookup(called.Name) == nil {
-					out = append(out, called.Name)
+				switch called := x.Fun.(type) {
+				case *ast.Ident:
+					if types.Universe.Lookup(called.Name) == nil {
+						out = append(out, called.Name)
+					}
+				case *ast.SelectorExpr:
+					if isOurAPI(packages[types.ExprString(called.X)]) {
+						out = append(out, types.ExprString(called))
+					}
 				}
 			}
 			return true
@@ -212,20 +240,30 @@ func inputsOf(f *ast.File) []string {
 	return out
 }
 
-// TestNoReconcilerReadsAnAnnotation: an annotation that changed what the operator does
-// would be in no CRD, so nothing that goes through a Platform's settings would find it,
-// and a person who may annotate an object could turn a policy off by it. The one read is
-// of the ServiceAccount vcluster's syncer writes on the host, by the annotations that say
-// which account it is a copy of.
-func TestNoReconcilerReadsAnAnnotation(t *testing.T) {
-	var got []string
+// TestWhatReadsALabelOrAnAnnotation: one that changed what the operator does would be in
+// no CRD, so nothing that goes through a Platform's settings would find it, and a person
+// who may label an object could turn a policy off by it. So what reads one is a list, and
+// nothing on it reads those of a Platform or of what runs in it.
+func TestWhatReadsALabelOrAnAnnotation(t *testing.T) {
+	want := []string{
+		// Whether the namespace has any label yet, before the operator's go on it.
+		"PlatformReconciler.ensureNamespace", "PlatformReconciler.ensureVClusterInternalBootstrap",
+		// Which ServiceAccount the one vcluster's syncer wrote on the host is a copy of.
+		"PlatformReconciler.discoverSyncedHostSA",
+		// Whose the AppProject in place is.
+		"checkProjectOwner",
+		// Which of a ServiceAccount's labels Envoy Gateway wrote.
+		"releaseFromEnvoyGateway",
+	}
+	got := map[string]bool{}
 	forEachPackageFile(t, func(f *ast.File) {
 		for _, decl := range f.Decls {
 			fn, ok := decl.(*ast.FuncDecl)
 			if !ok {
 				continue
 			}
-			written := map[ast.Expr]bool{}
+			// What an assignment writes, and the type of a literal.
+			noRead := map[ast.Expr]bool{}
 			ast.Inspect(fn, func(n ast.Node) bool {
 				switch x := n.(type) {
 				case *ast.AssignStmt:
@@ -233,44 +271,75 @@ func TestNoReconcilerReadsAnAnnotation(t *testing.T) {
 						if ix, ok := to.(*ast.IndexExpr); ok {
 							to = ix.X
 						}
-						written[to] = true
+						noRead[to] = true
 					}
+				case *ast.CompositeLit:
+					noRead[x.Type] = true
 				case *ast.SelectorExpr:
-					if (x.Sel.Name == "Annotations" || x.Sel.Name == "GetAnnotations") && !written[x] {
-						got = append(got, functionName(fn))
+					switch x.Sel.Name {
+					case "Labels", "GetLabels", "HasLabel", "Annotations", "GetAnnotations", "HasAnnotation":
+						if !noRead[x] {
+							got[functionName(fn)] = true
+						}
 					}
 				}
 				return true
 			})
 		}
 	})
-	if want := []string{"PlatformReconciler.discoverSyncedHostSA"}; !slices.Equal(got, want) {
-		t.Errorf("annotations are read in %v, want %v alone", got, want)
+	slices.Sort(want)
+	if names := slices.Sorted(maps.Keys(got)); !slices.Equal(names, want) {
+		t.Errorf("a label or an annotation is read in %v, want %v alone", names, want)
 	}
 }
 
-// TestEveryPlatformStepRuns: the loop over the Platform's steps writes the policies
-// its whole namespace is held to, and does nothing but call each step. One that passed
-// over a step for some Platforms, by an annotation or a flag of the operator's, would
-// leave them without a policy that the record's Platform has.
+// TestNoReconcilerReadsTheEnvironment: a variable of the operator's process that changed
+// what it writes would be in no CRD and in none of the settings its reconcilers are built
+// with, so neither the record nor the list of what a policy depends on would show it.
+func TestNoReconcilerReadsTheEnvironment(t *testing.T) {
+	forEachPackageFile(t, func(f *ast.File) {
+		for _, imported := range f.Imports {
+			if path, _ := strconv.Unquote(imported.Path.Value); path == "os" || path == "syscall" {
+				t.Errorf("a file of the reconcilers imports %s, which reads the environment", path)
+			}
+		}
+	})
+}
+
+// TestEveryPlatformStepRuns: the loop over the Platform's steps writes the policies its
+// whole namespace is held to. A step left out for some Platforms, by a team's name or a
+// flag of the operator's, would leave them without a policy that the record's Platform
+// has. So the steps are listed once and the list is changed nowhere, and the loop does
+// nothing but call each. A pass that ends before the loop is not found here.
 func TestEveryPlatformStepRuns(t *testing.T) {
-	loops := 0
+	listed, loops := 0, 0
 	forEachPackageFile(t, func(f *ast.File) {
 		ast.Inspect(f, func(n ast.Node) bool {
-			loop, ok := n.(*ast.RangeStmt)
-			if !ok {
-				return true
-			}
-			if over, ok := loop.X.(*ast.Ident); !ok || over.Name != "steps" {
-				return true
-			}
-			loops++
-			if len(loop.Body.List) != 1 {
-				t.Errorf("the loop over the Platform's steps holds %d statements, want the step's call and what follows its error alone", len(loop.Body.List))
+			switch x := n.(type) {
+			case *ast.AssignStmt:
+				for _, to := range x.Lhs {
+					if ix, ok := to.(*ast.IndexExpr); ok {
+						to = ix.X
+					}
+					if name, ok := to.(*ast.Ident); ok && name.Name == "steps" {
+						listed++
+					}
+				}
+			case *ast.RangeStmt:
+				if over, ok := x.X.(*ast.Ident); !ok || over.Name != "steps" {
+					return true
+				}
+				loops++
+				if len(x.Body.List) != 1 {
+					t.Errorf("the loop over the Platform's steps holds %d statements, want the step's call and what follows its error alone", len(x.Body.List))
+				}
 			}
 			return true
 		})
 	})
+	if listed != 1 {
+		t.Errorf("the Platform's steps are written %d times, want once, as the list", listed)
+	}
 	if loops != 1 {
 		t.Errorf("found %d loops over the Platform's steps, want 1", loops)
 	}

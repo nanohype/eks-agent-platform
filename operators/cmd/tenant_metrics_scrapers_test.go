@@ -113,6 +113,9 @@ func TestTheParsedScrapersReachThePlatformReconciler(t *testing.T) {
 	if parsed == "" {
 		t.Fatal("main.go assigns tenantMetricsScrapersFrom's result to nothing this test can find")
 	}
+	if n := assignments(f, parsed); n != 1 {
+		t.Errorf("main.go assigns %s %d times, want once, as it is parsed", parsed, n)
+	}
 	assertBuiltWith(t, f, "PlatformReconciler", "TenantMetricsScrapers", parsed)
 }
 
@@ -126,8 +129,32 @@ func parseMain(t *testing.T) *ast.File {
 	return f
 }
 
+// assignments counts how often a file assigns a variable, or the field of anything that
+// has one of that name.
+func assignments(f *ast.File, name string) int {
+	n := 0
+	ast.Inspect(f, func(node ast.Node) bool {
+		if assign, ok := node.(*ast.AssignStmt); ok {
+			for _, to := range assign.Lhs {
+				switch to := to.(type) {
+				case *ast.Ident:
+					if to.Name == name {
+						n++
+					}
+				case *ast.SelectorExpr:
+					if to.Sel.Name == name {
+						n++
+					}
+				}
+			}
+		}
+		return true
+	})
+	return n
+}
+
 // assertBuiltWith holds main.go to building a reconciler once, with a field taken from
-// the variable given.
+// the variable given, and to setting that field nowhere else.
 func assertBuiltWith(t *testing.T, f *ast.File, reconciler, field, variable string) {
 	t.Helper()
 	var given []ast.Expr
@@ -152,5 +179,8 @@ func assertBuiltWith(t *testing.T, f *ast.File, reconciler, field, variable stri
 	}
 	if id, ok := given[0].(*ast.Ident); !ok || id.Name != variable {
 		t.Errorf("the %s is built with %s from %T, want %q", reconciler, field, given[0], variable)
+	}
+	if n := assignments(f, field); n != 0 {
+		t.Errorf("main.go sets %s %d more time(s) after it builds the reconcilers", field, n)
 	}
 }
