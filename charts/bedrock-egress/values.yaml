@@ -15,7 +15,7 @@ networkPolicy:
   #   - egress to the Platform's own gateway, in the same namespace
   #   - egress to the OTel collector
   #   - egress DNS
-  #   - egress to the EKS Pod Identity credential endpoint (cilium only)
+  #   - egress to the EKS Pod Identity credential endpoint
   tenantNamespaceLabel: "agents.nanohype.dev/tenant"
   # Where the OTel collector gateway runs. MUST match the operator's
   # collectorNamespace (otel.go), because the policy the operator

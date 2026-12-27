@@ -53,8 +53,9 @@ func sandboxEgressRules() []networkingv1.NetworkPolicyEgressRule {
 // outbound HTTPS (the worker's poll loop to api.anthropic.com). A plain
 // NetworkPolicy cannot match an FQDN, so the HTTPS rule is any address
 // except the cloud instance-metadata endpoint, which agent tool calls
-// must never reach. The namespace's tenant-ingress adds its own admissions,
-// since policies are additive, and so does the bridge's own policy.
+// must never reach. Policies are additive, so the namespace's tenant-egress adds
+// its destinations, the declared datastores among them, tenant-ingress its
+// sources, and the bridge's own policy KEDA.
 func (r *SandboxPoolReconciler) ensureSandboxNetworkPolicy(ctx context.Context, pool *agentsv1alpha1.SandboxPool, p *platformv1alpha1.Platform) error {
 	np := &networkingv1.NetworkPolicy{
 		ObjectMeta: metav1.ObjectMeta{Name: sandboxResourceName(pool), Namespace: PlatformNamespace(p)},
@@ -83,9 +84,9 @@ func (r *SandboxPoolReconciler) ensureSandboxNetworkPolicy(ctx context.Context, 
 // needs explicit rules: this policy admits ingress from the keda namespace
 // alone (its scaler scrapes the bridge), and egress only to kube-dns and
 // outbound HTTPS (the call to api.anthropic.com), the instance-metadata
-// endpoint excluded. The namespace's tenant-ingress adds its own admissions,
-// since policies are additive, among them same-namespace callers on the
-// gateway's port, which is the bridge's too.
+// endpoint excluded. Policies are additive, so the namespace's tenant-egress adds
+// its destinations and tenant-ingress its sources, among them same-namespace
+// callers on the gateway's port, which is the bridge's too.
 func (r *SandboxPoolReconciler) ensureMetricsBridgeNetworkPolicy(ctx context.Context, pool *agentsv1alpha1.SandboxPool, p *platformv1alpha1.Platform) error {
 	np := &networkingv1.NetworkPolicy{
 		ObjectMeta: metav1.ObjectMeta{Name: metricsBridgeName(pool), Namespace: PlatformNamespace(p)},
@@ -118,8 +119,8 @@ func (r *SandboxPoolReconciler) ensureMetricsBridgeNetworkPolicy(ctx context.Con
 // ensureAgentSandboxNetworkPolicy installs the default-deny NetworkPolicy
 // for the session pod: it admits no ingress source, and allows egress only to
 // kube-dns and outbound HTTPS, with the cloud instance-metadata endpoint
-// excluded. The namespace's tenant-ingress adds its own admissions, since
-// policies are additive.
+// excluded. Policies are additive, so the namespace's tenant-egress adds its
+// destinations and tenant-ingress its sources.
 //
 // It deliberately does not open the EKS Pod Identity credential endpoint
 // (169.254.170.23:80), which is where the session pod's AWS credentials come

@@ -19,9 +19,8 @@ import (
 )
 
 // ensureNetworkPolicy installs the tenant default-deny + selective-allow
-// egress policy. Matches the template that the bedrock-egress Helm chart
-// publishes via ConfigMap; the operator embeds the template directly so
-// reconciliation doesn't depend on a chart-installed ConfigMap.
+// egress policy. The bedrock-egress Helm chart publishes a readable copy of it in
+// a ConfigMap, without the datastore rule, and the operator does not read that.
 //
 // Each fleet's own NetworkPolicy allows its pods the same four destinations.
 // The Platform's declared datastores are opened here alone, and they reach
@@ -146,10 +145,10 @@ func (r *PlatformReconciler) ensureNetworkPolicy(ctx context.Context, p *platfor
 //
 // ensureNetworkPolicy selects every pod in the namespace but declares
 // PolicyTypes: [Egress] only, and a policy that names no Ingress type does not
-// restrict ingress at all — it is not a deny, it is an absence. AgentFleet,
-// AgentSandbox and SandboxPool pods each carry their own deny-all ingress, so
-// the gap was never the agent workloads: it was the tenant's own chart-deployed
-// application pods, which are reachable from any pod on the cluster.
+// restrict ingress at all — it is not a deny, it is an absence. This one selects
+// every pod too, the tenant's own chart-deployed application pods among them.
+// Nothing else the operator writes holds those at ingress, and without this
+// policy any pod on the cluster could reach them.
 //
 // A separate policy rather than another field on the shared one, for the reason
 // ensureGatewayEgressPolicy already states: policies are additive, and the
@@ -212,8 +211,9 @@ func (r *PlatformReconciler) ensureTenantIngressPolicy(ctx context.Context, p *p
 	return err
 }
 
-// ensureGatewayEgressPolicy grants the model gateway's Envoy the one thing no
-// other tenant pod gets: outbound TLS, which is how it reaches Bedrock.
+// ensureGatewayEgressPolicy grants the model gateway's Envoy outbound TLS, which
+// is how it reaches Bedrock, and which the tenant's application and fleet pods do
+// not get.
 //
 // The tenant egress policy selects every pod in the namespace and allows DNS,
 // the gateway, the OTel collector and the Pod Identity endpoint — nothing on
@@ -224,9 +224,10 @@ func (r *PlatformReconciler) ensureTenantIngressPolicy(ctx context.Context, p *p
 // A separate policy rather than another rule on the shared one: network
 // policies are additive, so selecting just the Envoy pods gives the gateway
 // outbound TLS and leaves application pods without it. That is what makes the
-// gateway the only route to a model — enforced by the network, not by asking
-// applications to prefer it. Widening the tenant list instead would hand every
-// pod a direct path to Bedrock.
+// gateway an application's only route to a model — enforced by the network, not
+// by asking applications to prefer it. Widening the tenant list instead would
+// hand every pod a direct path to Bedrock. Sandbox pool and session pods have
+// that path already: sandboxEgressRules opens 443 to them for agent tool calls.
 //
 // The selector is the three labels Envoy Gateway puts on its proxy pods, and any
 // pod in the namespace can carry labels. So the policy selects the gateway alone
