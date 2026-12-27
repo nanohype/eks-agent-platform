@@ -8,6 +8,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 
@@ -41,6 +42,14 @@ func impersonateRules(operators []string) []rbacv1.PolicyRule {
 	}}
 }
 
+// impersonatesUsers reports whether a rule lets its holder act as the users it
+// names. A name in any other rule puts no one on the grant.
+func impersonatesUsers(rule rbacv1.PolicyRule) bool {
+	return slices.Contains(rule.APIGroups, "") &&
+		slices.Contains(rule.Resources, "users") &&
+		slices.Contains(rule.Verbs, "impersonate")
+}
+
 // withdrawOperatorImpersonateRBAC takes everyone off a Platform's impersonate
 // grant whom spec.attribution does not name, and removes the grant when no one is
 // left on it. It adds no one: ensureOperatorImpersonateRBAC does, and writes the
@@ -64,6 +73,9 @@ func (r *PlatformReconciler) withdrawOperatorImpersonateRBAC(ctx context.Context
 	}
 	var kept []string
 	for _, rule := range cr.Rules {
+		if !impersonatesUsers(rule) {
+			continue
+		}
 		for _, operator := range rule.ResourceNames {
 			if slices.Contains(p.Spec.Attribution.Operators, operator) {
 				kept = append(kept, operator)
@@ -134,19 +146,21 @@ func (r *PlatformReconciler) ensureOperatorImpersonateRBAC(ctx context.Context, 
 }
 
 // deleteOperatorImpersonateRBAC removes the impersonate ClusterRole +
-// ClusterRoleBinding. Tolerates NotFound so non-attribution Platforms and
+// ClusterRoleBinding. The grant ends once either is gone, so a delete that fails
+// does not stop the other. Tolerates NotFound so non-attribution Platforms and
 // re-runs are safe no-ops.
 func (r *PlatformReconciler) deleteOperatorImpersonateRBAC(ctx context.Context, p *platformv1alpha1.Platform) error {
 	name := impersonateResourceName(p)
+	var errs []error
 	crb := &rbacv1.ClusterRoleBinding{ObjectMeta: metav1.ObjectMeta{Name: name}}
 	if err := r.Delete(ctx, crb); err != nil && !apierrors.IsNotFound(err) {
-		return fmt.Errorf("delete impersonate ClusterRoleBinding %s: %w", name, err)
+		errs = append(errs, fmt.Errorf("delete impersonate ClusterRoleBinding %s: %w", name, err))
 	}
 	cr := &rbacv1.ClusterRole{ObjectMeta: metav1.ObjectMeta{Name: name}}
 	if err := r.Delete(ctx, cr); err != nil && !apierrors.IsNotFound(err) {
-		return fmt.Errorf("delete impersonate ClusterRole %s: %w", name, err)
+		errs = append(errs, fmt.Errorf("delete impersonate ClusterRole %s: %w", name, err))
 	}
-	return nil
+	return errors.Join(errs...)
 }
 
 // revokeOperatorImpersonateRBAC removes a Platform's impersonate grant. It

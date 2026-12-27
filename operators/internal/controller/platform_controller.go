@@ -80,11 +80,13 @@ type PlatformReconciler struct {
 	// would admit every source.
 	TenantMetricsScrapers []MetricsScraper
 
-	// APIReader reads the Platform's sync RoleBinding past the manager's cache
-	// (ensureTenantSyncIdentity), so the operator runs no cluster-wide
-	// RoleBinding informer, and a binding it has just deleted is never read back
-	// from the cache. SetupWithManager sets it to the manager's API reader when
-	// it is unset; with none set, Client is read.
+	// APIReader reads past the manager's cache. The Platform's sync RoleBinding is
+	// read through it (ensureTenantSyncIdentity), so the operator runs no
+	// cluster-wide RoleBinding informer, and a binding it has just deleted is never
+	// read back from the cache. So is the impersonate grant (platform_rbac.go), so
+	// a person the operator has just added can be taken off again at once.
+	// SetupWithManager sets it to the manager's API reader when it is unset; with
+	// none set, Client is read.
 	APIReader client.Reader
 
 	// AWS — wired by main.go from operatorconfig + awsclients. May be nil
@@ -268,8 +270,10 @@ func (r *PlatformReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 	// Whoever spec.attribution no longer names comes off the impersonate grant
 	// before any step runs: a step that fails ends the pass, and would leave them
 	// impersonable for as long as it failed. A withdrawal that fails holds up no
-	// step in turn. Its error is returned once they have run, so the status does
-	// not report the edit as observed until the withdrawal goes through.
+	// step in turn. Each pass tries it again, and the status does not report the
+	// edit as observed until it goes through. A pass that runs every step returns
+	// the error; one that waits on the vcluster tier comes round on that tier's
+	// interval.
 	withdrawErr := r.withdrawOperatorImpersonateRBAC(ctx, platform)
 	if withdrawErr != nil {
 		logger.Error(withdrawErr, "withdrawOperatorImpersonateRBAC failed; will retry")

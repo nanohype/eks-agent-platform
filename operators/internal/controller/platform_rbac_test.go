@@ -139,9 +139,9 @@ func (emptyCache) Get(_ context.Context, key client.ObjectKey, _ client.Object, 
 }
 
 // TestWithdrawOperatorImpersonateRBAC: the grant keeps whoever is both on it and
-// declared, and no one else: not a person the edit adds, not one in a rule somebody
-// else wrote. When that is no one, the grant goes, since a rule that names no one
-// covers everyone.
+// declared, and no one else: not a person the edit adds, not one whom only a rule
+// somebody else wrote names. When that is no one, the grant goes, since a rule that
+// names no one covers everyone.
 func TestWithdrawOperatorImpersonateRBAC(t *testing.T) {
 	const alice, bob, carol = "alice@acme.com", "bob@acme.com", "carol@acme.com"
 	impersonate := func(resource string, names ...string) rbacv1.PolicyRule {
@@ -160,11 +160,19 @@ func TestWithdrawOperatorImpersonateRBAC(t *testing.T) {
 		"everyone replaced":                        {[]rbacv1.PolicyRule{impersonate("users", bob)}, []string{carol}, nil, 2},
 		"attribution removed":                      {[]rbacv1.PolicyRule{impersonate("users", alice)}, nil, nil, 2},
 		"a rule somebody else added":               {[]rbacv1.PolicyRule{impersonate("users", alice), impersonate("groups", "on-call")}, []string{alice}, []rbacv1.PolicyRule{impersonate("users", alice)}, 1},
-		"the declared person in the wrong rule":    {[]rbacv1.PolicyRule{impersonate("groups", alice)}, []string{alice}, []rbacv1.PolicyRule{impersonate("users", alice)}, 1},
+		"names that only resemble the declared":    {[]rbacv1.PolicyRule{impersonate("users", alice+".au", bob, "Carol@acme.com")}, []string{alice, bob + ".au", carol}, nil, 2},
 		"declared people in two rules":             {[]rbacv1.PolicyRule{impersonate("users", alice), impersonate("users", bob)}, []string{alice, bob}, []rbacv1.PolicyRule{impersonate("users", alice, bob)}, 1},
 		"a rule that names no one":                 {[]rbacv1.PolicyRule{impersonate("users")}, []string{alice}, nil, 2},
 		"no grant, attribution declared":           {nil, []string{alice}, nil, 0},
 		"no grant, attribution was never declared": {nil, nil, nil, 0},
+		"the declared person in other rules alone": {
+			[]rbacv1.PolicyRule{
+				impersonate("groups", alice),
+				{APIGroups: []string{""}, Resources: []string{"users"}, Verbs: []string{"get"}, ResourceNames: []string{alice}},
+				{APIGroups: []string{"apps"}, Resources: []string{"users"}, Verbs: []string{"impersonate"}, ResourceNames: []string{alice}},
+			},
+			[]string{alice}, nil, 2,
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			p := attributedPlatform("acme", "reliability", tc.declared, nil)
@@ -355,7 +363,11 @@ func TestDeleteOperatorImpersonateRBAC_ReturnsDeleteFailures(t *testing.T) {
 			&rbacv1.ClusterRoleBinding{ObjectMeta: metav1.ObjectMeta{Name: name}},
 		}
 	}
-	for _, kind := range []string{"ClusterRoleBinding", "ClusterRole"} {
+	// Either half gone ends the grant, so a failed delete of one still sends the other.
+	for kind, other := range map[string]client.Object{
+		"ClusterRoleBinding": &rbacv1.ClusterRole{},
+		"ClusterRole":        &rbacv1.ClusterRoleBinding{},
+	} {
 		t.Run(kind, func(t *testing.T) {
 			r := &PlatformReconciler{Client: rbacFailingClient(t, kind, seed()...)}
 
@@ -365,6 +377,9 @@ func TestDeleteOperatorImpersonateRBAC_ReturnsDeleteFailures(t *testing.T) {
 			}
 			if !strings.Contains(err.Error(), "delete impersonate "+kind+" ") {
 				t.Errorf("error %q does not name the %s delete that failed", err, kind)
+			}
+			if err := r.Get(context.Background(), types.NamespacedName{Name: name}, other); !apierrors.IsNotFound(err) {
+				t.Errorf("a failed %s delete left the grant's other half in place (err=%v)", kind, err)
 			}
 		})
 	}

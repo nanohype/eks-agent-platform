@@ -67,7 +67,7 @@ held it. The gates read:
 
 ```bash
 kubectl -n eks-agent-platform logs -l app.kubernetes.io/name=operator --tail=500 \
-  | grep "vcluster cleanup incomplete"
+  | grep -E "vcluster cleanup incomplete|impersonate RBAC cleanup failed"
 # What lingers on the host
 kubectl -n "$NS" get all,serviceaccount,secret,configmap -l vcluster.loft.sh/managed-by=vcluster
 # The Application: deleting, held by Argo CD's finalizer, and Argo CD's reason
@@ -146,7 +146,7 @@ kubectl -n "$NS" delete serviceaccount vc-vcluster vc-workload-vcluster
 Never remove the `Platform`'s own finalizer to unstick it. The host cleanup after the
 gates deletes the namespace, the IAM role and the Pod Identity associations, and a
 dropped finalizer leaves them behind. The operator revokes the impersonation grant, the
-ClusterRole and ClusterRoleBinding `$NS-impersonate`, before the gates; while the log
+ClusterRole and ClusterRoleBinding `$NS-impersonate`, before the gates. While the log
 shows `impersonate RBAC cleanup failed; will retry`, a dropped finalizer leaves that too.
 
 ## Postmortem

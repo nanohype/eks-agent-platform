@@ -33,9 +33,10 @@ func TestSetupWithManager_RegistersEveryReconciler(t *testing.T) {
 		t.Fatalf("new manager: %v", err)
 	}
 
+	platform := &controller.PlatformReconciler{Client: mgr.GetClient(), Scheme: scheme, Concurrency: 1}
 	eval := &controller.EvalReconciler{Client: mgr.GetClient(), Scheme: scheme, Concurrency: 1}
 	setups := map[string]func(ctrl.Manager) error{
-		"platform":     (&controller.PlatformReconciler{Client: mgr.GetClient(), Scheme: scheme, Concurrency: 1}).SetupWithManager,
+		"platform":     platform.SetupWithManager,
 		"tenant":       (&controller.TenantReconciler{Client: mgr.GetClient(), Scheme: scheme, Concurrency: 1}).SetupWithManager,
 		"agentfleet":   (&controller.AgentFleetReconciler{Client: mgr.GetClient(), Scheme: scheme, Concurrency: 1}).SetupWithManager,
 		"agentsandbox": (&controller.AgentSandboxReconciler{Client: mgr.GetClient(), Scheme: scheme, Concurrency: 1}).SetupWithManager,
@@ -55,5 +56,10 @@ func TestSetupWithManager_RegistersEveryReconciler(t *testing.T) {
 	// manager's uncached reader.
 	if eval.APIReader != mgr.GetAPIReader() {
 		t.Errorf("EvalReconciler.APIReader = %v after SetupWithManager, want the manager's API reader", eval.APIReader)
+	}
+	// So do the Platform reconciler's reads of the impersonate grant and of the
+	// sync RoleBinding, which that cache can show as they were.
+	if platform.APIReader != mgr.GetAPIReader() {
+		t.Errorf("PlatformReconciler.APIReader = %v after SetupWithManager, want the manager's API reader", platform.APIReader)
 	}
 }

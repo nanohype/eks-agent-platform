@@ -13,29 +13,41 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	iamtypes "github.com/aws/aws-sdk-go-v2/service/iam/types"
+	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/smithy-go"
+	"github.com/go-logr/logr/funcr"
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/apiutil"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+	"sigs.k8s.io/controller-runtime/pkg/log"
 
 	platformv1alpha1 "github.com/nanohype/eks-agent-platform/operators/api/platform/v1alpha1"
+	"github.com/nanohype/eks-agent-platform/operators/internal/awsclients"
 	"github.com/nanohype/eks-agent-platform/operators/internal/controller"
 	"github.com/nanohype/eks-agent-platform/operators/test/awsfake"
 )
 
-const attributedOperator = "alice@example.com"
+const (
+	attributedOperator = "alice@example.com"
+
+	isolationNamespace = "namespace"
+)
 
 // attributedScopingPlatform creates a Platform that declares attribution for
 // one operator, edited by each function given, and registers cleanup of its
@@ -230,16 +242,37 @@ func pass(ctx context.Context, r *controller.PlatformReconciler, p *platformv1al
 	return err
 }
 
+// logOf runs one Reconcile and returns what it logged.
+func logOf(ctx context.Context, r *controller.PlatformReconciler, p *platformv1alpha1.Platform) string {
+	var lines []string
+	_ = pass(log.IntoContext(ctx, funcr.New(func(_, args string) { lines = append(lines, args) }, funcr.Options{})), r, p)
+	return strings.Join(lines, "\n")
+}
+
 var (
 	// errDenied is what IAM answers a call the operator's role does not allow.
 	errDenied = &smithy.GenericAPIError{Code: "AccessDenied", Message: "not authorized to perform the call"}
-	// errRefused is what a call that refusingClient refuses returns.
-	errRefused = errors.New("the API server refused the call")
+	// errRefused is what the API server answers a call the operator's role does not
+	// allow.
+	errRefused = apierrors.NewForbidden(schema.GroupResource{}, "", errors.New("not allowed to make the call"))
 )
 
 // refusingClient is a client on the test API server that refuses the calls the
-// function given picks out, named by verb: get, update, delete or status.
-func refusingClient(t *testing.T, refuses func(verb string, obj client.Object) bool) client.Client {
+// function given picks out.
+func refusingClient(t *testing.T, refuses func(verb string, obj runtime.Object) bool) client.Client {
+	t.Helper()
+	return answeringClient(t, func(verb string, obj runtime.Object) error {
+		if refuses(verb, obj) {
+			return errRefused
+		}
+		return nil
+	})
+}
+
+// answeringClient is a client on the test API server that answers a call with the
+// error the function given returns for it, and makes the call when that is nil. The
+// verb is get, list, create, update, delete or status.
+func answeringClient(t *testing.T, answer func(verb string, obj runtime.Object) error) client.Client {
 	t.Helper()
 	live, err := client.NewWithWatch(cfg, client.Options{Scheme: scheme})
 	if err != nil {
@@ -247,35 +280,79 @@ func refusingClient(t *testing.T, refuses func(verb string, obj client.Object) b
 	}
 	return interceptor.NewClient(live, interceptor.Funcs{
 		Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
-			if refuses("get", obj) {
-				return errRefused
+			if err := answer("get", obj); err != nil {
+				return err
 			}
 			return c.Get(ctx, key, obj, opts...)
 		},
+		List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+			if err := answer("list", list); err != nil {
+				return err
+			}
+			return c.List(ctx, list, opts...)
+		},
+		Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+			if err := answer("create", obj); err != nil {
+				return err
+			}
+			return c.Create(ctx, obj, opts...)
+		},
 		Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
-			if refuses("update", obj) {
-				return errRefused
+			if err := answer("update", obj); err != nil {
+				return err
 			}
 			return c.Update(ctx, obj, opts...)
 		},
 		Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
-			if refuses("delete", obj) {
-				return errRefused
+			if err := answer("delete", obj); err != nil {
+				return err
 			}
 			return c.Delete(ctx, obj, opts...)
 		},
 		SubResourceUpdate: func(ctx context.Context, c client.Client, sub string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
-			if refuses(sub, obj) {
-				return errRefused
+			if err := answer(sub, obj); err != nil {
+				return err
 			}
 			return c.SubResource(sub).Update(ctx, obj, opts...)
 		},
 	})
 }
 
-// refuse picks out one verb on objects of type T for refusingClient.
-func refuse[T client.Object](verb string) func(string, client.Object) bool {
-	return func(got string, obj client.Object) bool {
+// attributedOn reconciles a Platform on the isolation tier given, with f as its IAM,
+// until exactly the people given are on its grant.
+func attributedOn(ctx context.Context, t *testing.T, tier string, f *awsfake.IAM, people ...string) (*controller.PlatformReconciler, *platformv1alpha1.Platform) {
+	t.Helper()
+	ensureNs(ctx, t)
+	r := newScopingReconciler(f)
+	p := attributedScopingPlatform(ctx, t, func(p *platformv1alpha1.Platform) { p.Spec.Isolation = tier })
+	declareOperators(ctx, t, p, people...)
+	if tier == isolationVCluster {
+		tierReconciler := newVClusterPlatformReconciler(newFakeVCluster())
+		r.VCluster, r.VClusterCfg = tierReconciler.VCluster, tierReconciler.VClusterCfg
+		// The first pass takes the finalizer, and the second makes the namespace that
+		// the virtual cluster then publishes its objects in.
+		if err := errors.Join(pass(ctx, r, p), pass(ctx, r, p)); err != nil {
+			t.Fatalf("install the virtual cluster: %v", err)
+		}
+		seedSyncedSA(ctx, t, p)
+		seedVClusterKubeconfig(ctx, t, p)
+	}
+	reconcileIAM(ctx, t, r, p)
+	if err := grantIs(ctx, p, people...); err != nil {
+		t.Fatalf("before the edit: %v", err)
+	}
+	return r, p
+}
+
+// suspend has the next pass find the tenant role as the kill-switch leaves it.
+func suspend(f *awsfake.IAM, p *platformv1alpha1.Platform) {
+	f.SeedRole(tenantRoleFor(p), f.RoleARN(tenantIAMPath, tenantRoleFor(p)),
+		iamtypes.Tag{Key: aws.String("platform.nanohype.dev/suspended"), Value: aws.String("true")})
+}
+
+// refuse picks out one verb on objects of type T.
+func refuse[T client.Object](verb string) func(string, runtime.Object) bool {
+	return func(got string, obj runtime.Object) bool {
 		_, ok := obj.(T)
 		return ok && got == verb
 	}
@@ -285,7 +362,8 @@ func refuse[T client.Object](verb string) func(string, client.Object) bool {
 // spec.attribution stops being impersonable on the next pass, though another step
 // fails and ends it. A Kubernetes or an AWS call can fail for a reason that has
 // nothing to do with attribution. A person the same edit adds does wait: the grant
-// takes no one on until every step before it has passed.
+// takes no one on until every step before it has passed. Both isolation tiers do the
+// same.
 func TestPlatformReconciler_AWithdrawalWaitsForNoOtherStep(t *testing.T) {
 	const (
 		bob      = "bob@example.com"
@@ -314,6 +392,9 @@ func TestPlatformReconciler_AWithdrawalWaitsForNoOtherStep(t *testing.T) {
 			f.AttachReturnsErr[mistyped] = &smithy.GenericAPIError{Code: "NoSuchEntity", Message: "Policy " + mistyped + " does not exist or is not attachable."}
 			edit(ctx, t, p, func(p *platformv1alpha1.Platform) { p.Spec.Identity.ExtraPolicyArns = []string{mistyped} })
 		}},
+		{name: "the bucket policy cannot be read", failStep: func(_ context.Context, _ *testing.T, r *controller.PlatformReconciler, _ *platformv1alpha1.Platform, _ *awsfake.IAM) {
+			r.S3, r.AWSCfg.ArtifactsBucketName = deniedS3{}, "artifacts"
+		}},
 		{name: "the session role's trust cannot be written", attributionOnly: true, failStep: func(_ context.Context, _ *testing.T, _ *controller.PlatformReconciler, _ *platformv1alpha1.Platform, f *awsfake.IAM) {
 			f.UpdateAssumeErr = errDenied
 		}},
@@ -321,37 +402,165 @@ func TestPlatformReconciler_AWithdrawalWaitsForNoOtherStep(t *testing.T) {
 			r.Client = refusingClient(t, refuse[*platformv1alpha1.Platform]("status"))
 		}},
 	} {
+		for _, tier := range []string{isolationNamespace, isolationVCluster} {
+			t.Run(tier+"/"+tc.name, func(t *testing.T) {
+				ctx := context.Background()
+				f := awsfake.NewIAM()
+				r, p := attributedOn(ctx, t, tier, f, attributedOperator, bob)
+
+				tc.failStep(ctx, t, r, p, f)
+				declareOperators(ctx, t, p, attributedOperator, carol)
+				if err := pass(ctx, r, p); err == nil {
+					t.Fatal("the pass succeeded, so it does not show what a failing one leaves")
+				}
+				want := []string{attributedOperator}
+				if tc.afterTheGrant {
+					want = append(want, carol)
+				}
+				if err := grantIs(ctx, p, want...); err != nil {
+					t.Errorf("%s was taken off spec.attribution and %s added: %v", bob, carol, err)
+				}
+
+				declareOperators(ctx, t, p)
+				if err := pass(ctx, r, p); (err == nil) != tc.attributionOnly {
+					t.Fatalf("the pass after attribution was removed returned %v, want an error: %t", err, !tc.attributionOnly)
+				}
+				if err := grantIs(ctx, p); err != nil {
+					t.Errorf("spec.attribution was removed: %v", err)
+				}
+			})
+		}
+	}
+}
+
+// deniedS3 refuses to read the bucket policy.
+type deniedS3 struct{ awsclients.S3 }
+
+func (deniedS3) GetBucketPolicy(context.Context, *s3.GetBucketPolicyInput, ...func(*s3.Options)) (*s3.GetBucketPolicyOutput, error) {
+	return nil, errDenied
+}
+
+// TestPlatformReconciler_WhicheverCallFails takes one person off spec.attribution and
+// adds another, and has the API server refuse one call of the pass that follows. It
+// does so for each call the pass makes but the first, which reads the Platform.
+// Whichever it is, the person taken off is off by the end of the pass. The person
+// added is not on when a step before the grant was refused. And a refused withdrawal
+// fails the pass.
+func TestPlatformReconciler_WhicheverCallFails(t *testing.T) {
+	const bob, carol = "bob@example.com", "carol@example.com"
+	for _, tc := range []struct {
+		name, tier string
+		suspended  bool
+	}{
+		{"namespace tier", isolationNamespace, false},
+		{"vcluster tier", isolationVCluster, false},
+		{"suspended", isolationNamespace, true},
+	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
-			ensureNs(ctx, t)
 			f := awsfake.NewIAM()
-			r := newScopingReconciler(f)
-			p := attributedScopingPlatform(ctx, t)
-			declareOperators(ctx, t, p, attributedOperator, bob)
-			reconcileIAM(ctx, t, r, p)
-			if err := grantIs(ctx, p, attributedOperator, bob); err != nil {
-				t.Fatalf("before the edit: %v", err)
+			r, p := attributedOn(ctx, t, tc.tier, f, attributedOperator, bob)
+			if tc.suspended {
+				suspend(f, p)
+			}
+			// refusing makes the edit, refuses the call at that place in the pass, and
+			// returns every call the pass made.
+			refusing := func(place int) ([]string, error) {
+				t.Helper()
+				r.Client = k8sClient
+				declareOperators(ctx, t, p, attributedOperator, bob)
+				reconcileIAM(ctx, t, r, p)
+				declareOperators(ctx, t, p, attributedOperator, carol)
+				var calls []string
+				r.Client = refusingClient(t, func(verb string, obj runtime.Object) bool {
+					gvk, err := apiutil.GVKForObject(obj, scheme)
+					if err != nil {
+						t.Fatalf("name the kind of %T: %v", obj, err)
+					}
+					calls = append(calls, verb+" "+gvk.Kind)
+					return len(calls) == place+1
+				})
+				err := pass(ctx, r, p)
+				return calls, err
 			}
 
-			tc.failStep(ctx, t, r, p, f)
-			declareOperators(ctx, t, p, attributedOperator, carol)
-			if err := pass(ctx, r, p); err == nil {
-				t.Fatal("the pass succeeded, so it does not show what a failing one leaves")
+			calls, err := refusing(-1)
+			if err := errors.Join(err, grantIs(ctx, p, attributedOperator, carol)); err != nil {
+				t.Fatalf("with no call refused: %v", err)
 			}
-			want := []string{attributedOperator}
-			if tc.afterTheGrant {
-				want = append(want, carol)
+			// A pass reads the role twice: to withdraw, and then to grant.
+			withdraws, grants := slices.Index(calls, "get ClusterRole"), 0
+			for i, call := range calls {
+				if call == "get ClusterRole" {
+					grants = i
+				}
 			}
-			if err := grantIs(ctx, p, want...); err != nil {
-				t.Errorf("%s was taken off spec.attribution and %s added: %v", bob, carol, err)
+			if calls[0] != "get Platform" || calls[withdraws+1] != "update ClusterRole" || grants < withdraws+2 {
+				t.Fatalf("a pass made the calls %q, want the Platform read, the withdrawal, the steps and the grant", calls)
 			}
 
-			declareOperators(ctx, t, p)
-			if err := pass(ctx, r, p); (err == nil) != tc.attributionOnly {
-				t.Fatalf("the pass after attribution was removed returned %v, want an error: %t", err, !tc.attributionOnly)
+			for place, call := range calls {
+				if place == 0 {
+					continue
+				}
+				made, err := refusing(place)
+				if len(made) <= place || made[place] != call {
+					t.Fatalf("call %d of a pass is %q, and with it refused the pass made %q", place, call, made)
+				}
+				if (place == withdraws || place == withdraws+1) && !errors.Is(err, errRefused) {
+					t.Errorf("the withdrawal's %q was refused and the pass returned %v", call, err)
+				}
+				var role rbacv1.ClusterRole
+				if err := k8sClient.Get(ctx, types.NamespacedName{Name: impersonateName(p)}, &role); err != nil {
+					t.Fatalf("read the grant: %v", err)
+				}
+				people := role.Rules[0].ResourceNames
+				if slices.Contains(people, bob) {
+					t.Errorf("call %d, %q, was refused and %s is still on the grant", place, call, bob)
+				}
+				if place > withdraws+1 && place < grants && slices.Contains(people, carol) {
+					t.Errorf("call %d, %q, was refused before the grant and %s is on it", place, call, carol)
+				}
+			}
+		})
+	}
+}
+
+// TestPlatformReconciler_AFailingStepLetsNoOneOn: while a step fails the grant takes
+// on no one, on a Platform that has none yet or when an edit replaces everyone on it.
+// Nor does it keep whom an earlier Platform of the same name left there.
+func TestPlatformReconciler_AFailingStepLetsNoOneOn(t *testing.T) {
+	const bob = "bob@example.com"
+	for _, tc := range []struct {
+		name string
+		held []string
+		next func(context.Context, *testing.T, *platformv1alpha1.Platform)
+	}{
+		{"attribution declared", nil, func(ctx context.Context, t *testing.T, p *platformv1alpha1.Platform) {
+			declareOperators(ctx, t, p, attributedOperator)
+		}},
+		{"everyone replaced", []string{bob}, func(ctx context.Context, t *testing.T, p *platformv1alpha1.Platform) {
+			declareOperators(ctx, t, p, attributedOperator)
+		}},
+		{"an earlier Platform's grant", []string{bob}, func(ctx context.Context, t *testing.T, p *platformv1alpha1.Platform) {
+			// Deleted without its finalizer, a Platform gets no teardown.
+			edit(ctx, t, p, func(p *platformv1alpha1.Platform) { p.Finalizers = nil })
+			deletePlatform(ctx, t, p)
+			attributedScopingPlatform(ctx, t)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			r, p := attributedOn(ctx, t, isolationNamespace, awsfake.NewIAM(), tc.held...)
+			tc.next(ctx, t, p)
+			r.Client = refusingClient(t, refuse[*corev1.ResourceQuota]("get"))
+			// The first pass of a new Platform takes the finalizer.
+			_ = pass(ctx, r, p)
+			if err := pass(ctx, r, p); !errors.Is(err, errRefused) {
+				t.Fatalf("the pass returned %v, want the refused quota", err)
 			}
 			if err := grantIs(ctx, p); err != nil {
-				t.Errorf("spec.attribution was removed: %v", err)
+				t.Error(err)
 			}
 		})
 	}
@@ -398,6 +607,76 @@ func TestPlatformReconciler_TheGrantFollowsTheVClusterTier(t *testing.T) {
 	}
 }
 
+// TestPlatformReconciler_AWithdrawalRefusedWhileTheVClusterTierWaits: on the vcluster
+// tier a pass can end before the tenant role is reconciled: while the virtual cluster is
+// down, without Argo CD, or on an operator that cannot reach it. Whom the edit takes off
+// comes off on such a pass too, and whom it adds waits. If the API server refuses
+// the withdrawal there, the log says so, the status does not report the edit as
+// observed, and the next pass tries again.
+func TestPlatformReconciler_AWithdrawalRefusedWhileTheVClusterTierWaits(t *testing.T) {
+	const bob, carol = "bob@example.com", "carol@example.com"
+	for _, tc := range []struct {
+		name string
+		wait func(context.Context, *testing.T, *controller.PlatformReconciler, *platformv1alpha1.Platform)
+		// answer is what the API server answers a call while the tier waits.
+		answer func(obj runtime.Object) error
+	}{
+		{name: "the virtual cluster is down", wait: func(ctx context.Context, t *testing.T, _ *controller.PlatformReconciler, p *platformv1alpha1.Platform) {
+			if err := k8sClient.Delete(ctx, &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "vc-vcluster", Namespace: controller.PlatformNamespace(p)}}); err != nil {
+				t.Fatalf("delete the virtual cluster's kubeconfig: %v", err)
+			}
+		}},
+		{name: "Argo CD is not installed", answer: func(obj runtime.Object) error {
+			if gvk := obj.GetObjectKind().GroupVersionKind(); gvk.Group == "argoproj.io" {
+				return &meta.NoKindMatchError{GroupKind: gvk.GroupKind(), SearchedVersions: []string{gvk.Version}}
+			}
+			return nil
+		}},
+		{name: "the operator has no vcluster client", wait: func(_ context.Context, _ *testing.T, r *controller.PlatformReconciler, _ *platformv1alpha1.Platform) {
+			r.VCluster = nil
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			r, p := attributedOn(ctx, t, isolationVCluster, awsfake.NewIAM(), attributedOperator, bob)
+			if tc.wait != nil {
+				tc.wait(ctx, t, r, p)
+			}
+			waiting := func(refuses func(string, runtime.Object) bool) client.Client {
+				return answeringClient(t, func(verb string, obj runtime.Object) error {
+					if refuses(verb, obj) {
+						return errRefused
+					}
+					if tc.answer != nil {
+						return tc.answer(obj)
+					}
+					return nil
+				})
+			}
+			declareOperators(ctx, t, p, attributedOperator, carol)
+
+			r.Client = waiting(refuse[*rbacv1.ClusterRole]("update"))
+			logged := logOf(ctx, r, p)
+			got := getPlatform(ctx, t, p.Namespace, p.Name)
+			if got.Status.Phase == "Ready" {
+				t.Fatal("the Platform is Ready, so the pass does not show what one that waits leaves")
+			}
+			if got.Status.ObservedGeneration == got.Generation {
+				t.Errorf("the status reports the edit as observed while %s is on the grant", bob)
+			}
+			if !strings.Contains(logged, errRefused.Error()) {
+				t.Errorf("the log does not say that the withdrawal was refused: %q", logged)
+			}
+
+			r.Client = waiting(func(string, runtime.Object) bool { return false })
+			_ = pass(ctx, r, p)
+			if err := grantIs(ctx, p, attributedOperator); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+}
+
 // TestPlatformReconciler_ARefusedWithdrawalHoldsNothingElse: a withdrawal the API
 // server refuses fails the pass, so the controller retries it, and the status does
 // not report the edit as observed. The rest of the pass still runs: the network
@@ -407,7 +686,7 @@ func TestPlatformReconciler_ARefusedWithdrawalHoldsNothingElse(t *testing.T) {
 	const bob = "bob@example.com"
 	for _, tc := range []struct {
 		name     string
-		refuses  func(string, client.Object) bool
+		refuses  func(string, runtime.Object) bool
 		declared []string
 	}{
 		{"one person taken off", refuse[*rbacv1.ClusterRole]("update"), []string{attributedOperator}},
@@ -672,13 +951,31 @@ func TestPlatformReconciler_DeletionRevokesTheAttributionGrantFirst(t *testing.T
 		revokedWhileHeld(ctx, t, r, p)
 	})
 
+	t.Run("while the kill-switch holds the Platform", func(t *testing.T) {
+		f := awsfake.NewIAM()
+		r, p := attributedOn(ctx, t, isolationNamespace, f, attributedOperator)
+		suspend(f, p)
+		reconcileIAM(ctx, t, r, p)
+		if got := getPlatform(ctx, t, p.Namespace, p.Name).Status.Phase; got != "Suspended" {
+			t.Fatalf("phase %s, want Suspended", got)
+		}
+		f.DeleteReturnsErr = errDenied
+		revokedWhileHeld(ctx, t, r, p)
+	})
+
+	t.Run("while no session role is recorded", func(t *testing.T) {
+		p := attributedScopingPlatform(ctx, t)
+		reconcileOnce(ctx, t, p)
+		if got := getPlatform(ctx, t, p.Namespace, p.Name).Status.SessionRoleArn; got != "" {
+			t.Fatalf("status.sessionRoleArn = %q with no IAM client, want empty", got)
+		}
+		r := newPlatformReconciler()
+		r.Client = refusingClient(t, refuse[*corev1.Namespace]("delete"))
+		revokedWhileHeld(ctx, t, r, p)
+	})
+
 	t.Run("while the vcluster drains", func(t *testing.T) {
-		r := newVClusterPlatformReconciler(newFakeVCluster())
-		p := attributedScopingPlatform(ctx, t, func(p *platformv1alpha1.Platform) { p.Spec.Isolation = isolationVCluster })
-		reconcileVCluster(ctx, t, r, p)
-		seedSyncedSA(ctx, t, p)
-		seedVClusterKubeconfig(ctx, t, p)
-		reconcileVCluster(ctx, t, r, p)
+		r, p := attributedOn(ctx, t, isolationVCluster, awsfake.NewIAM(), attributedOperator)
 		revokedWhileHeld(ctx, t, r, p)
 	})
 
@@ -777,16 +1074,76 @@ func TestPlatformReconciler_ARefusedRevocationHoldsTheFinalizerAlone(t *testing.
 	})
 
 	t.Run("vcluster tier", func(t *testing.T) {
-		r := newVClusterPlatformReconciler(newFakeVCluster())
-		p := attributedScopingPlatform(ctx, t, func(p *platformv1alpha1.Platform) { p.Spec.Isolation = isolationVCluster })
-		reconcileVCluster(ctx, t, r, p)
+		r, p := attributedOn(ctx, t, isolationVCluster, awsfake.NewIAM(), attributedOperator)
 		deletePlatform(ctx, t, p)
 		r.Client = refusing
-		_ = pass(ctx, r, p)
+		// While the virtual cluster drains a pass returns no error, and the log is the
+		// one place that names the refusal. The vcluster runbook searches for this line.
+		if logged := logOf(ctx, r, p); !strings.Contains(logged, "impersonate RBAC cleanup failed") || !strings.Contains(logged, errRefused.Error()) {
+			t.Errorf("the log does not say that the revocation was refused: %s", logged)
+		}
 		app := &unstructured.Unstructured{}
 		app.SetGroupVersionKind(schema.GroupVersionKind{Group: "argoproj.io", Version: "v1alpha1", Kind: "Application"})
 		app.SetNamespace("argocd")
 		app.SetName(p.Name + "-vcluster")
 		leaving(t, app)
+
+		// Argo CD uninstalls the release, and what its syncer made on the host goes.
+		app.SetFinalizers(nil)
+		tenantNS := controller.PlatformNamespace(p)
+		synced := &corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: controller.SyncedHostSAName(tenantNS), Namespace: tenantNS}}
+		if err := errors.Join(k8sClient.Update(ctx, app), k8sClient.Delete(ctx, synced)); err != nil {
+			t.Fatalf("drain the virtual cluster: %v", err)
+		}
+		if err := pass(ctx, r, p); !errors.Is(err, errRefused) {
+			t.Errorf("the pass after the virtual cluster drained returned %v, want the refusal", err)
+		}
+		if got := getPlatform(ctx, t, p.Namespace, p.Name); len(got.Finalizers) == 0 {
+			t.Error("the finalizer went while the grant is held")
+		}
+		r.Client = k8sClient
+		if err := errors.Join(pass(ctx, r, p), grantIs(ctx, p)); err != nil {
+			t.Errorf("after the API server allows the delete: %v", err)
+		}
 	})
+}
+
+// TestPlatformReconciler_TheGrantUnderTheOperatorsRights: the role the operator ships
+// with is enough to grant, narrow and revoke. The API server lets no one grant
+// or bind what they do not hold themselves, and the rest of these tests run as an
+// admin it does not hold to that.
+func TestPlatformReconciler_TheGrantUnderTheOperatorsRights(t *testing.T) {
+	const bob, carol = "bob@example.com", "carol@example.com"
+	ctx := context.Background()
+	ensureNs(ctx, t)
+	for _, role := range tenantSyncRoles(t) {
+		if err := k8sClient.Create(ctx, role.DeepCopy()); err != nil && !apierrors.IsAlreadyExists(err) {
+			t.Fatalf("install ClusterRole %s: %v", role.Name, err)
+		}
+	}
+	r := newScopingReconciler(awsfake.NewIAM())
+	r.Client = actingAs(t, boundServiceAccount(ctx, t, uniqueName(t, "operator"), generatedOperatorRules(t)))
+	p := attributedScopingPlatform(ctx, t)
+	// The API server's authorizer can trail a role or a binding just written, the
+	// operator's own among them, so a refused pass is tried again for a while.
+	settle := func(people ...string) {
+		t.Helper()
+		var err error
+		for range 100 {
+			// The first pass of a new Platform takes the finalizer.
+			if err = errors.Join(pass(ctx, r, p), pass(ctx, r, p)); err == nil {
+				break
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+		if err := errors.Join(err, grantIs(ctx, p, people...)); err != nil {
+			t.Error(err)
+		}
+	}
+	for _, people := range [][]string{{attributedOperator, bob}, {attributedOperator}, {carol}, nil, {attributedOperator}} {
+		declareOperators(ctx, t, p, people...)
+		settle(people...)
+	}
+	deletePlatform(ctx, t, p)
+	settle()
 }
