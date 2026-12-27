@@ -1,0 +1,112 @@
+# Every network policy the operator writes on either engine, for the Platform, fleet,
+# sandbox pool and session that network_policy_record_test.go reconciles.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: tenant-ingress
+  namespace: tenants-acme
+  labels:
+    agents.nanohype.dev/persona: generic
+    agents.nanohype.dev/platform: acme
+    agents.nanohype.dev/tenant: team
+    app.kubernetes.io/component: tenant
+    app.kubernetes.io/managed-by: eks-agent-platform
+    app.kubernetes.io/part-of: eks-agent-platform
+    platform.nanohype.dev/team: team
+spec:
+  # Every pod in the tenant namespace.
+  podSelector: {}
+  policyTypes: [Ingress]
+  ingress:
+    # This namespace's own pods, on the model gateway's port.
+    - from: [{podSelector: {}}]
+      ports: [{port: 8080, protocol: TCP}]
+    # The scraper that lists no ports, on every port.
+    - from: [{namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: monitoring}}}]
+    # The scraper that lists ports, on those alone.
+    - from:
+        - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: otel-agent}}
+          podSelector: {matchLabels: {app.kubernetes.io/name: otel-agent}}
+      ports: [{port: 19001, protocol: TCP}, {port: metrics, protocol: TCP}]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: sandbox-batch
+  namespace: tenants-acme
+  labels:
+    agents.nanohype.dev/platform: acme
+    agents.nanohype.dev/sandboxpool: batch
+    app.kubernetes.io/component: sandbox-worker
+    app.kubernetes.io/managed-by: eks-agent-platform
+spec:
+  # The pool's workers, and its metrics bridge, which carries the pool's label too.
+  podSelector: {matchLabels: {agents.nanohype.dev/sandboxpool: batch}}
+  # Ingress with no rule: this policy admits no source.
+  policyTypes: [Egress, Ingress]
+  egress:
+    # The host's DNS.
+    - to:
+        - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: kube-system}}
+          podSelector: {matchLabels: {k8s-app: kube-dns}}
+      ports: [{port: 53, protocol: UDP}, {port: 53, protocol: TCP}]
+    # HTTPS to any address but the instance-metadata endpoint, whose credentials are the
+    # node's.
+    - to: [{ipBlock: {cidr: 0.0.0.0/0, except: [169.254.169.254/32]}}]
+      ports: [{port: 443, protocol: TCP}]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: sandbox-batch-metrics
+  namespace: tenants-acme
+  labels:
+    agents.nanohype.dev/metrics-bridge: batch
+    agents.nanohype.dev/platform: acme
+    agents.nanohype.dev/sandboxpool: batch
+    app.kubernetes.io/component: sandbox-metrics-bridge
+    app.kubernetes.io/managed-by: eks-agent-platform
+spec:
+  # The pool's metrics bridge.
+  podSelector: {matchLabels: {agents.nanohype.dev/metrics-bridge: batch}}
+  policyTypes: [Egress, Ingress]
+  ingress:
+    # KEDA, which scales the pool on the bridge's queue depth.
+    - from: [{namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: keda}}}]
+      ports: [{port: 8080, protocol: TCP}]
+  egress:
+    # The host's DNS.
+    - to:
+        - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: kube-system}}
+          podSelector: {matchLabels: {k8s-app: kube-dns}}
+      ports: [{port: 53, protocol: UDP}, {port: 53, protocol: TCP}]
+    # HTTPS to any address but the instance-metadata endpoint, whose credentials are the
+    # node's.
+    - to: [{ipBlock: {cidr: 0.0.0.0/0, except: [169.254.169.254/32]}}]
+      ports: [{port: 443, protocol: TCP}]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: session-session
+  namespace: tenants-acme
+  labels:
+    agents.nanohype.dev/agentsandbox: session
+    agents.nanohype.dev/platform: acme
+    app.kubernetes.io/component: agent-sandbox
+    app.kubernetes.io/managed-by: eks-agent-platform
+spec:
+  # The session's pod.
+  podSelector: {matchLabels: {agents.nanohype.dev/agentsandbox: session}}
+  # Ingress with no rule: this policy admits no source.
+  policyTypes: [Egress, Ingress]
+  egress:
+    # The host's DNS.
+    - to:
+        - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: kube-system}}
+          podSelector: {matchLabels: {k8s-app: kube-dns}}
+      ports: [{port: 53, protocol: UDP}, {port: 53, protocol: TCP}]
+    # HTTPS to any address but the instance-metadata endpoint, whose credentials are the
+    # node's.
+    - to: [{ipBlock: {cidr: 0.0.0.0/0, except: [169.254.169.254/32]}}]
+      ports: [{port: 443, protocol: TCP}]

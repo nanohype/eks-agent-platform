@@ -154,11 +154,14 @@ func TestAWSServiceFQDNs_SecretsManagerFollowsTheGrant(t *testing.T) {
 		p.Spec.Identity.DirectSecretReads = []string{"vendor/key", "oncall/hmac"}
 		return p
 	}
+	oneRead := platformWith()
+	oneRead.Spec.Identity.DirectSecretReads = []string{"vendor/key"}
 	for _, tc := range []struct {
 		name string
 		p    *platformv1alpha1.Platform
 		want []string
 	}{
+		{"one declared read", oneRead, []string{host}},
 		{"declared reads", reads(platformWith()), []string{host}},
 		{"relational, for its master secret", platformWith(platformv1alpha1.DatastoreRelational), []string{host}},
 		{"both", reads(platformWith(platformv1alpha1.DatastoreRelational)), []string{host}},
@@ -199,6 +202,20 @@ func TestAWSServiceFQDNs_CapabilitiesFollowTheGrant(t *testing.T) {
 				t.Fatalf("an unknown region must yield no rule, got %v", got)
 			}
 		})
+	}
+}
+
+// One name is enough to open the rule, so a Platform that declares a single need
+// is not left with none.
+func TestTenantEgressCiliumRules_OneHostOpensTheRule(t *testing.T) {
+	const host = "sqs.us-west-2.amazonaws.com"
+	rules := tenantEgressCiliumRules(nil, []string{host})
+	if want := len(tenantEgressCiliumRules(nil, nil)) + 1; len(rules) != want {
+		t.Fatalf("one name gives %d rules, want %d", len(rules), want)
+	}
+	last := rules[len(rules)-1].(map[string]interface{})
+	if got, want := last["toFQDNs"], []interface{}{map[string]interface{}{"matchName": host}}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("toFQDNs = %v, want %v", got, want)
 	}
 }
 
