@@ -92,6 +92,8 @@ the namespace tier, also may not reach into another pod: no exec, attach, port-f
 or ephemeral containers, and no Pod update or patch, which could replace a pod's
 image. The vcluster Application's role holds exec as the vcluster chart's host
 Role does, and its exact grants are scripts/check-vcluster-chart.py's to hold.
+The chart may bind neither role. The operator binds each in one tenant namespace
+at a time, and a binding the chart ships would grant it outside them.
 
 Exits non-zero and names every uncovered permission.
 """
@@ -272,8 +274,8 @@ def render_docs(overrides):
     return [doc for doc in yaml.safe_load_all(out.stdout) if doc]
 
 
-def render(overrides):
-    """helm template the operator chart and return the manager ClusterRole's rules.
+def manager_rules(docs, label):
+    """The manager ClusterRole's rules in one render of the operator chart.
 
     Every match is collected and exactly one is required. Returning the first hit
     reads one role and says nothing about the others: a second ClusterRole the
@@ -281,16 +283,15 @@ def render(overrides):
     sorts ahead of the real role is read in its place, which reports the real
     role's whole permission set as missing.
     """
-    where = " ".join(f"--set {path}={str(value).lower()}" for path, value in overrides) or "the chart defaults"
     matches = [
-        doc for doc in render_docs(overrides)
+        doc for doc in docs
         if doc.get("kind") == "ClusterRole" and "manager" in str(doc["metadata"]["name"])
     ]
     if len(matches) != 1:
         named = ", ".join(sorted(str(doc["metadata"]["name"]) for doc in matches)) or "none"
         sys.exit(
             f"{len(matches)} ClusterRoles in this render are named as the manager role, and this "
-            f"compares one: {named}. Rendered with {where}."
+            f"compares one: {named}. Rendered with {label}."
         )
     return matches[0].get("rules", [])
 
@@ -358,7 +359,8 @@ def left_out(group, resource, verb, denied, tenant):
 
 
 def tenant_sync_violations(docs):
-    """Each grant a sync role the operator binds holds that tenant-sync-rbac.yaml leaves out."""
+    """Each grant a sync role the operator binds holds that tenant-sync-rbac.yaml leaves out,
+    and each binding of one that the chart ships."""
     roles = {doc["metadata"]["name"]: doc for doc in docs if doc.get("kind") == "ClusterRole"}
     denied = denied_groups()
     found = []
@@ -373,6 +375,9 @@ def tenant_sync_violations(docs):
             why = left_out(group, resource, verb, denied, tenant)
             if why:
                 found.append(f"{role}, {name}: {group or '(core)'} {resource} {verb}{named(rname)}: {why}")
+        found += [f"{role}, {name}: {doc['kind']} {doc['metadata']['name']} binds it: only the operator does, "
+                  "in one tenant namespace at a time"
+                  for doc in docs if (doc.get("roleRef") or {}).get("name") == name]
     return found
 
 
@@ -390,7 +395,8 @@ def main():
             sys.exit(f"missing: {p}")
 
     generated = grants(yaml.safe_load(GENERATED.read_text()).get("rules"))
-    rendered = {label: grants(render(overrides)) for label, overrides in render_matrix()}
+    renders = {label: render_docs(overrides) for label, overrides in render_matrix()}
+    rendered = {label: grants(manager_rules(docs, label)) for label, docs in renders.items()}
     any_render = set.union(*rendered.values())
 
     missing = sorted(g for g in generated if not all(covered(g, carried) for carried in rendered.values()))
@@ -438,14 +444,15 @@ def main():
         print("  record of a grant nothing carries.")
         return 1
 
-    left = tenant_sync_violations(render_docs([]))
+    left = sorted({line for docs in renders.values() for line in tenant_sync_violations(docs)})
     if left:
-        print(f"✗ the tenant sync roles hold {len(left)} grant(s) that templates/tenant-sync-rbac.yaml")
-        print("  leaves out:\n")
+        print(f"✗ the tenant sync roles carry {len(left)} grant(s) or binding(s) that")
+        print("  templates/tenant-sync-rbac.yaml leaves out:\n")
         for line in left:
             print(f"    {line}")
         print("\n  Each Platform's Argo CD syncs run as these once impersonation is on, and every Role")
-        print("  a tenant ships is held within them. Remove the grant, or the label that selects it.")
+        print("  a tenant ships is held within them. Remove the grant, the label that selects it, or the")
+        print("  binding.")
         return 1
 
     print(f"✓ chart covers all {len(generated)} generated permissions in every one of "
