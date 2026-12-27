@@ -431,7 +431,7 @@ func openPolicies(t *testing.T, c *policyCluster) {
 // it.
 func (c *policyCluster) policies(t *testing.T) []*unstructured.UnstructuredList {
 	t.Helper()
-	var out []*unstructured.UnstructuredList
+	out := make([]*unstructured.UnstructuredList, 0, len(c.kinds))
 	for gvk := range c.kinds {
 		list := &unstructured.UnstructuredList{}
 		list.SetGroupVersionKind(gvk.GroupVersion().WithKind(gvk.Kind + "List"))

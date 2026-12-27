@@ -35,27 +35,43 @@ import (
 // session IAM role reconcilers, the artifacts bucket-policy reconciler, the
 // policy generators — model scoping, datastore access, capability grants,
 // tenant secrets, the tenant key policy, and the eval identity's per-Platform
-// eval-reports policy — the impersonation RBAC renderer, and the Argo CD sync
-// identities' renderers. These mint the IAM roles, the per-tenant S3
-// bucket-policy statements, the per-model, per-datastore, per-capability and
-// per-secret IAM policies, the tenant-key-access policy naming the tenant's one
-// key ARN, the per-Platform eval-reports policy, the ClusterRole that lets
-// tenant-runtime impersonate a Platform's named operators, the bindings that
-// hold a tenant's Argo CD syncs to what its Applications may write, the
-// project that keeps the vcluster's install grants from them, and the check that
-// no Argo CD project the operator writes or deletes is another's. Together
-// they are the tenant isolation boundary; a single uncovered branch there is an
-// unproven security control.
+// eval-reports policy — the impersonation RBAC renderer, the Argo CD sync
+// identities' renderers, and the network policy renderers. These mint the IAM
+// roles, the per-tenant S3 bucket-policy statements, the per-model,
+// per-datastore, per-capability and per-secret IAM policies, the
+// tenant-key-access policy naming the tenant's one key ARN, the per-Platform
+// eval-reports policy, the ClusterRole that lets tenant-runtime impersonate a
+// Platform's named operators, the bindings that hold a tenant's Argo CD syncs
+// to what its Applications may write, the project that keeps the vcluster's
+// install grants from them, and the check that no Argo CD project the operator
+// writes or deletes is another's. The network policy renderers write every
+// network policy the operator applies, for either engine:
+//
+//   - each Platform namespace's tenant egress, gateway egress, and tenant
+//     ingress with the metrics scrapers it admits;
+//   - each fleet's, sandbox pool worker's, metrics bridge's and session pod's;
+//   - the vcluster control plane's egress and its API access.
+//
+// Together they are the tenant isolation boundary; a single uncovered branch
+// there is an unproven security control.
 //
 // The membership test is what the file GENERATES, not where it sits. Model
 // scoping renders the explicit-Deny document that bounds which Bedrock models a
 // tenant may invoke, which makes it the model-authorization boundary on an
 // agent platform and the entry whose absence costs the most — the deny document
 // is what stands between a declared model list and the baseline's wildcard
-// Allow. A file that renders an authorization document — an IAM, KMS or S3
-// policy, or Kubernetes RBAC — belongs here; one that only reads them does not.
+// Allow. A file that renders an authorization document belongs here: an IAM,
+// KMS or S3 policy, Kubernetes RBAC, or a network policy, which authorizes
+// traffic, as a NetworkPolicy or a CiliumNetworkPolicy. One that only reads
+// them, or deletes one by name, does not. Each network policy renderer sits in
+// a file of its own beside the reconciler that calls it, so an entry holds the
+// renderers without the reconcilers around them, and metrics_scrapers.go also
+// the scraper list's parser, at the same floor.
 // TestAuthorizationRenderersCarryTheFileFloor parses internal/ and fails when a
-// file it detects rendering one has no entry at 100.
+// file it detects rendering one has no entry at 100. The gate measures Go under
+// internal/, so TestAuthorizationIsRenderedUnderInternal fails on a renderer in
+// the module's other packages, and TestNoAuthorizationDocumentIsKeptOutsideGo on
+// a document in a file the operator could embed.
 //
 // One file is here for what it enforces rather than what it authorizes: the
 // model gateway reconciler. It sets the Bedrock guardrail where each guarded
@@ -95,6 +111,12 @@ var floors = config{
 		"internal/controller/platform_sync_identity.go":         100,
 		"internal/controller/vcluster_sync_project.go":          100,
 		"internal/controller/argocd_project.go":                 100,
+		"internal/controller/platform_network_policy.go":        100,
+		"internal/controller/metrics_scrapers.go":               100,
+		"internal/controller/cilium_egress.go":                  100,
+		"internal/controller/agentfleet_network_policy.go":      100,
+		"internal/controller/sandbox_network_policy.go":         100,
+		"internal/controller/vcluster_network_policy.go":        100,
 		"internal/controller/modelgateway_reconcile.go":         100,
 	},
 }
