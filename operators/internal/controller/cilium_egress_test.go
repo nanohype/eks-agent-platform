@@ -9,6 +9,7 @@ package controller
 import (
 	"context"
 	"maps"
+	"reflect"
 	"sort"
 	"strconv"
 	"testing"
@@ -127,14 +128,69 @@ func TestEnsureFleetCiliumEgress_DeniesIngressAndSelectsFleet(t *testing.T) {
 	}
 	cnp := getCNP(t, cl, PlatformNamespace(p), "fleet-researchers")
 
-	// The fleet policy denies all ingress (an empty ingress rule set present).
-	if _, found, _ := unstructured.NestedSlice(cnp.Object, "spec", "ingress"); !found {
-		t.Error("fleet CNP must set an (empty) ingress rule set so cilium default-denies ingress")
+	// It selects only the fleet's pods, not the whole namespace. Its ingress is one
+	// rule, with no source in it, so it denies all ingress. With no rule at all, an
+	// empty list among them, Cilium leaves the pods' ingress open.
+	want := map[string]interface{}{
+		"endpointSelector": map[string]interface{}{"matchLabels": map[string]interface{}{LabelFleet: "researchers"}},
+		"egress":           tenantEgressCiliumRules(nil, nil),
+		"ingress":          []interface{}{map[string]interface{}{}},
 	}
-	// And it selects only the fleet's pods, not the whole namespace.
-	sel, found, _ := unstructured.NestedStringMap(cnp.Object, "spec", "endpointSelector", "matchLabels")
-	if !found || sel[LabelFleet] != "researchers" {
-		t.Errorf("fleet CNP endpointSelector must select %s=researchers: got %v", LabelFleet, sel)
+	if !reflect.DeepEqual(cnp.Object["spec"], want) {
+		t.Errorf("fleet CNP spec = %v, want %v", cnp.Object["spec"], want)
+	}
+}
+
+// TestCiliumPoliciesHoldNoOtherRules: Cilium enforces the policies in an object's
+// `specs` beside the one in its `spec`. So a list somebody adds to one of the
+// operator's goes when the operator next writes it, and so does whatever they put in
+// its `spec`.
+func TestCiliumPoliciesHoldNoOtherRules(t *testing.T) {
+	ctx := context.Background()
+	p := attributedPlatform("acme", "reliability", nil, nil)
+	cl := ciliumTestClient(t)
+	pr := &PlatformReconciler{Client: cl, NetworkEngine: NetworkEngineCilium}
+	fr := &AgentFleetReconciler{Client: cl, NetworkEngine: NetworkEngineCilium}
+	fleet := &agentsv1alpha1.AgentFleet{ObjectMeta: metav1.ObjectMeta{Name: "researchers", Namespace: PlatformNamespace(p)}}
+	anywhere := []interface{}{map[string]interface{}{"toEntities": []interface{}{"all"}}}
+	edits := map[string]func(cnp map[string]interface{}){
+		"specs": func(cnp map[string]interface{}) {
+			cnp["specs"] = []interface{}{map[string]interface{}{"endpointSelector": map[string]interface{}{}, "egress": anywhere}}
+		},
+		"spec": func(cnp map[string]interface{}) {
+			spec := cnp["spec"].(map[string]interface{})
+			spec["egress"], spec["ingress"] = anywhere, []interface{}{}
+			spec["enableDefaultDeny"] = map[string]interface{}{"egress": false, "ingress": false}
+		},
+	}
+	for name, write := range map[string]func() error{
+		"tenant-egress":          func() error { return pr.ensureTenantCiliumEgress(ctx, p) },
+		"gateway-egress":         func() error { return pr.ensureGatewayCiliumEgress(ctx, p) },
+		"vcluster-control-plane": func() error { return pr.ensureVClusterControlPlaneEgress(ctx, p) },
+		"vcluster-api-access":    func() error { return pr.ensureVClusterAPIAccess(ctx, p) },
+		"fleet-researchers":      func() error { return fr.ensureFleetCiliumEgress(ctx, fleet, p) },
+	} {
+		if err := write(); err != nil {
+			t.Fatalf("write %s: %v", name, err)
+		}
+		wrote := getCNP(t, cl, PlatformNamespace(p), name).Object["spec"]
+		for field, edit := range edits {
+			cnp := getCNP(t, cl, PlatformNamespace(p), name)
+			edit(cnp.Object)
+			if err := cl.Update(ctx, cnp); err != nil {
+				t.Fatalf("edit the %s of %s: %v", field, name, err)
+			}
+			if err := write(); err != nil {
+				t.Fatalf("write %s again: %v", name, err)
+			}
+			cnp = getCNP(t, cl, PlatformNamespace(p), name)
+			if added, ok := cnp.Object["specs"]; ok {
+				t.Errorf("%s keeps the specs added to it: %v", name, added)
+			}
+			if !reflect.DeepEqual(cnp.Object["spec"], wrote) {
+				t.Errorf("after an edit of its %s, %s was written again as %v, want %v", field, name, cnp.Object["spec"], wrote)
+			}
+		}
 	}
 }
 
