@@ -955,6 +955,42 @@ func TestAPassTakesTheListBackBeforeItsFirstStep(t *testing.T) {
 	}
 }
 
+// TestTheNamespaceTierTakesBackTheListItFinds: a vcluster-tier Platform deleted
+// without its teardown leaves its project behind. Created again under the same name
+// on the namespace tier, it empties that project's list before a step can fail.
+func TestTheNamespaceTierTakesBackTheListItFinds(t *testing.T) {
+	ctx := context.Background()
+	refused := errors.New("the API server refused the Namespace")
+	s := syncIdentityScheme(t)
+	before := syncIdentityPlatform(isolationVCluster)
+	p := syncIdentityPlatform("namespace")
+	p.Finalizers = []string{finalizerName}
+	cl := fake.NewClientBuilder().WithScheme(s).WithStatusSubresource(p).WithObjects(before, argoCDSettings("true")).
+		WithInterceptorFuncs(interceptor.Funcs{Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if _, ok := obj.(*corev1.Namespace); ok {
+				return refused
+			}
+			return c.Get(ctx, key, obj, opts...)
+		}}).Build()
+	r := &PlatformReconciler{Client: cl, Scheme: s, VClusterCfg: testVClusterCfg}
+	if err := r.ensureAppProject(ctx, before); err != nil {
+		t.Fatalf("ensureAppProject: %v", err)
+	}
+	if got := projectClusterScopedKinds(t, cl, before); len(got) == 0 {
+		t.Fatal("the vcluster tier's project admits nothing, so there is no list to take back")
+	}
+	if err := errors.Join(cl.Delete(ctx, before), cl.Create(ctx, p)); err != nil {
+		t.Fatalf("create the Platform again: %v", err)
+	}
+
+	if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(p)}); !errors.Is(err, refused) {
+		t.Fatalf("Reconcile: %v, want its first step's refusal", err)
+	}
+	if got := projectClusterScopedKinds(t, cl, p); len(got) != 0 {
+		t.Errorf("after a pass that failed at its first step the project admits %v", got)
+	}
+}
+
 // TestAWithdrawalThatFailsHoldsUpNoStep: a pass whose withdrawal the API server
 // refuses runs its steps all the same, and the last of them, which writes the whole
 // project, empties the list.
