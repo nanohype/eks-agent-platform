@@ -8,6 +8,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -259,6 +260,22 @@ func (r *PlatformReconciler) applicationsOutsideVCluster(ctx context.Context, p 
 		}
 	}
 }
+
+// refuseDeletedPlatform fails for a Platform that is gone or being deleted, by what
+// the API server holds now. One made again under its name is another Platform.
+func (r *PlatformReconciler) refuseDeletedPlatform(ctx context.Context, p *platformv1alpha1.Platform) error {
+	var now platformv1alpha1.Platform
+	if err := r.directReads().Get(ctx, client.ObjectKeyFromObject(p), &now); err != nil {
+		return fmt.Errorf("read whether the Platform is still there: %w", err)
+	}
+	if !now.DeletionTimestamp.IsZero() || now.UID != p.UID {
+		return errPlatformDeleted
+	}
+	return nil
+}
+
+// errPlatformDeleted marks refuseDeletedPlatform's refusal.
+var errPlatformDeleted = errors.New("the Platform has been deleted since this pass read it")
 
 // withdrawTenantClusterScopedKinds empties the list of cluster-scoped kinds the
 // Platform's project admits once tenantClusterScopedKinds says it admits none.

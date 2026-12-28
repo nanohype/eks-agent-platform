@@ -253,6 +253,15 @@ func (r *PlatformReconciler) ensureAppProject(ctx context.Context, p *platformv1
 		if err != nil {
 			return err
 		}
+		// A list opens only for a Platform that still stands. An operator held up past
+		// its lease can come back to a pass once the next one has begun to tear the
+		// Platform down, or has deleted it and its project. No pass comes back to a
+		// project whose Platform is gone, so a list opened then would never close.
+		if admitted, _, _ := unstructured.NestedSlice(ap.Object, "spec", "clusterResourceWhitelist"); len(admitted) == 0 && len(clusterResourceWhitelist) > 0 {
+			if err := r.refuseDeletedPlatform(ctx, p); err != nil {
+				return err
+			}
+		}
 		spec := map[string]interface{}{
 			"description":                fmt.Sprintf("AppProject for Platform %s (tenant %s)", p.Name, p.Spec.Tenant),
 			"sourceRepos":                sourceRepos,

@@ -437,7 +437,7 @@ func TestTenantProjectAdmitsClusterScopedKindsOnlyWhileArgoCDImpersonates(t *tes
 	ctx := context.Background()
 	s := syncIdentityScheme(t)
 	p := syncIdentityPlatform(isolationVCluster)
-	cl := fake.NewClientBuilder().WithScheme(s).Build()
+	cl := fake.NewClientBuilder().WithScheme(s).WithObjects(p.DeepCopy()).Build()
 	r := &PlatformReconciler{Client: cl, Scheme: s, VClusterCfg: testVClusterCfg}
 	pass := func(p *platformv1alpha1.Platform) []interface{} {
 		t.Helper()
@@ -575,7 +575,7 @@ func TestTenantProjectWithholdsClusterScopedKindsFromAnApplicationElsewhere(t *t
 			p := p.DeepCopy()
 			// An Application in its place is there throughout, so one elsewhere
 			// closes the list whatever else the project holds.
-			cl := fake.NewClientBuilder().WithScheme(s).WithObjects(argoCDSettings("true"),
+			cl := fake.NewClientBuilder().WithScheme(s).WithObjects(p.DeepCopy(), argoCDSettings("true"),
 				argoCDApplication(argoCDNamespace, "alongside", p.Name, server(own)), tc.app).Build()
 			r := &PlatformReconciler{Client: cl, Scheme: s, VClusterCfg: testVClusterCfg}
 			if err := r.ensureAppProject(ctx, p); err != nil {
@@ -672,7 +672,7 @@ func TestNoProjectTakesApplicationsFromAnotherNamespace(t *testing.T) {
 	s := syncIdentityScheme(t)
 	for _, isolation := range []string{"", isolationVCluster} {
 		p := syncIdentityPlatform(isolation)
-		cl := fake.NewClientBuilder().WithScheme(s).WithObjects(argoCDSettings("true")).Build()
+		cl := fake.NewClientBuilder().WithScheme(s).WithObjects(p.DeepCopy(), argoCDSettings("true")).Build()
 		r := &PlatformReconciler{Client: cl, Scheme: s, VClusterCfg: testVClusterCfg}
 		if err := r.ensureAppProject(ctx, p); err != nil {
 			t.Fatalf("ensureAppProject: %v", err)
@@ -990,6 +990,130 @@ func TestAWithdrawalThatFailsHoldsUpNoStep(t *testing.T) {
 	checkAdmittedCondition(t, stored, metav1.ConditionFalse, "SyncImpersonationOff", argoCDImpersonationKey)
 }
 
+// TestAListTheNextOperatorEmptiedStaysEmpty: an operator that lost its lease in the
+// middle of a pass can go on with a switch it read as on, after the next operator has
+// seen it off and emptied the list. The pass reads the project before the switch, and
+// its write is held to the project it read, so it opens nothing.
+func TestAListTheNextOperatorEmptiedStaysEmpty(t *testing.T) {
+	ctx := context.Background()
+	for name, edit := range map[string]func(p *platformv1alpha1.Platform){
+		"a pass with nothing else to write": func(*platformv1alpha1.Platform) {},
+		"a pass that writes the project":    func(p *platformv1alpha1.Platform) { p.Spec.Tenant = "another-team" },
+	} {
+		t.Run(name, func(t *testing.T) {
+			s := syncIdentityScheme(t)
+			p := syncIdentityPlatform(isolationVCluster)
+			cl := fake.NewClientBuilder().WithScheme(s).WithStatusSubresource(p).WithObjects(p, argoCDSettings("true")).Build()
+			next := &PlatformReconciler{Client: cl, Scheme: s, VClusterCfg: testVClusterCfg}
+			if err := next.ensureAppProject(ctx, p); err != nil {
+				t.Fatalf("ensureAppProject: %v", err)
+			}
+			edit(p)
+			emptied := false
+			late := &PlatformReconciler{Scheme: s, VClusterCfg: testVClusterCfg, Client: interceptor.NewClient(cl, interceptor.Funcs{
+				Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+					err := c.Get(ctx, key, obj, opts...)
+					if _, ok := obj.(*corev1.ConfigMap); ok && !emptied {
+						emptied = true
+						if err := errors.Join(cl.Update(ctx, argoCDSettings("false")), next.withdrawTenantClusterScopedKinds(ctx, p.DeepCopy())); err != nil {
+							t.Fatalf("the next operator's pass: %v", err)
+						}
+					}
+					return err
+				},
+			})}
+			if err := late.ensureAppProject(ctx, p); err != nil && !apierrors.IsConflict(err) {
+				t.Errorf("ensureAppProject: %v, want nil or a conflict", err)
+			}
+			if !emptied {
+				t.Fatal("the pass never read the switch")
+			}
+			if got := projectClusterScopedKinds(t, cl, p); len(got) != 0 {
+				t.Errorf("the project admits cluster-scoped kinds %v, want none, as the next operator left it", got)
+			}
+		})
+	}
+}
+
+// TestNoProjectOpensForAPlatformThatIsGone: an operator held up in the middle of a pass
+// can come back once the next one has emptied the project's list to tear the Platform
+// down, or has deleted both. It opens no list then, in a project that is there or a new
+// one, since no pass would come back to close it. What counts is what the API server
+// holds, past the manager's cache.
+func TestNoProjectOpensForAPlatformThatIsGone(t *testing.T) {
+	ctx := context.Background()
+	now := metav1.Now()
+	unread := errors.New("the read failed")
+	for name, tc := range map[string]struct {
+		// stands is the Platform the API server holds, if any.
+		stands func(p *platformv1alpha1.Platform) *platformv1alpha1.Platform
+		err    error
+		want   func(error) bool
+	}{
+		"still there":       {stands: func(p *platformv1alpha1.Platform) *platformv1alpha1.Platform { return p }, want: func(err error) bool { return err == nil }},
+		"gone":              {want: apierrors.IsNotFound},
+		"being deleted":     {stands: func(p *platformv1alpha1.Platform) *platformv1alpha1.Platform { p.DeletionTimestamp = &now; return p }, want: func(err error) bool { return errors.Is(err, errPlatformDeleted) }},
+		"made again":        {stands: func(p *platformv1alpha1.Platform) *platformv1alpha1.Platform { p.UID = "another"; return p }, want: func(err error) bool { return errors.Is(err, errPlatformDeleted) }},
+		"not read just now": {err: unread, want: func(err error) bool { return errors.Is(err, unread) }},
+	} {
+		for project, written := range map[string]bool{"a new project": false, "a project whose list is empty": true} {
+			t.Run(name+", "+project, func(t *testing.T) {
+				s := syncIdentityScheme(t)
+				p := syncIdentityPlatform(isolationVCluster)
+				p.UID, p.Finalizers = "this", []string{finalizerName}
+				objects := []client.Object{argoCDSettings("false")}
+				if tc.stands != nil {
+					objects = append(objects, tc.stands(p.DeepCopy()))
+				}
+				api := fake.NewClientBuilder().WithScheme(s).WithObjects(objects...).Build()
+				cached := interceptor.NewClient(api, interceptor.Funcs{Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+					if stale, ok := obj.(*platformv1alpha1.Platform); ok {
+						p.DeepCopyInto(stale)
+						return nil
+					}
+					return c.Get(ctx, key, obj, opts...)
+				}})
+				direct := interceptor.NewClient(api, interceptor.Funcs{Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+					if _, ok := obj.(*platformv1alpha1.Platform); ok && tc.err != nil {
+						return tc.err
+					}
+					return c.Get(ctx, key, obj, opts...)
+				}})
+				r := &PlatformReconciler{Client: cached, APIReader: direct, Scheme: s, VClusterCfg: testVClusterCfg}
+				if written {
+					if err := r.ensureAppProject(ctx, p); err != nil {
+						t.Fatalf("ensureAppProject with impersonation off: %v", err)
+					}
+				}
+				if err := api.Update(ctx, argoCDSettings("true")); err != nil {
+					t.Fatalf("turn impersonation on: %v", err)
+				}
+
+				err := r.ensureAppProject(ctx, p)
+				if !tc.want(err) {
+					t.Errorf("ensureAppProject: %v", err)
+				}
+				ap := &unstructured.Unstructured{}
+				ap.SetGroupVersionKind(appProjectGVK)
+				read := api.Get(ctx, client.ObjectKey{Namespace: argoCDNamespace, Name: p.Name}, ap)
+				if err != nil && !written {
+					if !apierrors.IsNotFound(read) {
+						t.Errorf("the project: %v, want none written", read)
+					}
+					return
+				}
+				want := []interface{}{}
+				if err == nil {
+					want = everyClusterScopedKind()
+				}
+				if got := projectClusterScopedKinds(t, api, p); !reflect.DeepEqual(got, want) {
+					t.Errorf("the project admits cluster-scoped kinds %v, want %v", got, want)
+				}
+			})
+		}
+	}
+}
+
 // refuseProjectPatch answers every patch of a project with err.
 func refuseProjectPatch(err error) interceptor.Funcs {
 	return interceptor.Funcs{Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
@@ -1030,7 +1154,7 @@ func TestTenantProjectIsNotOpenedUnread(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			s := syncIdentityScheme(t)
 			p := syncIdentityPlatform(isolationVCluster)
-			cl := fake.NewClientBuilder().WithScheme(s).WithObjects(argoCDSettings("true")).WithInterceptorFuncs(funcs).Build()
+			cl := fake.NewClientBuilder().WithScheme(s).WithObjects(p.DeepCopy(), argoCDSettings("true")).WithInterceptorFuncs(funcs).Build()
 			r := &PlatformReconciler{Client: cl, Scheme: s, VClusterCfg: testVClusterCfg}
 			if err := r.ensureAppProject(ctx, p); !errors.Is(err, refused) {
 				t.Errorf("ensureAppProject = %v, want the failed read", err)

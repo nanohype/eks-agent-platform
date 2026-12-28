@@ -297,7 +297,7 @@ func TestEnsureAppProjectDeniesTheSameKindsOnTheVClusterTier(t *testing.T) {
 	p := newHoldPlatform()
 	p.Spec.Isolation = isolationVCluster
 	s := syncIdentityScheme(t)
-	r := &PlatformReconciler{Client: fake.NewClientBuilder().WithScheme(s).WithObjects(argoCDSettings("true")).Build(),
+	r := &PlatformReconciler{Client: fake.NewClientBuilder().WithScheme(s).WithObjects(p.DeepCopy(), argoCDSettings("true")).Build(),
 		Scheme: s, VClusterCfg: VClusterConfig{ChartRepoURL: "https://charts.loft.sh", ChartVersion: "0.36.1"}}
 	if err := r.ensureAppProject(context.Background(), p); err != nil {
 		t.Fatalf("ensureAppProject: %v", err)
