@@ -2,7 +2,7 @@ apiVersion: v2
 name: bedrock-egress
 description: NetworkPolicy locking down model-plane egress to the tenant's gateway.
 type: application
-version: 0.1.0
+version: 0.1.1
 appVersion: "0.1.0"
 home: https://github.com/nanohype/eks-agent-platform
 maintainers:
