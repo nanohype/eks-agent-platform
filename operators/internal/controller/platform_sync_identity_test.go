@@ -701,7 +701,8 @@ func TestNoProjectTakesApplicationsFromAnotherNamespace(t *testing.T) {
 // that fails any other way leaves the list as it was. So does a write that fails,
 // and the stored condition then goes on saying that the project admits the kinds.
 // The withdrawal opens no list, and it neither asks why an empty one is empty nor
-// changes a project another writer holds.
+// changes a project another writer holds. Where an earlier pass changed the list and
+// its write of the condition was refused, the condition is put right.
 func TestTenantProjectIsTakenBackAlone(t *testing.T) {
 	ctx := context.Background()
 	isApplicationList := func(list client.ObjectList) bool {
@@ -736,6 +737,23 @@ func TestTenantProjectIsTakenBackAlone(t *testing.T) {
 			}
 		}
 	}
+	addStray := func(t *testing.T, cl client.Client, p *platformv1alpha1.Platform) {
+		t.Helper()
+		if err := cl.Create(ctx, argoCDApplication(argoCDNamespace, "stray", p.Name, map[string]interface{}{"server": hostClusterServer})); err != nil {
+			t.Fatalf("write the stray Application: %v", err)
+		}
+	}
+	rewriteProject := func(t *testing.T, cl client.Client, p *platformv1alpha1.Platform, rewrite func(ap *unstructured.Unstructured) error) {
+		t.Helper()
+		ap := &unstructured.Unstructured{}
+		ap.SetGroupVersionKind(appProjectGVK)
+		if err := cl.Get(ctx, client.ObjectKey{Namespace: argoCDNamespace, Name: p.Name}, ap); err != nil {
+			t.Fatalf("get the project: %v", err)
+		}
+		if err := errors.Join(rewrite(ap), cl.Update(ctx, ap)); err != nil {
+			t.Fatalf("rewrite the project: %v", err)
+		}
+	}
 	for _, tc := range []struct {
 		name     string
 		change   func(*testing.T, client.Client, *platformv1alpha1.Platform)
@@ -747,12 +765,28 @@ func TestTenantProjectIsTakenBackAlone(t *testing.T) {
 	}{
 		{name: "nothing changed", open: true, reason: "Admitted"},
 		{name: "impersonation went off", change: switchTo("false"), reason: "SyncImpersonationOff", mentions: argoCDImpersonationKey},
-		{name: "an Application names the host", reason: "ApplicationElsewhere", mentions: "stray",
+		{name: "an Application names the host", change: addStray, reason: "ApplicationElsewhere", mentions: "stray"},
+		{name: "an Application names the host and impersonation went off", reason: "SyncImpersonationOff", mentions: argoCDImpersonationKey,
 			change: func(t *testing.T, cl client.Client, p *platformv1alpha1.Platform) {
 				t.Helper()
-				if err := cl.Create(ctx, argoCDApplication(argoCDNamespace, "stray", p.Name, map[string]interface{}{"server": hostClusterServer})); err != nil {
-					t.Fatalf("write the stray Application: %v", err)
+				addStray(t, cl, p)
+				switchTo("false")(t, cl, p)
+			}},
+		{name: "the condition was not stored when the list was opened", open: true, reason: "Admitted",
+			change: func(t *testing.T, cl client.Client, p *platformv1alpha1.Platform) {
+				t.Helper()
+				setClusterScopedKindsAdmitted(p, metav1.ConditionFalse, "SyncImpersonationOff", "as an earlier pass had it")
+				if err := cl.Status().Update(ctx, p); err != nil {
+					t.Fatalf("store the earlier condition: %v", err)
 				}
+			}},
+		{name: "the condition was not stored when the list was emptied", reason: "SyncImpersonationOff", mentions: argoCDImpersonationKey,
+			change: func(t *testing.T, cl client.Client, p *platformv1alpha1.Platform) {
+				t.Helper()
+				switchTo("false")(t, cl, p)
+				rewriteProject(t, cl, p, func(ap *unstructured.Unstructured) error {
+					return unstructured.SetNestedSlice(ap.Object, []interface{}{}, "spec", "clusterResourceWhitelist")
+				})
 			}},
 		{name: "the operator may not read the switch", funcs: failSwitch(forbidden("configmaps")), reason: "ReadForbidden", mentions: "configmaps"},
 		{name: "the operator may not list the Applications", funcs: failApplications(forbidden("applications")), reason: "ReadForbidden", mentions: "applications"},
@@ -763,15 +797,10 @@ func TestTenantProjectIsTakenBackAlone(t *testing.T) {
 			change: func(t *testing.T, cl client.Client, p *platformv1alpha1.Platform) {
 				t.Helper()
 				switchTo("false")(t, cl, p)
-				ap := &unstructured.Unstructured{}
-				ap.SetGroupVersionKind(appProjectGVK)
-				if err := cl.Get(ctx, client.ObjectKey{Namespace: argoCDNamespace, Name: p.Name}, ap); err != nil {
-					t.Fatalf("get the project: %v", err)
-				}
-				ap.SetLabels(map[string]string{LabelPlatform: "another"})
-				if err := cl.Update(ctx, ap); err != nil {
-					t.Fatalf("hand the project to another writer: %v", err)
-				}
+				rewriteProject(t, cl, p, func(ap *unstructured.Unstructured) error {
+					ap.SetLabels(map[string]string{LabelPlatform: "another"})
+					return nil
+				})
 			}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

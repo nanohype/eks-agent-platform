@@ -12,6 +12,7 @@ import (
 	"errors"
 	"io"
 	"os"
+	"path"
 	"path/filepath"
 	"reflect"
 	"slices"
@@ -33,6 +34,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/wait"
@@ -558,10 +560,9 @@ func argoCDImpersonation(ctx context.Context, t *testing.T, value string) {
 	mustCreate(ctx, t, settings)
 }
 
-// checkClusterScopedKinds holds the project the operator wrote for p to admit the
-// cluster-scoped kinds want, and p's stored ClusterScopedKindsAdmitted condition
-// to say so, for reason, in a message naming mentions.
-func checkClusterScopedKinds(ctx context.Context, t *testing.T, when string, p *platformv1alpha1.Platform, want []interface{}, reason, mentions string) {
+// checkProjectAdmits holds the project the operator wrote for p to admit the
+// cluster-scoped kinds want, and returns it.
+func checkProjectAdmits(ctx context.Context, t *testing.T, when string, p *platformv1alpha1.Platform, want []interface{}) *unstructured.Unstructured {
 	t.Helper()
 	project := &unstructured.Unstructured{}
 	project.SetGroupVersionKind(schema.GroupVersionKind{Group: "argoproj.io", Version: "v1alpha1", Kind: "AppProject"})
@@ -572,6 +573,15 @@ func checkClusterScopedKinds(ctx context.Context, t *testing.T, when string, p *
 	if err != nil || len(got) != len(want) || (len(want) > 0 && !reflect.DeepEqual(got, want)) {
 		t.Errorf("%s: the project admits cluster-scoped kinds %v (%v), want %v", when, got, err, want)
 	}
+	return project
+}
+
+// checkClusterScopedKinds is checkProjectAdmits, and holds p's stored
+// ClusterScopedKindsAdmitted condition to say so, for reason, in a message naming
+// mentions.
+func checkClusterScopedKinds(ctx context.Context, t *testing.T, when string, p *platformv1alpha1.Platform, want []interface{}, reason, mentions string) {
+	t.Helper()
+	project := checkProjectAdmits(ctx, t, when, p, want)
 	accounts, _, _ := unstructured.NestedSlice(project.Object, "spec", "destinationServiceAccounts")
 	if len(accounts) == 0 || !reflect.DeepEqual(accounts[len(accounts)-1], map[string]interface{}{
 		"server": "*", "namespace": "*", "defaultServiceAccount": controller.PlatformNamespace(p) + ":argocd-no-access",
@@ -743,9 +753,8 @@ func TestVClusterTierProject_ClosesHoweverAPassEnds(t *testing.T) {
 			r.IAM, r.IAMCfg = iamFake, newScopingReconciler(iamFake).IAMCfg
 			reconcileIAM(ctx, t, r, p)
 			if phase == phaseSuspended {
-				role := getPlatform(ctx, t, p.Namespace, p.Name).Status.IamRoleArn
 				if _, err := iamFake.TagRole(ctx, &iam.TagRoleInput{
-					RoleName: aws.String(role[strings.LastIndex(role, "/")+1:]),
+					RoleName: aws.String(path.Base(getPlatform(ctx, t, p.Namespace, p.Name).Status.IamRoleArn)),
 					Tags:     []iamtypes.Tag{{Key: aws.String("platform.nanohype.dev/suspended"), Value: aws.String("true")}},
 				}); err != nil {
 					t.Fatalf("suspend the Platform: %v", err)
@@ -765,6 +774,80 @@ func TestVClusterTierProject_ClosesHoweverAPassEnds(t *testing.T) {
 			checkClusterScopedKinds(ctx, t, when, p, nil, "SyncImpersonationOff", "application.sync.impersonation.enabled")
 		}
 	}
+}
+
+// TestVClusterTierProject_ARefusedStatusHoldsUpNothingElse: what the project admits
+// goes on the Platform's status before a pass reaches the tenant's AWS access. An API
+// server that refuses the status holds up neither the list nor what the pass takes
+// off the tenant role. The pass returns the refusal, and one after the API server
+// takes the status again stores what the project admits.
+func TestVClusterTierProject_ARefusedStatusHoldsUpNothingElse(t *testing.T) {
+	ctx := context.Background()
+	ensureNs(ctx, t)
+	argoCDImpersonation(ctx, t, "true")
+	p := vclusterAuthorizationPlatform(ctx, t, "vcstatus")
+	iamFake := awsfake.NewIAM()
+	r := newVClusterPlatformReconciler(newFakeVCluster())
+	r.IAM, r.IAMCfg = iamFake, newScopingReconciler(iamFake).IAMCfg
+	reconcileIAM(ctx, t, r, p)
+	checkClusterScopedKinds(ctx, t, "before", p, everyClusterScopedKind, "Admitted", "")
+	role := path.Base(getPlatform(ctx, t, p.Namespace, p.Name).Status.IamRoleArn)
+	mayInvoke := func() bool {
+		doc, _ := iamFake.InlinePolicy(role, scopingPolicyName)
+		return strings.Contains(doc, "anthropic")
+	}
+	if !mayInvoke() {
+		t.Fatal("the tenant role's model scope does not name the family the Platform declares")
+	}
+
+	edit(ctx, t, p, func(p *platformv1alpha1.Platform) { p.Spec.Identity.AllowedModelFamilies = nil })
+	argoCDImpersonation(ctx, t, "false")
+	r.Client = refusingClient(t, refuse[*platformv1alpha1.Platform]("status"))
+	if err := pass(ctx, r, p); !errors.Is(err, errRefused) {
+		t.Errorf("the pass returned %v, want the refusal", err)
+	}
+	checkProjectAdmits(ctx, t, "with the status refused", p, nil)
+	if mayInvoke() {
+		t.Error("with the status refused, the tenant role's model scope still names the family the edit dropped")
+	}
+
+	r.Client = k8sClient
+	reconcileIAM(ctx, t, r, p)
+	checkClusterScopedKinds(ctx, t, "with the status taken again", p, nil, "SyncImpersonationOff", "application.sync.impersonation.enabled")
+}
+
+// TestVClusterTierProject_ARefusedListHidesNoRefusedGrant: a pass that is refused both
+// of the writes it makes ahead of its steps, the one that takes back the grant to
+// impersonate people and the one that empties the project's list, returns the grant's
+// refusal and does not report the edit as observed. With attribution removed, no later
+// step writes the grant, so nothing else says that it stands. The project's own step
+// empties the list.
+func TestVClusterTierProject_ARefusedListHidesNoRefusedGrant(t *testing.T) {
+	ctx := context.Background()
+	argoCDImpersonation(ctx, t, "true")
+	r, p := attributedOn(ctx, t, isolationVCluster, awsfake.NewIAM(), attributedOperator)
+	checkClusterScopedKinds(ctx, t, "before", p, everyClusterScopedKind, "Admitted", "")
+
+	declareOperators(ctx, t, p)
+	argoCDImpersonation(ctx, t, "false")
+	patches := 0
+	r.Client = refusingClient(t, func(verb string, obj runtime.Object) bool {
+		if verb == "patch" && obj.GetObjectKind().GroupVersionKind().Kind == "AppProject" {
+			patches++
+			return true
+		}
+		return refuseGrantWrites(verb, obj)
+	})
+	if err := pass(ctx, r, p); !errors.Is(err, errRefused) {
+		t.Errorf("the pass returned %v, want the grant's refusal", err)
+	}
+	if patches != 1 {
+		t.Errorf("the pass tried to empty the list by itself %d times, want once", patches)
+	}
+	if got := getPlatform(ctx, t, p.Namespace, p.Name); got.Status.ObservedGeneration == got.Generation {
+		t.Error("the status reports the edit as observed while the grant stands")
+	}
+	checkClusterScopedKinds(ctx, t, "with both refused", p, nil, "SyncImpersonationOff", "application.sync.impersonation.enabled")
 }
 
 // rulesWithout is rules less verb on resource, whatever else they grant with it.

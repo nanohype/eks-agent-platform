@@ -328,9 +328,11 @@ func (r *PlatformReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 	}
 	// What the project admits goes on status here. A later step that fails ends the
 	// pass before its status write, and the ClusterScopedKindsAdmitted condition
-	// would go on describing the project as an earlier pass left it.
+	// would go on describing the project as an earlier pass left it. A refusal holds
+	// up no step below, which may have access of its own to withdraw. The pass's last
+	// status write carries the condition too, and fails the pass if it is refused.
 	if err := r.storeConditions(ctx, platform, stored); err != nil {
-		return ctrl.Result{}, err
+		logger.Error(err, "storeConditions failed; will retry")
 	}
 
 	// vcluster isolation tier: layer the per-Platform virtual cluster on top of

@@ -915,9 +915,6 @@ func TestVClusterTeardownClosesTheTenantProjectFirst(t *testing.T) {
 			}
 			return c.Patch(ctx, obj, patch, opts...)
 		}},
-		"status write": {SubResourceUpdate: func(context.Context, client.Client, string, client.Object, ...client.SubResourceUpdateOption) error {
-			return refused
-		}},
 	} {
 		t.Run("a refused "+name+" holds the teardown before any delete", func(t *testing.T) {
 			r, p := open(t, funcs)
@@ -931,6 +928,47 @@ func TestVClusterTeardownClosesTheTenantProjectFirst(t *testing.T) {
 			}
 		})
 	}
+
+	// Whoever opened it, no Platform being deleted needs it.
+	t.Run("a list opened while the teardown waits is emptied by its next pass", func(t *testing.T) {
+		r, p := open(t, interceptor.Funcs{})
+		for range 2 {
+			if err := r.cleanupVClusterResources(ctx, p, IAMConfig{}); err == nil || !strings.Contains(err.Error(), "Argo CD is still uninstalling") {
+				t.Fatalf("cleanupVClusterResources: %v, want it held on Argo CD", err)
+			}
+			if got := projectClusterScopedKinds(t, r.Client, p); len(got) != 0 {
+				t.Errorf("the project admits cluster-scoped kinds %v during the teardown, want none", got)
+			}
+			ap := read(t, r.Client)
+			if err := errors.Join(unstructured.SetNestedSlice(ap.Object, everyClusterScopedKind(), "spec", "clusterResourceWhitelist"), r.Update(ctx, ap)); err != nil {
+				t.Fatalf("open the list: %v", err)
+			}
+		}
+	})
+
+	// The list is empty by the time the condition is written, and the steps after it
+	// take back what the tenant holds in AWS.
+	t.Run("a refused status write holds nothing up", func(t *testing.T) {
+		refusals := 0
+		r, p := open(t, interceptor.Funcs{SubResourceUpdate: func(context.Context, client.Client, string, client.Object, ...client.SubResourceUpdateOption) error {
+			refusals++
+			return refused
+		}})
+		if err := r.cleanupVClusterResources(ctx, p, IAMConfig{}); err == nil || !strings.Contains(err.Error(), "Argo CD is still uninstalling") {
+			t.Errorf("cleanupVClusterResources: %v, want it to get as far as Argo CD's uninstall", err)
+		}
+		if refusals != 1 {
+			t.Errorf("the status was written %d times, want once", refusals)
+		}
+		if got := projectClusterScopedKinds(t, r.Client, p); len(got) != 0 {
+			t.Errorf("the project admits cluster-scoped kinds %v during the teardown, want none", got)
+		}
+		app := &unstructured.Unstructured{}
+		app.SetGroupVersionKind(argoApplicationGVK)
+		if err := r.Get(ctx, client.ObjectKey{Namespace: argoCDNamespace, Name: "tenant-app"}, app); !apierrors.IsNotFound(err) {
+			t.Errorf("the tenant Application: %v, want it deleted", err)
+		}
+	})
 }
 
 // TestDeleteVClusterProject: the teardown removes the vcluster Application's

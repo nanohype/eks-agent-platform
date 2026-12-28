@@ -15,6 +15,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
@@ -260,28 +261,33 @@ func (r *PlatformReconciler) applicationsOutsideVCluster(ctx context.Context, p 
 }
 
 // withdrawTenantClusterScopedKinds empties the list of cluster-scoped kinds the
-// Platform's project admits once tenantClusterScopedKinds says it admits none, and
-// stores the condition that says why. ensureAppProject renders the same list, and
-// alone opens it. But it is the last of a pass's steps, and it writes the whole
-// project, so a step that fails before it, or anything else in the project that the
-// API server refuses, would leave a list an earlier pass opened as it was. A list
-// that is empty already is left at that read.
+// Platform's project admits once tenantClusterScopedKinds says it admits none.
+// ensureAppProject renders the same list, and alone opens it. But it is the last of
+// a pass's steps, and it writes the whole project, so a step that fails before it,
+// or anything else in the project that the API server refuses, would leave a list
+// an earlier pass opened as it was. Emptied or left open, the condition is stored
+// with it, since the write that should have said so may have been refused, and each
+// pass since have ended at a step that fails. A list that is empty already, on a
+// Platform that does not say otherwise, is left at that read.
 func (r *PlatformReconciler) withdrawTenantClusterScopedKinds(ctx context.Context, p *platformv1alpha1.Platform) error {
 	ap, err := r.ownTenantProject(ctx, p)
 	if err != nil || ap == nil {
 		return err
 	}
-	if admitted, _, _ := unstructured.NestedSlice(ap.Object, "spec", "clusterResourceWhitelist"); len(admitted) == 0 {
+	admitted, _, _ := unstructured.NestedSlice(ap.Object, "spec", "clusterResourceWhitelist")
+	if len(admitted) == 0 && !apimeta.IsStatusConditionTrue(p.Status.Conditions, conditionClusterScopedKindsAdmitted) {
 		return nil
 	}
 	stored := slices.Clone(p.Status.Conditions)
 	destinations, _ := r.tenantDestinations(p)
 	kinds, err := r.tenantClusterScopedKinds(ctx, p, destinations)
-	if err != nil || len(kinds) > 0 {
+	if err != nil {
 		return err
 	}
-	if err := r.emptyClusterScopedKinds(ctx, ap); err != nil {
-		return err
+	if len(kinds) == 0 {
+		if err := r.emptyClusterScopedKinds(ctx, ap); err != nil {
+			return err
+		}
 	}
 	return r.storeConditions(ctx, p, stored)
 }
@@ -292,7 +298,8 @@ func (r *PlatformReconciler) withdrawTenantClusterScopedKinds(ctx context.Contex
 // Application's hooks run under the project. The project outlives the vcluster, and
 // a tenant can hold the vcluster's uninstall with a pod that will not stop. No pass
 // renders the project in that time, so a list left open would stay open after
-// impersonation went off.
+// impersonation went off. A condition the API server refuses holds up nothing: the
+// list is empty by then, and the steps after it take back the tenant's AWS access.
 func (r *PlatformReconciler) closeTenantClusterScopedKinds(ctx context.Context, p *platformv1alpha1.Platform) error {
 	ap, err := r.ownTenantProject(ctx, p)
 	if err != nil || ap == nil {
@@ -304,7 +311,10 @@ func (r *PlatformReconciler) closeTenantClusterScopedKinds(ctx context.Context, 
 	stored := slices.Clone(p.Status.Conditions)
 	setClusterScopedKindsAdmitted(p, metav1.ConditionFalse, "PlatformDeleted",
 		"the project admits no cluster-scoped kind: the Platform is being deleted")
-	return r.storeConditions(ctx, p, stored)
+	if err := r.storeConditions(ctx, p, stored); err != nil {
+		logf.FromContext(ctx).Error(err, "storeConditions failed; the teardown goes on")
+	}
+	return nil
 }
 
 // ownTenantProject reads the Platform's project. It is nil when the project is
