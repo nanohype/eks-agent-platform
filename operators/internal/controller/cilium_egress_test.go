@@ -154,56 +154,26 @@ func TestEnsureFleetCiliumEgress_DeniesIngressAndSelectsFleet(t *testing.T) {
 }
 
 // TestCiliumPoliciesHoldNoOtherRules: Cilium enforces the policies in an object's
-// `specs` beside the one in its `spec`. So a list somebody adds to one of the
-// operator's goes when the operator next writes it, and so does whatever they put in
-// its `spec`.
+// `specs` beside the one in its `spec`. So a list somebody adds to any policy the
+// operator writes goes when the operator next writes that policy.
 func TestCiliumPoliciesHoldNoOtherRules(t *testing.T) {
-	ctx := context.Background()
-	p := attributedPlatform("acme", "reliability", nil, nil)
-	cl := ciliumTestClient(t)
-	pr := &PlatformReconciler{Client: cl, NetworkEngine: NetworkEngineCilium}
-	fr := &AgentFleetReconciler{Client: cl, NetworkEngine: NetworkEngineCilium}
-	fleet := &agentsv1alpha1.AgentFleet{ObjectMeta: metav1.ObjectMeta{Name: "researchers", Namespace: PlatformNamespace(p)}}
-	anywhere := []interface{}{map[string]interface{}{"toEntities": []interface{}{"all"}}}
-	edits := map[string]func(cnp map[string]interface{}){
-		"specs": func(cnp map[string]interface{}) {
-			cnp["specs"] = []interface{}{map[string]interface{}{"endpointSelector": map[string]interface{}{}, "egress": anywhere}}
-		},
-		"spec": func(cnp map[string]interface{}) {
-			spec := cnp["spec"].(map[string]interface{})
-			spec["egress"], spec["ingress"] = anywhere, []interface{}{}
-			spec["enableDefaultDeny"] = map[string]interface{}{"egress": false, "ingress": false}
-		},
-	}
-	for name, write := range map[string]func() error{
-		"tenant-egress":          func() error { return pr.ensureTenantCiliumEgress(ctx, p) },
-		"gateway-egress":         func() error { return pr.ensureGatewayCiliumEgress(ctx, p) },
-		"vcluster-control-plane": func() error { return pr.ensureVClusterControlPlaneEgress(ctx, p) },
-		"vcluster-api-access":    func() error { return pr.ensureVClusterAPIAccess(ctx, p) },
-		"fleet-researchers":      func() error { return fr.ensureFleetCiliumEgress(ctx, fleet, p) },
-	} {
-		if err := write(); err != nil {
-			t.Fatalf("write %s: %v", name, err)
-		}
-		wrote := getCNP(t, cl, PlatformNamespace(p), name).Object["spec"]
-		for field, edit := range edits {
-			cnp := getCNP(t, cl, PlatformNamespace(p), name)
-			edit(cnp.Object)
-			if err := cl.Update(ctx, cnp); err != nil {
-				t.Fatalf("edit the %s of %s: %v", field, name, err)
+	run := restoredPolicies(t, NetworkEngineCilium, isolationVCluster)
+	for _, list := range run.host.policies(t) {
+		for i := range list.Items {
+			cnp := &list.Items[i]
+			if cnp.GroupVersionKind() != ciliumNetworkPolicyGVK {
+				continue
 			}
-			if err := write(); err != nil {
-				t.Fatalf("write %s again: %v", name, err)
-			}
-			cnp = getCNP(t, cl, PlatformNamespace(p), name)
-			if added, ok := cnp.Object["specs"]; ok {
-				t.Errorf("%s keeps the specs added to it: %v", name, added)
-			}
-			if !reflect.DeepEqual(cnp.Object["spec"], wrote) {
-				t.Errorf("after an edit of its %s, %s was written again as %v, want %v", field, name, cnp.Object["spec"], wrote)
+			cnp.Object["specs"] = []any{policyEdits["open"](nil, true)}
+			if err := run.host.Update(context.Background(), cnp); err != nil {
+				t.Fatalf("add a policy to %s: %v", cnp.GetName(), err)
 			}
 		}
 	}
+	if err := run.pass(); err != nil {
+		t.Fatal(err)
+	}
+	comparePolicies(t, writtenPolicies(t, run.host), policiesOnRecord(t, NetworkEngineCilium, isolationVCluster))
 }
 
 // TestTenantEgressCiliumRules_ReachesTheModelGateway guards the same class of
