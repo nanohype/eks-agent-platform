@@ -80,7 +80,9 @@ type PlatformReconciler struct {
 	// would admit every source.
 	TenantMetricsScrapers []MetricsScraper
 
-	// APIReader reads the Platform's sync RoleBinding past the manager's cache
+	// APIReader reads the impersonate grant past the manager's cache, which can
+	// trail the operator's own last write (platform_rbac.go). It is also what the
+	// Platform's sync RoleBinding is read through, rather than that cache
 	// (ensureTenantSyncIdentity), so the operator runs no cluster-wide
 	// RoleBinding informer, and a binding it has just deleted is never read back
 	// from the cache. SetupWithManager sets it to the manager's API reader when
@@ -194,7 +196,16 @@ func (r *PlatformReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 	// wedge on a datastore, which is the point.
 	if !platform.DeletionTimestamp.IsZero() {
 		if controllerutil.ContainsFinalizer(platform, finalizerName) {
-			// vcluster tier: tear the virtual cluster down first (reverse of
+			// The grant to impersonate people goes first. No step below needs it,
+			// and each can hold the ones after it: the vcluster's teardown waits
+			// for it to drain, and an AWS call can go on failing. A revocation that
+			// fails holds none of them in turn, only the finalizer. A no-op when
+			// attribution was never enabled.
+			revokeErr := r.deleteOperatorImpersonateRBAC(ctx, platform)
+			if revokeErr != nil {
+				logger.Error(revokeErr, "impersonate RBAC cleanup failed; will retry")
+			}
+			// vcluster tier: tear the virtual cluster down next (reverse of
 			// provisioning) and gate the finalizer on it being fully drained, so a
 			// deleted Platform can orphan neither the vcluster nor the host objects
 			// its syncer created (nor the synced-SA Pod Identity association on the
@@ -217,7 +228,7 @@ func (r *PlatformReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 				logger.Error(err, "IAM role cleanup failed; will retry")
 				return ctrl.Result{}, err
 			}
-			// Attribution resources (no-ops when attribution was never enabled).
+			// A no-op when attribution was never enabled.
 			if err := r.deleteSessionRole(ctx, platform, r.IAMCfg.ClusterName); err != nil {
 				logger.Error(err, "session role cleanup failed; will retry")
 				return ctrl.Result{}, err
@@ -226,9 +237,8 @@ func (r *PlatformReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 				logger.Error(err, "eval identity cleanup failed; will retry")
 				return ctrl.Result{}, err
 			}
-			if err := r.deleteOperatorImpersonateRBAC(ctx, platform); err != nil {
-				logger.Error(err, "impersonate RBAC cleanup failed; will retry")
-				return ctrl.Result{}, err
+			if revokeErr != nil {
+				return ctrl.Result{}, revokeErr
 			}
 			controllerutil.RemoveFinalizer(platform, finalizerName)
 			if err := r.Update(ctx, platform); err != nil {
@@ -249,12 +259,29 @@ func (r *PlatformReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 		return ctrl.Result{RequeueAfter: time.Millisecond * 100}, nil
 	}
 
-	// Mark Provisioning at the start of a generation transition.
-	if platform.Status.ObservedGeneration != platform.Generation {
+	// Mark Provisioning at the start of a generation transition. A Suspended or Failed
+	// Platform keeps that phase until a pass finds otherwise: an edit neither lifts the
+	// kill-switch nor installs Argo CD. Such a pass can end with the generation still
+	// unobserved, and each write of the status starts the next one, so a phase that
+	// went to Provisioning and back would keep the operator going round.
+	if platform.Status.ObservedGeneration != platform.Generation &&
+		platform.Status.Phase != phaseSuspended && platform.Status.Phase != phaseFailed {
 		platform.Status.Phase = phaseProvisioning
 		if err := r.Status().Update(ctx, platform); err != nil {
 			logger.Error(err, "status update to Provisioning")
 		}
+	}
+
+	// Whoever spec.attribution no longer names comes off the impersonate grant
+	// before any step runs: a step that fails ends the pass, and would leave them
+	// impersonable for as long as it failed. A withdrawal that fails holds up no
+	// step in turn. Each pass tries it again, and the status does not report the
+	// edit as observed until it goes through. A pass that runs every step returns
+	// the error; one that waits on the vcluster tier comes round on that tier's
+	// interval.
+	withdrawErr := r.withdrawOperatorImpersonateRBAC(ctx, platform)
+	if withdrawErr != nil {
+		logger.Error(withdrawErr, "withdrawOperatorImpersonateRBAC failed; will retry")
 	}
 
 	// k8s-side reconcile. Ordered: namespace must exist before
@@ -330,6 +357,15 @@ func (r *PlatformReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 		logger.Error(err, "ensureIamRole failed")
 		return ctrl.Result{}, err
 	}
+	// A suspension goes on status as soon as the tag is read. A step that fails below
+	// ends the pass before its status write, and the Platform's fleets, sandbox pools
+	// and sessions stop only once it is Suspended.
+	if susp.Suspended && platform.Status.Phase != phaseSuspended {
+		markSuspended(platform, susp)
+		if err := r.Status().Update(ctx, platform); err != nil {
+			logger.Error(err, "status update to Suspended")
+		}
+	}
 
 	// AWS-side: the tenant's S3 bucket-policy statement, which is the whole
 	// boundary between one tenant's objects and another's. Skipped when
@@ -396,9 +432,10 @@ func (r *PlatformReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 	// Per-session human attribution (optional). Provision the session role
 	// (assumable by the tenant role with the operator as STS
 	// SourceIdentity) + the apiserver impersonate RBAC. Reconciles in both
-	// directions: removing spec.attribution tears the pair back down. The
-	// session role honors the kill-switch via the susp.Suspended flag (baseline
-	// detached when suspended, like the tenant role).
+	// directions: removing spec.attribution tears the pair back down, the RBAC at
+	// the start of the pass and the role here. The session role honors the
+	// kill-switch via the susp.Suspended flag (baseline detached when suspended,
+	// like the tenant role).
 	if platform.Spec.Attribution != nil {
 		if susp.RoleARN != "" {
 			sessionARN, err := r.ensureSessionRole(ctx, platform, susp.RoleARN, susp.Suspended, r.IAMCfg)
@@ -414,31 +451,19 @@ func (r *PlatformReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 			logger.Error(err, "ensureOperatorImpersonateRBAC failed")
 			return ctrl.Result{}, err
 		}
-	} else {
-		// Without attribution the Platform holds no impersonate grant. The
-		// grant is written whether or not a session role was minted, so
-		// revoking it does not wait on one.
-		if err := r.revokeOperatorImpersonateRBAC(ctx, platform); err != nil {
-			logger.Error(err, "revokeOperatorImpersonateRBAC failed")
+	} else if platform.Status.SessionRoleArn != "" {
+		if err := r.deleteSessionRole(ctx, platform, r.IAMCfg.ClusterName); err != nil {
+			logger.Error(err, "deleteSessionRole (attribution removed) failed")
 			return ctrl.Result{}, err
 		}
-		if platform.Status.SessionRoleArn != "" {
-			if err := r.deleteSessionRole(ctx, platform, r.IAMCfg.ClusterName); err != nil {
-				logger.Error(err, "deleteSessionRole (attribution removed) failed")
-				return ctrl.Result{}, err
-			}
-			platform.Status.SessionRoleArn = ""
-		}
+		platform.Status.SessionRoleArn = ""
+	}
+	if withdrawErr != nil {
+		return ctrl.Result{}, withdrawErr
 	}
 
 	if susp.Suspended {
-		platform.Status.Phase = phaseSuspended
-		if platform.Status.SuspendedAt == nil {
-			now := metav1.Now()
-			platform.Status.SuspendedAt = &now
-		}
-		platform.Status.SuspendedReason = susp.Reason
-		upsertCondition(&platform.Status.Conditions, suspendedCondition(platform, true, susp))
+		markSuspended(platform, susp)
 	} else {
 		platform.Status.Phase = phaseReady
 		platform.Status.SuspendedAt = nil
@@ -575,6 +600,18 @@ func suspendedCondition(p *platformv1alpha1.Platform, tagRead bool, susp iamReco
 		cond.Message = "kill-switch tag not set on the tenant role"
 	}
 	return cond
+}
+
+// markSuspended records on the Platform's status that its tenant role carries the
+// kill-switch tag.
+func markSuspended(p *platformv1alpha1.Platform, susp iamReconcileResult) {
+	p.Status.Phase = phaseSuspended
+	if p.Status.SuspendedAt == nil {
+		now := metav1.Now()
+		p.Status.SuspendedAt = &now
+	}
+	p.Status.SuspendedReason = susp.Reason
+	upsertCondition(&p.Status.Conditions, suspendedCondition(p, true, susp))
 }
 
 func setVClusterReady(p *platformv1alpha1.Platform, status metav1.ConditionStatus, reason, message string) {

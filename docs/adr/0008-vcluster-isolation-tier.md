@@ -561,6 +561,10 @@ status conditions say why while Argo CD runs, and the teardown holds with it;
 NotFound/NoKindMatch so finalizer re-runs are safe, matching the existing cleanup
 helpers; the gates read a missing Argo CD as nothing left to wait for.
 
+The Platform's impersonation grant (`spec.attribution`) is revoked before step 1: either
+gate can hold every step after it, and a Platform being deleted has no reason left for the
+grant. A revocation the API server refuses holds the finalizer and none of the steps.
+
 ## Version
 
 Resolved from upstream at authoring time (2026-07-17):
