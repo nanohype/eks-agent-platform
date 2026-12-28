@@ -33,6 +33,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/util/diff"
 	"k8s.io/apimachinery/pkg/util/intstr"
+	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -348,23 +349,25 @@ func TestAHeldPlatformPutsItsPoliciesBack(t *testing.T) {
 // pods as held to a policy that is not there. The refusals are the API server's
 // own: the operator's role or an admission policy does not allow the write, the policy
 // is not a valid one, another writer came first, or the server cannot take the write
-// now. The vcluster tier writes every policy the namespace tier does, so it stands for
-// both.
+// now. No answer in time is one too. The vcluster tier writes every policy the namespace
+// tier does, so it stands for both.
 func TestARefusedPolicyWriteFailsTheReconcile(t *testing.T) {
 	policies := schema.GroupResource{Resource: "networkpolicies"}
 	refusals := map[string]error{
-		"bad request":       apierrors.NewBadRequest("the body does not parse"),
-		"unauthorized":      apierrors.NewUnauthorized("the token has expired"),
-		"forbidden":         apierrors.NewForbidden(policies, "any", errors.New("not allowed")),
-		"invalid":           apierrors.NewInvalid(schema.GroupKind{Kind: "NetworkPolicy"}, "any", nil),
-		"conflict":          apierrors.NewConflict(policies, "any", errors.New("changed meanwhile")),
-		"already exists":    apierrors.NewAlreadyExists(policies, "any"),
-		"not found":         apierrors.NewNotFound(policies, "any"),
-		"too many requests": apierrors.NewTooManyRequests("later", 1),
-		"server timeout":    apierrors.NewServerTimeout(policies, "update", 1),
-		"timeout":           apierrors.NewTimeoutError("request did not complete within requested timeout", 1),
-		"unavailable":       apierrors.NewServiceUnavailable("no leader"),
-		"internal error":    apierrors.NewInternalError(errors.New("a webhook did not answer")),
+		"bad request":          apierrors.NewBadRequest("the body does not parse"),
+		"unauthorized":         apierrors.NewUnauthorized("the token has expired"),
+		"forbidden":            apierrors.NewForbidden(policies, "any", errors.New("not allowed")),
+		"invalid":              apierrors.NewInvalid(schema.GroupKind{Kind: "NetworkPolicy"}, "any", nil),
+		"conflict":             apierrors.NewConflict(policies, "any", errors.New("changed meanwhile")),
+		"already exists":       apierrors.NewAlreadyExists(policies, "any"),
+		"not found":            apierrors.NewNotFound(policies, "any"),
+		"method not supported": apierrors.NewMethodNotSupported(policies, "update"),
+		"too many requests":    apierrors.NewTooManyRequests("later", 1),
+		"server timeout":       apierrors.NewServerTimeout(policies, "update", 1),
+		"timeout":              apierrors.NewTimeoutError("request did not complete within requested timeout", 1),
+		"unavailable":          apierrors.NewServiceUnavailable("no leader"),
+		"internal error":       apierrors.NewInternalError(errors.New("a webhook did not answer")),
+		"no answer in time":    context.DeadlineExceeded,
 	}
 	for _, engine := range []string{kubernetesEngine, NetworkEngineCilium} {
 		run := restoredPolicies(t, engine, isolationVCluster)
@@ -745,9 +748,9 @@ var policyEdits = map[string]func(spec map[string]any, cilium bool) map[string]a
 			selector["matchExpressions"] = []any{map[string]any{"key": "held", "operator": "Exists"}}
 		})
 	},
-	"with a rule more": func(spec map[string]any, cilium bool) map[string]any {
-		return withEachRuleList(spec, func(rules []any) []any { return append(rules, anywhereOnPort22(cilium)) })
-	},
+	// One direction at a time, whether or not the operator writes a rule for it.
+	"with an egress rule more":  func(spec map[string]any, cilium bool) map[string]any { return withRuleMore(spec, "egress", cilium) },
+	"with an ingress rule more": func(spec map[string]any, cilium bool) map[string]any { return withRuleMore(spec, "ingress", cilium) },
 	"with a rule replaced": func(spec map[string]any, cilium bool) map[string]any {
 		return withEachRuleList(spec, func(rules []any) []any {
 			if len(rules) > 0 {
@@ -785,6 +788,12 @@ func withSelector(spec map[string]any, cilium bool, change func(selector map[str
 	return spec
 }
 
+func withRuleMore(spec map[string]any, direction string, cilium bool) map[string]any {
+	rules, _ := spec[direction].([]any)
+	spec[direction] = append(rules, anywhereOnPort22(cilium))
+	return spec
+}
+
 func withEachRuleList(spec map[string]any, change func([]any) []any) map[string]any {
 	for _, direction := range []string{"egress", "ingress"} {
 		if rules, ok := spec[direction].([]any); ok {
@@ -803,13 +812,19 @@ func anywhereOnPort22(cilium bool) map[string]any {
 	return map[string]any{"ports": []any{map[string]any{"port": int64(22), "protocol": "TCP"}}}
 }
 
-// editPolicies changes the spec of every network policy in a cluster, and its labels.
+// editedOwner is the controller an edit makes a policy's. The operator writes no owner on
+// a policy and takes none away.
+var editedOwner = metav1.OwnerReference{APIVersion: "v1", Kind: "ConfigMap", Name: "edited", UID: "edited", Controller: ptr.To(true)}
+
+// editPolicies changes the spec of every network policy in a cluster, its labels and
+// its owner.
 func editPolicies(t *testing.T, c *policyCluster, edit func(spec map[string]any, cilium bool) map[string]any) {
 	t.Helper()
 	for _, list := range c.policies(t) {
 		for i := range list.Items {
 			u := &list.Items[i]
 			u.SetLabels(map[string]string{"edited": "true"})
+			u.SetOwnerReferences([]metav1.OwnerReference{editedOwner})
 			spec, _ := u.Object["spec"].(map[string]any)
 			u.Object["spec"] = edit(spec, u.GroupVersionKind() == ciliumNetworkPolicyGVK)
 			if err := c.Update(context.Background(), u); err != nil {
@@ -868,7 +883,8 @@ func settle(obj client.Object, r reconcile.Reconciler) error {
 }
 
 // writtenPolicies reads every network policy in a cluster as the record writes
-// it, by kind and name: whole, but for the metadata the API server sets.
+// it, by kind and name: whole, but for the metadata the API server sets and the owner
+// an edit gives it.
 func writtenPolicies(t *testing.T, c *policyCluster) map[string]map[string]any {
 	t.Helper()
 	out := map[string]map[string]any{}
@@ -877,6 +893,9 @@ func writtenPolicies(t *testing.T, c *policyCluster) map[string]map[string]any {
 			u := &list.Items[i]
 			for _, field := range []string{"creationTimestamp", "generation", "managedFields", "resourceVersion", "uid"} {
 				unstructured.RemoveNestedField(u.Object, "metadata", field)
+			}
+			if reflect.DeepEqual(u.GetOwnerReferences(), []metav1.OwnerReference{editedOwner}) {
+				u.SetOwnerReferences(nil)
 			}
 			name := u.GetKind() + "/" + u.GetName()
 			if _, twice := out[name]; twice {
