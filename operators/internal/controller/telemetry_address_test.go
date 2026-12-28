@@ -12,9 +12,10 @@ import (
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"maps"
 	"net/url"
 	"os"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -123,21 +124,22 @@ func TestStampedEndpointAddressesThePortItsProtocolSpeaks(t *testing.T) {
 }
 
 // telemetryEgressLeg is one rendered policy that opens a path to the collector.
-// open returns the ports that policy opens toward the named namespace.
+// open returns the ports that policy opens toward the named namespace, each with its
+// protocol.
 type telemetryEgressLeg struct {
 	name string
-	open func(t *testing.T, namespace string) []int
+	open func(t *testing.T, namespace string) []string
 }
 
 func telemetryEgressLegs() []telemetryEgressLeg {
 	return []telemetryEgressLeg{
-		{"tenantEgressCiliumRules", func(t *testing.T, ns string) []int {
+		{"tenantEgressCiliumRules", func(t *testing.T, ns string) []string {
 			return ciliumPortsToward(tenantEgressCiliumRules(nil, nil), ns)
 		}},
-		{"gatewayEgressCiliumRules", func(t *testing.T, ns string) []int {
+		{"gatewayEgressCiliumRules", func(t *testing.T, ns string) []string {
 			return ciliumPortsToward(gatewayEgressCiliumRules(), ns)
 		}},
-		{"ensureNetworkPolicy", func(t *testing.T, ns string) []int {
+		{"ensureNetworkPolicy", func(t *testing.T, ns string) []string {
 			p := newPlatform(ctrlTestPlatform, "team")
 			cl := newPolicyClient(t)
 			r := &PlatformReconciler{Client: cl, NetworkEngine: "kubernetes"}
@@ -146,7 +148,7 @@ func telemetryEgressLegs() []telemetryEgressLeg {
 			}
 			return policyPortsToward(fetchPolicy(t, cl, p, "tenant-egress"), ns)
 		}},
-		{"ensureGatewayEgressPolicy", func(t *testing.T, ns string) []int {
+		{"ensureGatewayEgressPolicy", func(t *testing.T, ns string) []string {
 			p := newPlatform(ctrlTestPlatform, "team")
 			cl := newPolicyClient(t)
 			r := &PlatformReconciler{Client: cl, NetworkEngine: "kubernetes"}
@@ -155,7 +157,7 @@ func telemetryEgressLegs() []telemetryEgressLeg {
 			}
 			return policyPortsToward(fetchPolicy(t, cl, p, "gateway-egress"), ns)
 		}},
-		{"ensureFleetNetworkPolicy", func(t *testing.T, ns string) []int {
+		{"ensureFleetNetworkPolicy", func(t *testing.T, ns string) []string {
 			p := newPlatform(ctrlTestPlatform, "team")
 			cl := newPolicyClient(t)
 			r := &AgentFleetReconciler{Client: cl, NetworkEngine: "kubernetes"}
@@ -177,19 +179,19 @@ func TestEveryEgressLegAdmitsTheAddressStamped(t *testing.T) {
 	// of every leg compared against nothing — and half a leg is where a literal
 	// port survives. The leg is held to the whole receiver set, in both
 	// directions: every port the collector receives on must be opened, and no
-	// port it does not receive on may be.
-	want := map[int]bool{}
+	// port it does not receive on may be. Both transports run over TCP.
+	want := map[string]bool{}
 	for _, p := range otlpReceiverPortsFromSpec {
-		want[p] = true
+		want[fmt.Sprintf("%d/TCP", p)] = true
 	}
-	if !want[port] {
+	if !want[fmt.Sprintf("%d/TCP", port)] {
 		t.Fatalf("the operator stamps port %d, which is not a port OTLP assigns any transport; "+
 			"the legs below are compared against the receiver set and this address is outside it", port)
 	}
 
 	for _, leg := range telemetryEgressLegs() {
 		t.Run(leg.name, func(t *testing.T) {
-			got := map[int]bool{}
+			got := map[string]bool{}
 			for _, p := range leg.open(t, namespace) {
 				got[p] = true
 			}
@@ -199,28 +201,18 @@ func TestEveryEgressLegAdmitsTheAddressStamped(t *testing.T) {
 			}
 			for p := range want {
 				if !got[p] {
-					t.Errorf("%s opens %v toward %q and not %d, which the collector receives on; "+
-						"a workload on that transport exports into a closed egress", leg.name, sortedPorts(got), namespace, p)
+					t.Errorf("%s opens %v toward %q and not %s, which the collector receives on; "+
+						"a workload on that transport exports into a closed egress", leg.name, slices.Sorted(maps.Keys(got)), namespace, p)
 				}
 			}
 			for p := range got {
 				if !want[p] {
-					t.Errorf("%s opens %d toward %q, which no OTLP receiver listens on; "+
+					t.Errorf("%s opens %s toward %q, which no OTLP receiver listens on; "+
 						"the rule allows egress to nowhere and reads like a collector that is quiet", leg.name, p, namespace)
 				}
 			}
 		})
 	}
-}
-
-// sortedPorts renders a port set for a failure message in a stable order.
-func sortedPorts(set map[int]bool) []int {
-	out := make([]int, 0, len(set))
-	for p := range set {
-		out = append(out, p)
-	}
-	sort.Ints(out)
-	return out
 }
 
 // notEgressLegs are the functions that name collectorNamespace for a reason
@@ -348,8 +340,8 @@ func forEachPackageFile(t *testing.T, visit func(*ast.File)) {
 	}
 }
 
-func ciliumPortsToward(rules []interface{}, namespace string) []int {
-	var ports []int
+func ciliumPortsToward(rules []interface{}, namespace string) []string {
+	var ports []string
 	for _, rule := range rules {
 		r, _ := rule.(map[string]interface{})
 		eps, ok, _ := unstructured.NestedSlice(r, "toEndpoints")
@@ -373,17 +365,15 @@ func ciliumPortsToward(rules []interface{}, namespace string) []int {
 			list, _, _ := unstructured.NestedSlice(pm, "ports")
 			for _, entry := range list {
 				e, _ := entry.(map[string]interface{})
-				if p, err := strconv.Atoi(fmt.Sprint(e["port"])); err == nil {
-					ports = append(ports, p)
-				}
+				ports = append(ports, fmt.Sprintf("%v/%v", e["port"], e["protocol"]))
 			}
 		}
 	}
 	return ports
 }
 
-func policyPortsToward(np *networkingv1.NetworkPolicy, namespace string) []int {
-	var ports []int
+func policyPortsToward(np *networkingv1.NetworkPolicy, namespace string) []string {
+	var ports []string
 	for _, rule := range np.Spec.Egress {
 		var names bool
 		for _, peer := range rule.To {
@@ -394,11 +384,7 @@ func policyPortsToward(np *networkingv1.NetworkPolicy, namespace string) []int {
 		if !names {
 			continue
 		}
-		for _, p := range rule.Ports {
-			if p.Port != nil {
-				ports = append(ports, int(p.Port.IntVal))
-			}
-		}
+		ports = append(ports, policyPorts(rule.Ports)...)
 	}
 	return ports
 }

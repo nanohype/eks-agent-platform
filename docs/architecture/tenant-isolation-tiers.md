@@ -77,6 +77,9 @@ per-Platform virtual cluster on top of the unchanged host-side provisioning:
   will not drop until the vcluster Application and every host object its syncer created
   are confirmed gone.
 
+The Platform's impersonation grant (`spec.attribution`) is revoked ahead of that whole
+order, so nothing that holds the teardown holds the grant.
+
 **What it buys, and what it doesn't.** vcluster adds **API-server-level** isolation:
 tenant code with a Kubernetes token inside the virtual cluster talks to its own API
 server, not the host's — a control distinct from namespace RBAC/network policy, which

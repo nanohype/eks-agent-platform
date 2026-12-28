@@ -20,7 +20,7 @@ An application holds a route name and a base URL, and speaks the route's wire fo
 
 1. **The gateway is the only place all three guarantees hold at once.** It holds the AWS identity, applies the route's guardrail and rate limit, and records the request. A library cannot enforce any of them — an application that skips the import skips all three, and nothing in the system notices.
 
-2. **Enforcement is a network property here, not a convention.** `gatewayEgressCiliumRules` grants outbound TLS to the gateway's Envoy pods alone. Every other pod in the tenant namespace has no route to a model at all. That is a boundary that holds without asking applications to cooperate.
+2. **Enforcement is a network property here, not a convention.** `gatewayEgressCiliumRules` grants outbound TLS to the gateway's Envoy pods, and the egress policy on the tenant's application and fleet pods opens none of it, so they have no route to a model but the gateway. That is a boundary that holds without asking applications to cooperate. Sandbox pool and session pods are outside it: their own policies open outbound HTTPS for agent tool calls.
 
 3. **It makes the model a configuration value.** Repointing a route at a different model is a CR edit with no application change and no redeploy. An adapter-per-family library inverts this: the model becomes a code dependency, and swapping one means a release.
 

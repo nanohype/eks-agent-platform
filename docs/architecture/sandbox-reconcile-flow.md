@@ -50,7 +50,7 @@ The worker Deployment runs Anthropic's `ant beta:worker` — each pod long-polls
 flowchart LR
   SP["SandboxPool CR"] --> SR["SandboxPoolReconciler"]
   SR --> Dep["worker Deployment<br/>sandbox-&lt;pool&gt;<br/>ant beta:worker"]
-  SR --> NP["NetworkPolicy<br/>sandbox-&lt;pool&gt;<br/>deny ingress · egress DNS + HTTPS"]
+  SR --> NP["NetworkPolicy<br/>sandbox-&lt;pool&gt;<br/>no ingress source · egress DNS + HTTPS"]
   Dep -->|nodeSelector + toleration| Nodes["tainted sandbox node pool<br/>(eks-gitops Karpenter)"]
   Dep -->|long-poll · ANTHROPIC_ENVIRONMENT_KEY| Q["Managed Agents<br/>work queue"]
 ```
@@ -94,7 +94,7 @@ The self-hosted sandbox runs **untrusted code** — agent tool calls — inside 
 | ----------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Pod Security            | Worker pods meet the Pod Security `restricted` profile: `runAsNonRoot`, `seccompProfile: RuntimeDefault`, `allowPrivilegeEscalation: false`, all capabilities dropped.                                                                               |
 | No ServiceAccount token | `automountServiceAccountToken: false` — a compromised tool call holds no in-cluster API credential.                                                                                                                                                  |
-| Network isolation       | A default-deny `NetworkPolicy`: ingress denied entirely; egress only to kube-dns and outbound HTTPS. The cloud instance-metadata endpoint (`169.254.169.254/32`) is excluded from the egress range, so tool calls cannot reach node IAM credentials. |
+| Network isolation       | A default-deny `NetworkPolicy` that admits no ingress source, with egress to kube-dns and outbound HTTPS. The cloud instance-metadata endpoint (`169.254.169.254/32`) is excluded from the egress range, so tool calls cannot reach node IAM credentials. The namespace's `tenant-ingress` and `tenant-egress` select worker pods too, and add their own sources and destinations. |
 | Node isolation          | Worker pods run on a dedicated, tainted node pool — never colocated with operator, system, or other tenant workloads.                                                                                                                                |
 | Key scoping             | Worker pods carry only `ANTHROPIC_ENVIRONMENT_KEY`, scoped to one environment's work queue. The organization API key (`apiKeySecret`) is mounted only into the metrics bridge — never a worker — so agent tool calls cannot reach it.                |
 | Ephemeral workspace     | `/workspace` is an `emptyDir` — nothing persists across a pod restart.                                                                                                                                                                               |
