@@ -263,6 +263,9 @@ func TestWhatComesAndGoesLeavesTheOtherPolicies(t *testing.T) {
 		{"another fleet", func(t *testing.T, run policyRun) { run.start(t, run.fleet.DeepCopy(), run.fleets) }, []string{"fleet-other"}},
 		{"another pool", func(t *testing.T, run policyRun) { run.start(t, run.pool.DeepCopy(), run.pools) }, []string{"sandbox-other", "sandbox-other-metrics"}},
 		{"another session", func(t *testing.T, run policyRun) { run.start(t, run.session.DeepCopy(), run.sessions) }, []string{"session-other"}},
+		{"another fleet, come and gone", func(t *testing.T, run policyRun) { run.startAndStop(t, run.fleet.DeepCopy(), run.fleets) }, []string{"fleet-other"}},
+		{"another pool, come and gone", func(t *testing.T, run policyRun) { run.startAndStop(t, run.pool.DeepCopy(), run.pools) }, []string{"sandbox-other", "sandbox-other-metrics"}},
+		{"another session, come and gone", func(t *testing.T, run policyRun) { run.startAndStop(t, run.session.DeepCopy(), run.sessions) }, []string{"session-other"}},
 		{"a deleted fleet", func(t *testing.T, run policyRun) { run.remove(t, run.fleet) }, ofFleet},
 		{"a deleted pool", func(t *testing.T, run policyRun) { run.remove(t, run.pool) }, ofPool},
 		{"a deleted session", func(t *testing.T, run policyRun) { run.remove(t, run.session) }, ofSession},
@@ -350,6 +353,8 @@ func TestAHeldPlatformPutsItsPoliciesBack(t *testing.T) {
 func TestARefusedPolicyWriteFailsTheReconcile(t *testing.T) {
 	policies := schema.GroupResource{Resource: "networkpolicies"}
 	refusals := map[string]error{
+		"bad request":       apierrors.NewBadRequest("the body does not parse"),
+		"unauthorized":      apierrors.NewUnauthorized("the token has expired"),
 		"forbidden":         apierrors.NewForbidden(policies, "any", errors.New("not allowed")),
 		"invalid":           apierrors.NewInvalid(schema.GroupKind{Kind: "NetworkPolicy"}, "any", nil),
 		"conflict":          apierrors.NewConflict(policies, "any", errors.New("changed meanwhile")),
@@ -357,6 +362,7 @@ func TestARefusedPolicyWriteFailsTheReconcile(t *testing.T) {
 		"not found":         apierrors.NewNotFound(policies, "any"),
 		"too many requests": apierrors.NewTooManyRequests("later", 1),
 		"server timeout":    apierrors.NewServerTimeout(policies, "update", 1),
+		"timeout":           apierrors.NewTimeoutError("request did not complete within requested timeout", 1),
 		"unavailable":       apierrors.NewServiceUnavailable("no leader"),
 		"internal error":    apierrors.NewInternalError(errors.New("a webhook did not answer")),
 	}
@@ -467,6 +473,18 @@ func (run policyRun) start(t *testing.T, obj client.Object, r reconcile.Reconcil
 	}
 }
 
+// startAndStop runs a second workload beside the record's and deletes it again.
+func (run policyRun) startAndStop(t *testing.T, obj client.Object, r reconcile.Reconciler) {
+	t.Helper()
+	run.start(t, obj, r)
+	if err := run.host.Delete(context.Background(), obj); err != nil {
+		t.Fatalf("delete the second %T: %v", obj, err)
+	}
+	if err := settle(obj, r); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // remove deletes an object and has the reconcilers clean up after it.
 func (run policyRun) remove(t *testing.T, obj client.Object) {
 	t.Helper()
@@ -523,6 +541,8 @@ func (run policyRun) wantPhase(t *testing.T, phase string) {
 type policyCluster struct {
 	client.Client
 	kinds map[schema.GroupVersionKind]bool
+	// writes counts the writes of each policy, by kind and name.
+	writes map[string]int
 	// refuse names a policy, by kind and name, whose writes are answered with
 	// refusal.
 	refuse  string
@@ -531,7 +551,7 @@ type policyCluster struct {
 
 // newPolicyCluster builds a cluster that adds what is written in it to written.
 func newPolicyCluster(b *fake.ClientBuilder, written *[]string) *policyCluster {
-	c := &policyCluster{kinds: map[schema.GroupVersionKind]bool{}}
+	c := &policyCluster{kinds: map[schema.GroupVersionKind]bool{}, writes: map[string]int{}}
 	admit := func(gvk schema.GroupVersionKind, name string) error {
 		key := gvk.Kind + "/" + name
 		if strings.HasSuffix(gvk.Kind, "NetworkPolicy") {
@@ -539,6 +559,7 @@ func newPolicyCluster(b *fake.ClientBuilder, written *[]string) *policyCluster {
 				return c.refusal
 			}
 			c.kinds[gvk] = true
+			c.writes[key]++
 		}
 		if !slices.Contains(*written, key) {
 			*written = append(*written, key)
@@ -734,6 +755,19 @@ var policyEdits = map[string]func(spec map[string]any, cilium bool) map[string]a
 			}
 			return rules
 		})
+	},
+	// A policy denies a direction only where it says so, whatever rules it has.
+	"denying less": func(spec map[string]any, cilium bool) map[string]any {
+		if cilium {
+			spec["enableDefaultDeny"] = map[string]any{"egress": false, "ingress": false}
+			return spec
+		}
+		if types, _ := spec["policyTypes"].([]any); len(types) == 1 && types[0] == "Ingress" {
+			spec["policyTypes"] = []any{"Egress"}
+		} else {
+			spec["policyTypes"] = []any{"Ingress"}
+		}
+		return spec
 	},
 }
 

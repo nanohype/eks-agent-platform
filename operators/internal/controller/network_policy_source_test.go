@@ -110,8 +110,10 @@ var policyInputs = []string{
 	"PlatformReconciler.NetworkEngine", "AgentFleetReconciler.NetworkEngine",
 	"PlatformReconciler.IAMCfg.Region", "AgentFleetReconciler.Region",
 	"PlatformReconciler.TenantMetricsScrapers", "scraperRules",
-	// What it is written with.
-	"ciliumNetworkPolicyGVK", "vclusterDNSBackendPorts", "Unstructured.Object",
+	// What it is written with. Nothing of the policy in place is among it: the egress
+	// rules read are the writer's own, to which it adds more.
+	"Unstructured.SetGroupVersionKind", "Unstructured.SetName", "Unstructured.SetNamespace", "Unstructured.SetLabels",
+	"NetworkPolicy.Spec.Egress", "ciliumNetworkPolicyGVK", "vclusterDNSBackendPorts",
 	"PlatformReconciler.Client", "AgentFleetReconciler.Client", "SandboxPoolReconciler.Client", "AgentSandboxReconciler.Client",
 	"isNoKindMatch", "fmt.Errorf", "strconv.Itoa", "strings.Contains",
 }
@@ -169,9 +171,11 @@ func TestEveryInputOfAPolicyIsListed(t *testing.T) {
 	}
 }
 
-// inputsOf is what a file's functions read through their receiver and parameters, each
-// field by the type it is read from, the package's variables they use, and the functions
-// they call.
+// inputsOf is what a file's functions read through their receiver and parameters, and
+// through each object they declare, by the type it is read from, the package's variables
+// they use, and the functions they call. An object they declare is the policy they write.
+// A client fills it with what is in place, so a policy that keeps some of that, or is
+// left alone because of it, depends on it.
 func inputsOf(f *ast.File, variables map[string]bool) []string {
 	isOurAPI := func(path string) bool { return strings.Contains(path, "/operators/api/") }
 	isKubernetes := func(path string) bool {
@@ -204,6 +208,32 @@ func inputsOf(f *ast.File, variables map[string]bool) []string {
 				typed[name.Name] = of[strings.LastIndex(of, ".")+1:]
 			}
 		}
+		// What an assignment or a call puts something in.
+		written := map[ast.Expr]bool{}
+		ast.Inspect(fn.Body, func(n ast.Node) bool {
+			switch x := n.(type) {
+			case *ast.AssignStmt:
+				for i, to := range x.Lhs {
+					written[to] = true
+					name, isName := to.(*ast.Ident)
+					if !isName || len(x.Lhs) != len(x.Rhs) {
+						continue
+					}
+					if made, ok := x.Rhs[i].(*ast.UnaryExpr); ok && made.Op == token.AND {
+						if object, ok := made.X.(*ast.CompositeLit); ok {
+							of := types.ExprString(object.Type)
+							typed[name.Name] = of[strings.LastIndex(of, ".")+1:]
+						}
+					}
+				}
+			case *ast.CallExpr:
+				switch types.ExprString(x.Fun) {
+				case "unstructured.SetNestedField", "unstructured.RemoveNestedField":
+					written[x.Args[0]] = true
+				}
+			}
+			return true
+		})
 		ast.Inspect(fn.Body, func(n ast.Node) bool {
 			switch x := n.(type) {
 			case *ast.Ident:
@@ -214,6 +244,8 @@ func inputsOf(f *ast.File, variables map[string]bool) []string {
 				root, field, _ := strings.Cut(types.ExprString(x), ".")
 				path := packages[root]
 				switch {
+				case written[x]:
+					return false
 				case typed[root] != "":
 					out = append(out, typed[root]+"."+field)
 				case path != "" && !isKubernetes(path) && !isOurAPI(path):
