@@ -75,7 +75,7 @@ func ParseTenantMetricsScrapers(raw string) ([]MetricsScraper, error) {
 	// to null decodes as no list, which reads as every port, so it is found here.
 	var fields []map[string]json.RawMessage
 	if err := json.Unmarshal([]byte(raw), &fields); err != nil {
-		return nil, fmt.Errorf("not a JSON array of objects: %w", err)
+		return nil, fmt.Errorf("not a JSON array of objects: %w", err) //coverage:ignore unreachable — the same text decoded above as a list of objects
 	}
 	var errs field.ErrorList
 	for i, s := range scrapers {

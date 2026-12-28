@@ -146,8 +146,8 @@ the only project that admits the chart's `spec.source.repoURL`. The Platform's
 chart's repository nor the kinds only the chart needs.
 
 **ArgoCD is a hard prerequisite for this tier.** The host-tier `ensureAppProject`
-tolerates ArgoCD being absent (`isNoKindMatch` → skip,
-`platform_reconcile.go:169`), because namespace isolation does not need it. The
+tolerates ArgoCD being absent (`isNoKindMatch` → skip, in
+`platform_controller.go`'s step loop), because namespace isolation does not need it. The
 vcluster tier does: no ArgoCD, no way to install the vcluster or register its
 destination. On a cluster without the ArgoCD CRDs, a Platform requesting
 `isolation: vcluster` must go to a `Failed`/degraded phase with a clear condition —
@@ -639,7 +639,7 @@ than inheriting a number from this ADR.
 - Upstream: [loft-sh/vcluster](https://github.com/loft-sh/vcluster),
   [EKS Pod Identity integration](https://www.vcluster.com/docs/vcluster/third-party-integrations/pod-identity/eks-pod-identity),
   chart repo `https://charts.loft.sh`.
-- Implementation: `operators/internal/controller/vcluster.go` + `vcluster_naming.go`,
-  the `vcluster` values block in `charts/operator/values.yaml`, and the conformance
-  suites `operators/test/conformance/platform_vcluster_test.go` +
-  `agentfleet_vcluster_test.go`.
+- Implementation: `operators/internal/controller/vcluster.go` + `vcluster_naming.go` +
+  `vcluster_network_policy.go`, the `vcluster` values block in
+  `charts/operator/values.yaml`, and the conformance suites
+  `operators/test/conformance/platform_vcluster_test.go` + `agentfleet_vcluster_test.go`.

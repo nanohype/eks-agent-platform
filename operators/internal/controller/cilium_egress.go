@@ -19,22 +19,6 @@ import (
 // "cilium" — the CNI on every cluster this operator runs on).
 const NetworkEngineCilium = "cilium"
 
-// collectorNamespace is where the OTel collector gateway runs, and therefore
-// the only namespace a workload's OTLP egress rule may name.
-//
-// It is a constant shared by every policy that opens OTLP rather than a
-// literal repeated per rule: telemetry failing is silent by construction —
-// pods stay healthy, the collector stays healthy, and nothing arrives — so a
-// single rule naming the wrong namespace has no symptom to notice. One
-// definition is checkable against the catalog; four literals are not.
-const collectorNamespace = "monitoring"
-
-// OTLP receiver ports on that collector: gRPC and HTTP.
-const (
-	otlpGRPCPort = 4317
-	otlpHTTPPort = 4318
-)
-
 // The wire ports of the datastore kinds that speak their own protocol.
 //
 // A tenant declares its stateful substrate in spec.datastores, the
@@ -320,17 +304,18 @@ func tenantEgressCiliumRules(datastorePorts []int, serviceFQDNs []string) []inte
 }
 
 // gatewayEgressCiliumRules is the extra egress the model gateway's Envoy needs
-// and no other tenant pod may have: outbound TLS, which is how it reaches
-// Bedrock.
+// and the tenant's application and fleet pods may not have: outbound TLS, which
+// is how it reaches Bedrock.
 //
 // It is a separate policy rather than another entry in the tenant allow-list
 // because network policies are additive. Selecting only the Envoy pods gives the
 // gateway outbound TLS while leaving every application pod without it — so the
-// gateway is the *only* path to a model, enforced by the network rather than by
-// asking applications to use it, as long as no application pod wears the proxy
-// labels (see ensureGatewayEgressPolicy). Adding this rule to the shared tenant
-// list instead would hand every pod a direct route to Bedrock and reduce the
-// gateway to a convention.
+// gateway is an application's *only* path to a model, enforced by the network
+// rather than by asking applications to use it, as long as no application pod
+// wears the proxy labels (see ensureGatewayEgressPolicy, and there too for the
+// sandbox pods that have a path of their own). Adding this rule to the shared
+// tenant list instead would hand every pod a direct route to Bedrock and reduce
+// the gateway to a convention.
 //
 // Scoped to 443 rather than a Bedrock FQDN: with the model plane on PrivateLink
 // the endpoint resolves to an in-VPC address, and FQDN matching would depend on

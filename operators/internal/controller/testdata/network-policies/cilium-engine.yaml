@@ -1,0 +1,146 @@
+# The network policies the operator writes on the cilium engine alone.
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: tenant-egress
+  namespace: tenants-acme
+  labels:
+    agents.nanohype.dev/persona: generic
+    agents.nanohype.dev/platform: acme
+    agents.nanohype.dev/tenant: team
+    app.kubernetes.io/component: tenant
+    app.kubernetes.io/managed-by: eks-agent-platform
+    app.kubernetes.io/part-of: eks-agent-platform
+    platform.nanohype.dev/environment: production
+    platform.nanohype.dev/team: team
+spec:
+  # Every pod in the tenant namespace.
+  endpointSelector: {matchLabels: {}}
+  egress:
+    # The host's DNS, through Cilium's proxy: the toFQDNs rule below matches nothing
+    # unless the proxy reads the answers.
+    - toEndpoints:
+        - {matchLabels: {"k8s:io.kubernetes.pod.namespace": kube-system, "k8s:k8s-app": kube-dns}}
+      toPorts:
+        - ports: [{port: "53", protocol: UDP}, {port: "53", protocol: TCP}]
+          rules: {dns: [{matchPattern: "*"}]}
+    # The Platform's model gateway, in this namespace.
+    - toEndpoints:
+        - matchLabels:
+            "k8s:app.kubernetes.io/component": proxy
+            "k8s:app.kubernetes.io/managed-by": envoy-gateway
+            "k8s:app.kubernetes.io/name": envoy
+      toPorts: [{ports: [{port: "8080", protocol: TCP}]}]
+    # The OpenTelemetry collector, over gRPC and HTTP.
+    - toEndpoints: [{matchLabels: {"k8s:io.kubernetes.pod.namespace": monitoring}}]
+      toPorts: [{ports: [{port: "4317", protocol: TCP}, {port: "4318", protocol: TCP}]}]
+    # EKS Pod Identity's credential endpoint, which Cilium sees as the host.
+    - toEntities: [host]
+      toPorts: [{ports: [{port: "80", protocol: TCP}]}]
+    # The declared datastores that speak their own protocol: relational, cache and
+    # stream, by port, since the operator does not know their addresses.
+    - toEntities: [all]
+      toPorts:
+        - ports:
+            - {port: "5432", protocol: TCP}
+            - {port: "6379", protocol: TCP}
+            - {port: "9098", protocol: TCP}
+    # The AWS services the Platform declares a need for, by name: Bedrock answers on the
+    # same port, and this policy does not open it.
+    - toFQDNs:
+        - {matchName: s3.us-west-2.amazonaws.com}
+        - {matchPattern: "*.s3.us-west-2.amazonaws.com"}
+        - {matchName: dynamodb.us-west-2.amazonaws.com}
+        - {matchName: sqs.us-west-2.amazonaws.com}
+        - {matchName: secretsmanager.us-west-2.amazonaws.com}
+        - {matchName: email.us-west-2.amazonaws.com}
+        - {matchName: scheduler.us-west-2.amazonaws.com}
+      toPorts: [{ports: [{port: "443", protocol: TCP}]}]
+---
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: fleet-workers
+  namespace: tenants-acme
+  labels:
+    agents.nanohype.dev/fleet: workers
+    agents.nanohype.dev/platform: acme
+    app.kubernetes.io/managed-by: eks-agent-platform
+spec:
+  # The fleet's pods.
+  endpointSelector: {matchLabels: {agents.nanohype.dev/fleet: workers}}
+  # Cilium reads an empty list as no rule on ingress at all. What holds the fleet there is
+  # tenant-ingress, which selects every pod in the namespace.
+  ingress: []
+  egress:
+    # The host's DNS, through Cilium's proxy: the toFQDNs rule below matches nothing
+    # unless the proxy reads the answers.
+    - toEndpoints:
+        - {matchLabels: {"k8s:io.kubernetes.pod.namespace": kube-system, "k8s:k8s-app": kube-dns}}
+      toPorts:
+        - ports: [{port: "53", protocol: UDP}, {port: "53", protocol: TCP}]
+          rules: {dns: [{matchPattern: "*"}]}
+    # The Platform's model gateway, in this namespace.
+    - toEndpoints:
+        - matchLabels:
+            "k8s:app.kubernetes.io/component": proxy
+            "k8s:app.kubernetes.io/managed-by": envoy-gateway
+            "k8s:app.kubernetes.io/name": envoy
+      toPorts: [{ports: [{port: "8080", protocol: TCP}]}]
+    # The OpenTelemetry collector, over gRPC and HTTP.
+    - toEndpoints: [{matchLabels: {"k8s:io.kubernetes.pod.namespace": monitoring}}]
+      toPorts: [{ports: [{port: "4317", protocol: TCP}, {port: "4318", protocol: TCP}]}]
+    # EKS Pod Identity's credential endpoint, which Cilium sees as the host.
+    - toEntities: [host]
+      toPorts: [{ports: [{port: "80", protocol: TCP}]}]
+    # The declared datastores that speak their own protocol: relational, cache and
+    # stream, by port, since the operator does not know their addresses.
+    - toEntities: [all]
+      toPorts:
+        - ports:
+            - {port: "5432", protocol: TCP}
+            - {port: "6379", protocol: TCP}
+            - {port: "9098", protocol: TCP}
+    # The AWS services the Platform declares a need for, by name: Bedrock answers on the
+    # same port, and this policy does not open it.
+    - toFQDNs:
+        - {matchName: s3.us-west-2.amazonaws.com}
+        - {matchPattern: "*.s3.us-west-2.amazonaws.com"}
+        - {matchName: dynamodb.us-west-2.amazonaws.com}
+        - {matchName: sqs.us-west-2.amazonaws.com}
+        - {matchName: secretsmanager.us-west-2.amazonaws.com}
+        - {matchName: email.us-west-2.amazonaws.com}
+        - {matchName: scheduler.us-west-2.amazonaws.com}
+      toPorts: [{ports: [{port: "443", protocol: TCP}]}]
+---
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: gateway-egress
+  namespace: tenants-acme
+  labels:
+    agents.nanohype.dev/persona: generic
+    agents.nanohype.dev/platform: acme
+    agents.nanohype.dev/tenant: team
+    app.kubernetes.io/component: tenant
+    app.kubernetes.io/managed-by: eks-agent-platform
+    app.kubernetes.io/part-of: eks-agent-platform
+    platform.nanohype.dev/environment: production
+    platform.nanohype.dev/team: team
+spec:
+  # The model gateway's Envoy proxy, by the labels Envoy Gateway gives it.
+  endpointSelector:
+    matchLabels:
+      "k8s:app.kubernetes.io/component": proxy
+      "k8s:app.kubernetes.io/managed-by": envoy-gateway
+      "k8s:app.kubernetes.io/name": envoy
+  egress:
+    # Bedrock, on any address: over PrivateLink it answers inside the VPC.
+    - toEntities: [all]
+      toPorts: [{ports: [{port: "443", protocol: TCP}]}]
+    # Envoy Gateway's control plane, which configures the proxy.
+    - toEndpoints: [{matchLabels: {"k8s:io.kubernetes.pod.namespace": envoy-gateway-system}}]
+      toPorts: [{ports: [{port: "18000", protocol: TCP}]}]
+    # The OpenTelemetry collector, over gRPC and HTTP.
+    - toEndpoints: [{matchLabels: {"k8s:io.kubernetes.pod.namespace": monitoring}}]
+      toPorts: [{ports: [{port: "4317", protocol: TCP}, {port: "4318", protocol: TCP}]}]

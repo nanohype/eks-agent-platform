@@ -96,31 +96,14 @@ func TestTheChartAndTheBinaryDefaultToTheSameScrapers(t *testing.T) {
 // not, and every Platform namespace would then admit whatever that is. Read
 // from main.go's syntax, since main cannot be run here.
 func TestTheParsedScrapersReachThePlatformReconciler(t *testing.T) {
-	f, err := parser.ParseFile(token.NewFileSet(), "main.go", nil, 0)
-	if err != nil {
-		t.Fatalf("parse main.go: %v", err)
-	}
+	f := parseMain(t)
 	var parsed string
-	var given []ast.Expr
 	ast.Inspect(f, func(n ast.Node) bool {
-		switch n := n.(type) {
-		case *ast.AssignStmt:
-			if len(n.Rhs) == 1 && len(n.Lhs) > 0 {
-				if call, ok := n.Rhs[0].(*ast.CallExpr); ok {
-					if fn, ok := call.Fun.(*ast.Ident); ok && fn.Name == "tenantMetricsScrapersFrom" {
-						if id, ok := n.Lhs[0].(*ast.Ident); ok {
-							parsed = id.Name
-						}
-					}
-				}
-			}
-		case *ast.CompositeLit:
-			if sel, ok := n.Type.(*ast.SelectorExpr); ok && sel.Sel.Name == "PlatformReconciler" {
-				for _, elt := range n.Elts {
-					if kv, ok := elt.(*ast.KeyValueExpr); ok {
-						if key, ok := kv.Key.(*ast.Ident); ok && key.Name == "TenantMetricsScrapers" {
-							given = append(given, kv.Value)
-						}
+		if n, ok := n.(*ast.AssignStmt); ok && len(n.Rhs) == 1 && len(n.Lhs) > 0 {
+			if call, ok := n.Rhs[0].(*ast.CallExpr); ok {
+				if fn, ok := call.Fun.(*ast.Ident); ok && fn.Name == "tenantMetricsScrapersFrom" {
+					if id, ok := n.Lhs[0].(*ast.Ident); ok {
+						parsed = id.Name
 					}
 				}
 			}
@@ -130,10 +113,74 @@ func TestTheParsedScrapersReachThePlatformReconciler(t *testing.T) {
 	if parsed == "" {
 		t.Fatal("main.go assigns tenantMetricsScrapersFrom's result to nothing this test can find")
 	}
-	if len(given) != 1 {
-		t.Fatalf("main.go builds the PlatformReconciler with %d TenantMetricsScrapers field(s), want exactly 1", len(given))
+	if n := assignments(f, parsed); n != 1 {
+		t.Errorf("main.go assigns %s %d times, want once, as it is parsed", parsed, n)
 	}
-	if id, ok := given[0].(*ast.Ident); !ok || id.Name != parsed {
-		t.Errorf("the PlatformReconciler is built with TenantMetricsScrapers from %T, want the list main parsed into %q", given[0], parsed)
+	assertBuiltWith(t, f, "PlatformReconciler", "TenantMetricsScrapers", parsed)
+}
+
+// parseMain reads main.go's syntax, for what main hands on and no test can run.
+func parseMain(t *testing.T) *ast.File {
+	t.Helper()
+	f, err := parser.ParseFile(token.NewFileSet(), "main.go", nil, 0)
+	if err != nil {
+		t.Fatalf("parse main.go: %v", err)
+	}
+	return f
+}
+
+// assignments counts how often a file assigns a variable, or the field of anything that
+// has one of that name.
+func assignments(f *ast.File, name string) int {
+	n := 0
+	ast.Inspect(f, func(node ast.Node) bool {
+		if assign, ok := node.(*ast.AssignStmt); ok {
+			for _, to := range assign.Lhs {
+				switch to := to.(type) {
+				case *ast.Ident:
+					if to.Name == name {
+						n++
+					}
+				case *ast.SelectorExpr:
+					if to.Sel.Name == name {
+						n++
+					}
+				}
+			}
+		}
+		return true
+	})
+	return n
+}
+
+// assertBuiltWith holds main.go to building a reconciler once, with a field taken from
+// the variable given, and to setting that field nowhere else.
+func assertBuiltWith(t *testing.T, f *ast.File, reconciler, field, variable string) {
+	t.Helper()
+	var given []ast.Expr
+	ast.Inspect(f, func(n ast.Node) bool {
+		lit, ok := n.(*ast.CompositeLit)
+		if !ok {
+			return true
+		}
+		if sel, ok := lit.Type.(*ast.SelectorExpr); ok && sel.Sel.Name == reconciler {
+			for _, elt := range lit.Elts {
+				if kv, ok := elt.(*ast.KeyValueExpr); ok {
+					if key, ok := kv.Key.(*ast.Ident); ok && key.Name == field {
+						given = append(given, kv.Value)
+					}
+				}
+			}
+		}
+		return true
+	})
+	if len(given) != 1 {
+		t.Fatalf("main.go builds the %s with %d %s field(s), want exactly 1", reconciler, len(given), field)
+	}
+	if id, ok := given[0].(*ast.Ident); !ok || id.Name != variable {
+		t.Errorf("the %s is built with %s from %T, want %q", reconciler, field, given[0], variable)
+	}
+	if n := assignments(f, field); n != 0 {
+		t.Errorf("main.go sets %s %d more time(s) after it builds the reconcilers", field, n)
 	}
 }

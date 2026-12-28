@@ -139,29 +139,8 @@ func TestBoundedConditionMessageFitsTheCondition(t *testing.T) {
 // API server holds a condition's message to, in every CRD whose status carries
 // conditions, so a message is cut only when the write would be refused.
 func TestConditionMessageMaxIsEveryCRDsLimit(t *testing.T) {
-	paths, err := filepath.Glob(filepath.Join("..", "..", "config", "crd", "bases", "*.yaml"))
-	if err != nil || len(paths) == 0 {
-		t.Fatalf("found no CRDs under config/crd/bases (%v)", err)
-	}
 	checked := 0
-	for _, path := range paths {
-		raw, err := os.ReadFile(path)
-		if err != nil {
-			t.Fatalf("read %s: %v", path, err)
-		}
-		var crd struct {
-			Spec struct {
-				Versions []struct {
-					Name   string `json:"name"`
-					Schema struct {
-						OpenAPIV3Schema schemaNode `json:"openAPIV3Schema"`
-					} `json:"schema"`
-				} `json:"versions"`
-			} `json:"spec"`
-		}
-		if err := yaml.Unmarshal(raw, &crd); err != nil {
-			t.Fatalf("parse %s: %v", path, err)
-		}
+	for _, crd := range readCRDs(t) {
 		for _, v := range crd.Spec.Versions {
 			conditions, ok := v.Schema.OpenAPIV3Schema.Properties["status"].Properties["conditions"]
 			if !ok {
@@ -171,7 +150,7 @@ func TestConditionMessageMaxIsEveryCRDsLimit(t *testing.T) {
 			limit := conditions.Items.Properties["message"].MaxLength
 			if limit == nil || *limit != conditionMessageMax {
 				t.Errorf("%s %s: a condition's message is held to %v characters, and the operator cuts at %d",
-					filepath.Base(path), v.Name, limit, conditionMessageMax)
+					crd.Spec.Names.Kind, v.Name, limit, conditionMessageMax)
 			}
 		}
 	}
@@ -180,11 +159,61 @@ func TestConditionMessageMaxIsEveryCRDsLimit(t *testing.T) {
 	}
 }
 
-// schemaNode is the part of an OpenAPI schema TestConditionMessageMaxIsEveryCRDsLimit walks.
+// crd is the part of a CustomResourceDefinition the tests read.
+type crd struct {
+	Spec struct {
+		Names struct {
+			Kind string `json:"kind"`
+		} `json:"names"`
+		Versions []struct {
+			Name   string `json:"name"`
+			Schema struct {
+				OpenAPIV3Schema schemaNode `json:"openAPIV3Schema"`
+			} `json:"schema"`
+		} `json:"versions"`
+	} `json:"spec"`
+}
+
+// schemaNode is the part of an OpenAPI schema the tests walk.
 type schemaNode struct {
-	Properties map[string]schemaNode `json:"properties"`
-	Items      *schemaNode           `json:"items"`
-	MaxLength  *int                  `json:"maxLength"`
+	Type                 string                `json:"type"`
+	Enum                 []any                 `json:"enum"`
+	Properties           map[string]schemaNode `json:"properties"`
+	AdditionalProperties *schemaNode           `json:"additionalProperties"`
+	Items                *schemaNode           `json:"items"`
+	MaxLength            *int                  `json:"maxLength"`
+}
+
+// readCRDs reads every CRD the module generates.
+func readCRDs(t *testing.T) []crd {
+	t.Helper()
+	paths, err := filepath.Glob(filepath.Join("..", "..", "config", "crd", "bases", "*.yaml"))
+	if err != nil || len(paths) == 0 {
+		t.Fatalf("found no CRDs under config/crd/bases (%v)", err)
+	}
+	out := make([]crd, len(paths))
+	for i, path := range paths {
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatalf("read %s: %v", path, err)
+		}
+		if err := yaml.Unmarshal(raw, &out[i]); err != nil {
+			t.Fatalf("parse %s: %v", path, err)
+		}
+	}
+	return out
+}
+
+// crdSchema is the schema of a kind's one version.
+func crdSchema(t *testing.T, kind string) schemaNode {
+	t.Helper()
+	for _, crd := range readCRDs(t) {
+		if crd.Spec.Names.Kind == kind && len(crd.Spec.Versions) == 1 {
+			return crd.Spec.Versions[0].Schema.OpenAPIV3Schema
+		}
+	}
+	t.Fatalf("no CRD declares %s in one version", kind)
+	return schemaNode{}
 }
 
 // TestUpsertConditionCutsEveryMessageToFit: every condition the operator
