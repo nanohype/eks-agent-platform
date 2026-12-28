@@ -10,6 +10,7 @@ import (
 	"context"
 	"fmt"
 	"path"
+	"reflect"
 	"slices"
 	"testing"
 	"time"
@@ -288,15 +289,16 @@ func TestEnsureAppProjectScopesTheTenant(t *testing.T) {
 // TestEnsureAppProjectDeniesTheSameKindsOnTheVClusterTier: the deny list is the
 // project's, so it binds an Application whichever destination it syncs to,
 // the vcluster tier's virtual cluster among them. A vcluster Platform's
-// project carries the same list as a namespace one. It admits no cluster-scoped
-// kind, which Argo CD would let an Application write on the host as well as in
-// the vcluster, and not the vcluster chart's repository, which syncs through a
-// project of its own.
+// project carries the same list as a namespace one. With Argo CD's sync
+// impersonation on it admits every cluster-scoped kind, since its one destination
+// is the tenant's own vcluster. It does not admit the vcluster chart's
+// repository, which syncs through a project of its own.
 func TestEnsureAppProjectDeniesTheSameKindsOnTheVClusterTier(t *testing.T) {
 	p := newHoldPlatform()
 	p.Spec.Isolation = isolationVCluster
-	r := newHoldReconciler(t, p)
-	r.VClusterCfg = VClusterConfig{ChartRepoURL: "https://charts.loft.sh", ChartVersion: "0.36.1"}
+	s := syncIdentityScheme(t)
+	r := &PlatformReconciler{Client: fake.NewClientBuilder().WithScheme(s).WithObjects(p.DeepCopy(), argoCDSettings("true")).Build(),
+		Scheme: s, VClusterCfg: VClusterConfig{ChartRepoURL: "https://charts.loft.sh", ChartVersion: "0.36.1"}}
 	if err := r.ensureAppProject(context.Background(), p); err != nil {
 		t.Fatalf("ensureAppProject: %v", err)
 	}
@@ -306,18 +308,13 @@ func TestEnsureAppProjectDeniesTheSameKindsOnTheVClusterTier(t *testing.T) {
 		t.Fatalf("get AppProject: %v", err)
 	}
 	dests, _, _ := unstructured.NestedSlice(ap.Object, "spec", "destinations")
-	servers := make([]string, 0, len(dests))
-	for _, raw := range dests {
-		d, _ := raw.(map[string]interface{})
-		s, _ := d["server"].(string)
-		servers = append(servers, s)
-	}
-	if !slices.Contains(servers, vclusterInClusterServer(p)) {
-		t.Fatalf("the vcluster tier's project has no destination for its virtual cluster, %s: %v", vclusterInClusterServer(p), servers)
+	if want := []interface{}{map[string]interface{}{"server": vclusterInClusterServer(p), "namespace": "*"}}; !reflect.DeepEqual(dests, want) {
+		t.Fatalf("the vcluster tier's project has destinations %v, want the tenant's own vcluster alone, %v: it admits every cluster-scoped kind", dests, want)
 	}
 	assertTenantDenyList(t, ap)
-	if crw, _, _ := unstructured.NestedSlice(ap.Object, "spec", "clusterResourceWhitelist"); len(crw) != 0 {
-		t.Errorf("the vcluster tier's project admits cluster-scoped kinds %v, want none", crw)
+	crw, _, _ := unstructured.NestedSlice(ap.Object, "spec", "clusterResourceWhitelist")
+	if want := []interface{}{map[string]interface{}{"group": "*", "kind": "*"}}; !reflect.DeepEqual(crw, want) {
+		t.Errorf("the vcluster tier's project admits cluster-scoped kinds %v, want every kind, %v", crw, want)
 	}
 	repos, _, _ := unstructured.NestedStringSlice(ap.Object, "spec", "sourceRepos")
 	if slices.Contains(repos, r.VClusterCfg.ChartRepoURL) {

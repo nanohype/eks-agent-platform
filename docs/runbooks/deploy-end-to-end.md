@@ -223,7 +223,7 @@ The order:
    entry for each destination its Applications use, or a catch-all as its last entry.
 4. In landing-zone's `cluster-bootstrap`, set Argo CD's
    `configs.cm."application.sync.impersonation.enabled"` to `"true"` and apply it. The
-   switch only narrows what a sync may write, so it waits on nothing past step 3. For
+   switch narrows what a sync may write, so it waits on nothing past step 3. For
    every tenant Application it closes:
    - binding itself `edit` or `admin`, or any role whose grants it does not hold, since
      Kubernetes' escalation check holds every Role and RoleBinding a sync writes within
@@ -231,6 +231,20 @@ The order:
    - writing an External Secrets kind through a project that admits one, such as a
      shared `platform`, since those grants hold none. A Platform's own AppProject
      denies them with the switch on or off.
+
+   On the vcluster tier it also opens one thing. At its next pass over each Platform,
+   about a minute later, the operator has the Platform's project admit every
+   cluster-scoped kind, which then lands in the tenant's own vcluster alone
+   ([threat model](../adr/0003-threat-model.md#tenant-attacks-operator)). Where the
+   switch is already on, the first pass after step 1's upgrade does it. Each
+   vcluster-tier Platform says whether its project does, as of its last pass, and if
+   not, why:
+
+   ```bash
+   kubectl --context <cluster> get platforms.platform.nanohype.dev -A -o json \
+     | jq -r '.items[] | .metadata.name as $platform | .status.conditions[]?
+       | select(.type == "ClusterScopedKindsAdmitted") | "\($platform): \(.status), \(.message)"'
+   ```
 5. Sync a tenant's Application and a platform add-on's, and confirm both succeed. A
    tenant Application that writes a kind outside the tenant-sync ClusterRole now
    fails with a forbidden error naming the kind. Widen the role with a ClusterRole
@@ -259,8 +273,70 @@ The order:
    - Cilium or External Secrets kind written directly through the API, which the
      Platform's AppProject already refuses its Applications.
 
-To back out the switch, set it to `"false"`, and Argo CD syncs with its controller's
-rights again.
+To back out the switch:
+
+1. Change no Application's destination or project from here until step 5 prints
+   nothing. With the switch off Argo CD syncs with its controller's rights again, so
+   while a tenant's project still admits cluster-scoped kinds, an Application in it that
+   names the host can write any of them there.
+2. Wait until this prints nothing. It lists each Application that names another cluster
+   from a project still admitting those kinds. The operator empties such a project's
+   list at its next pass:
+
+   ```bash
+   kubectl --context <cluster> -n argocd get applications.argoproj.io,appprojects.argoproj.io -o json \
+     | jq -r '([.items[] | select(.kind == "AppProject" and ((.spec.clusterResourceWhitelist // []) | length > 0)
+           and any(.spec.destinationServiceAccounts[]?; .defaultServiceAccount | endswith(":argocd-no-access")))
+         | {key: .metadata.name, value: .spec.destinations[0].server}] | from_entries) as $open
+       | .items[] | select(.kind == "Application") | $open[.spec.project // ""] as $own | .spec.destination as $to
+       | select($own and (if ($to.server // "") == "" then $to.name != ($own | split(".")[1])
+           else ($to.server | sub("/+$"; "")) != $own end)) | .metadata.name'
+   ```
+3. Restart Argo CD's application controller. Each attempt of a sync goes by the project
+   as it was when the attempt began, and looks at the switch only once it has rendered.
+   So an attempt on the host that began before the operator emptied the list would write
+   there if the switch went off while it rendered. This prints each pod it deletes and
+   returns once they are gone, and their attempts with them. The new pods go by the
+   projects as they are. If it prints no pod, Argo CD's controller has another label
+   here and is still running, so find its pods and delete those:
+
+   ```bash
+   kubectl --context <cluster> -n argocd delete pods \
+     -l app.kubernetes.io/name=argocd-application-controller
+   ```
+4. Set the switch to `"false"` and apply it.
+5. Wait until this prints nothing. It lists each Platform's project still admitting
+   cluster-scoped kinds. It reads the projects themselves, since a Platform's condition
+   is as old as its last pass, and knows one by the account that only the operator
+   names, since a label can be changed by hand. If another operator pod has taken over
+   since step 4, run it once more a few minutes later: the pod before it may still have
+   opened a list, which the next pass empties:
+
+   ```bash
+   kubectl --context <cluster> -n argocd get appprojects.argoproj.io -o json \
+     | jq -r '.items[] | select(((.spec.clusterResourceWhitelist // []) | length > 0)
+         and any(.spec.destinationServiceAccounts[]?; .defaultServiceAccount | endswith(":argocd-no-access")))
+       | .metadata.name'
+   ```
+
+The operator passes over a Platform about a minute after its last pass, up to about 17
+minutes after one that failed, and empties the list before any step whose failure ends
+the pass. An operator run with `--disable-aws` makes no pass of its own after the
+switch. A restarted operator passes over every Platform straight away.
+
+A project still listed after that has no pass coming. Its
+`agents.nanohype.dev/platform` label no longer names its Platform, which the operator's
+log and an `AppProjectNotOwned` event say, or its Platform is gone. Empty its list by
+hand, then delete the project or put its label back:
+
+```bash
+kubectl --context <cluster> -n argocd patch appprojects.argoproj.io <project> \
+  --type merge -p '{"spec":{"clusterResourceWhitelist":[]}}'
+```
+
+While a project's list is empty, a tenant Application that ships a cluster-scoped kind
+fails every sync, its other objects included. Deleting the Application removes its
+namespaced objects and leaves the cluster-scoped ones in the vcluster.
 
 ### B3. Deploy tenants through the portal
 

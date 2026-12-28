@@ -31,17 +31,19 @@ addition or removal fails, and the reviewer decides which it is. The inventory
 is the record of that decision.
 
 WHAT IT DOES
-    1. reads the pinned chart repo + version out of charts/operator/values.yaml
-       — the same pin the operator hands ArgoCD, so the gate cannot drift from
-       what ships;
+    1. reads the pinned chart repo + version from the arguments the operator
+       chart's Deployment passes the operator, which names them in every
+       vcluster's Application, so the gate cannot drift from what ships — and
+       requires that version of an operator given none (operators/cmd/main.go);
     2. exports the operator's own values through TestExportVClusterValues, which
        calls buildVClusterValues rather than restating it;
-    3. renders the chart against them, failing on a non-zero helm exit. It
-       renders for the minor of the org's EKS cluster version target, which
-       renovate.json states as the range it holds the eval-runner image's
-       kubectl to. The chart's templates branch on the cluster's version, so its
-       host Role's grants can differ by minor, and helm's own default is the
-       Kubernetes its client was built against, which moves with helm;
+    3. renders the chart against them, with its crds directory as Argo CD does,
+       failing on a non-zero helm exit. It renders for the minor of the org's EKS
+       cluster version target, which renovate.json states as the range it holds
+       the eval-runner image's kubectl to. The chart's templates branch on the
+       cluster's version, so its host Role's grants can differ by minor, and
+       helm's own default is the Kubernetes its client was built against, which
+       moves with helm;
     4. diffs the rendered (apiVersion, kind, name) set against
        scripts/vcluster-render-inventory.txt;
     5. holds the vcluster Application's Argo CD sync identity to the render.
@@ -53,7 +55,16 @@ WHAT IT DOES
        object's kind, and nothing else, so it holds no more than the chart it
        installs needs. It must not be aggregated, since the API server would
        replace its rules with those of every ClusterRole its selector matches.
-       The ClusterRoles the operator binds must be the ones the chart ships.
+       The ClusterRoles the operator binds must be the ones the chart ships;
+    6. fails a render that reaches the host outside what the tenant namespace
+       holds: a ClusterRoleBinding, a grant on the tenant's Namespace object,
+       which carries its Pod Security level, or anything written to another
+       namespace, where the chart's own platform-rbac.yaml can put a
+       RoleBinding. The vcluster tier's Platform project admits every
+       cluster-scoped kind, on the premise that what a tenant writes inside its
+       vcluster stays there, and a vcluster granted no more than its own
+       namespace is what makes that true. The inventory lists names, not what
+       they grant or where, so --write refuses to record such a render.
 
 Refresh the inventory with --write after reviewing the diff.
 """
@@ -67,6 +78,7 @@ import pathlib
 import re
 import subprocess
 import sys
+from collections import Counter
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 from _tooling import require_binary
@@ -79,11 +91,12 @@ except ImportError:
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 OPERATOR_CHART = REPO_ROOT / "charts" / "operator"
-CHART_VALUES = OPERATOR_CHART / "values.yaml"
+DEPLOYMENT_TEMPLATE = "templates/deployment.yaml"
 SYNC_TEMPLATE = "templates/tenant-sync-rbac.yaml"
 INVENTORY = REPO_ROOT / "scripts" / "vcluster-render-inventory.txt"
 OPERATORS = REPO_ROOT / "operators"
 SYNC_IDENTITY_GO = OPERATORS / "internal" / "controller" / "platform_sync_identity.go"
+MAIN_GO = OPERATORS / "cmd" / "main.go"
 # The org's EKS cluster version target, as this repository states it: the range
 # renovate.json holds the eval-runner image's kubectl to, naming landing-zone's
 # cluster_version default as its source. The image's own pin may sit a minor
@@ -106,15 +119,46 @@ RELEASE = "vcluster"
 NAMESPACE = "tenants-demo"
 
 
+def operator_chart(template: str) -> list[dict]:
+    """The objects one of the operator chart's templates renders, with the values
+    the chart ships."""
+    proc = subprocess.run(
+        ["helm", "template", "eks-agent-platform", str(OPERATOR_CHART), "-s", template],
+        capture_output=True, text=True,
+    )
+    if proc.returncode != 0:
+        sys.exit(f"FAIL  the operator chart's {template} does not render:\n{proc.stderr}")
+    return [d for d in yaml.safe_load_all(proc.stdout) if isinstance(d, dict)]
+
+
 def pinned_chart() -> tuple[str, str]:
-    """(repoURL, version) as the operator chart declares them."""
-    values = yaml.safe_load(CHART_VALUES.read_text())
-    chart = (values.get("vcluster") or {}).get("chart") or {}
-    repo, version = chart.get("repoURL"), chart.get("version")
+    """(repoURL, version) as the operator chart's Deployment passes them. Given an
+    argument twice, the operator takes the last."""
+    passed = dict(arg.partition("=")[::2] for d in operator_chart(DEPLOYMENT_TEMPLATE)
+                  for container in d["spec"]["template"]["spec"]["containers"]
+                  for arg in container.get("args") or [])
+    repo, version = passed.get("--vcluster-chart-repo"), passed.get("--vcluster-chart-version")
     if not repo or not version:
-        sys.exit(f"FAIL  {CHART_VALUES.relative_to(REPO_ROOT)} declares no "
-                 f"vcluster.chart.repoURL/version")
-    return repo, str(version)
+        sys.exit(f"FAIL  the operator chart's {DEPLOYMENT_TEMPLATE} passes no "
+                 "--vcluster-chart-repo and --vcluster-chart-version")
+    return repo, version
+
+
+def fallback_version() -> str:
+    """The chart version the operator installs when --vcluster-chart-version is
+    empty, which charts/operator's schema admits. The flag's own default has to be
+    the environment's and the variable assigned once, or an operator given no
+    version would install one this does not read."""
+    source = MAIN_GO.read_text()
+    default = re.findall(r'&vclusterChartVersion, "vcluster-chart-version", ([^,]+),', source)
+    assigned = re.findall(r"\bvclusterChartVersion\s*:?=(?!=)\s*(.+)", source)
+    m = re.fullmatch(r'"([^"]+)"', assigned[0].strip()) if len(assigned) == 1 else None
+    if default != ['os.Getenv("AGENTS_VCLUSTER_CHART_VERSION")'] or not m:
+        sys.exit(f"FAIL  {MAIN_GO.relative_to(REPO_ROOT)} defaults --vcluster-chart-version to "
+                 f"{', '.join(default) or 'nothing'} and assigns vclusterChartVersion "
+                 f"{', '.join(assigned) or 'nothing'}, so this gate cannot tell which chart an "
+                 "operator given no version installs")
+    return m.group(1)
 
 
 def cluster_version() -> str:
@@ -152,14 +196,14 @@ def export_values(dest: pathlib.Path) -> None:
 
 def render(repo: str, version: str, values: pathlib.Path,
            kube_version: str) -> tuple[list[str], list[dict]]:
-    """helm template the pinned chart for kube_version; exit non-zero if it
-    rejects the values. Returns the (apiVersion, kind, name) lines and the
-    rendered objects."""
+    """helm template the pinned chart for kube_version, with its crds directory as
+    Argo CD does; exit non-zero if it rejects the values. Returns the (apiVersion,
+    kind, name) lines and the rendered objects."""
     try:
         proc = subprocess.run(
             ["helm", "template", RELEASE, "vcluster", "--repo", repo,
              "--version", version, "-n", NAMESPACE, "-f", str(values),
-             "--kube-version", kube_version],
+             "--kube-version", kube_version, "--include-crds"],
             capture_output=True, text=True, timeout=HELM_TIMEOUT,
         )
     except subprocess.TimeoutExpired:
@@ -235,18 +279,47 @@ def sync_identity_grants() -> tuple[set[tuple[str, str, str]], list[str], bool]:
     does not ship, and whether the identity's role is aggregated. An aggregated
     role's rules are whatever the API server collects from the ClusterRoles it
     selects, so its template's rules would hold nothing."""
-    proc = subprocess.run(
-        ["helm", "template", "eks-agent-platform", str(OPERATOR_CHART), "-s", SYNC_TEMPLATE],
-        capture_output=True, text=True,
-    )
-    if proc.returncode != 0:
-        sys.exit(f"FAIL  the operator chart's {SYNC_TEMPLATE} does not render:\n{proc.stderr}")
-    roles = {d["metadata"]["name"]: d for d in yaml.safe_load_all(proc.stdout)
-             if isinstance(d, dict) and d.get("kind") == "ClusterRole"}
+    roles = {d["metadata"]["name"]: d for d in operator_chart(SYNC_TEMPLATE)
+             if d.get("kind") == "ClusterRole"}
     bound = [go_constant("tenantSyncClusterRole"), go_constant("vclusterSyncClusterRole")]
     unshipped = [n for n in bound if n not in roles]
     role = roles.get(bound[1], {})
     return grants(role.get("rules")), unshipped, "aggregationRule" in role
+
+
+def reaches_outside_namespace(docs: list[dict]) -> list[str]:
+    """Each way the render reaches the host outside what the tenant namespace
+    holds, as a sentence.
+
+    A RoleBinding grants inside the namespace it is written to, whichever kind of
+    role it names. The Namespace object itself is the one exception: Kubernetes
+    authorizes a request for it as one made in that namespace. So a grant on
+    namespaces there would let the vcluster lower its own Pod Security level, or
+    delete the namespace. A Role is read for such a grant. A binding to a ClusterRole
+    is refused whatever that role holds, since its rules need not be in the render.
+
+    An object that names no namespace is installed into the release's."""
+    out = []
+    for d in docs:
+        kind, meta = d["kind"], d["metadata"]
+        name, namespace = meta["name"], meta.get("namespace") or NAMESPACE
+        ref = d.get("roleRef") or {}
+        subjects = ", ".join(f"{s.get('kind')} {s.get('name')}" for s in d.get("subjects") or [])
+        binds = f"{kind} {name} grants {ref.get('kind')} {ref.get('name')} to {subjects or 'no subject'}"
+        if isinstance(d.get("items"), list):
+            out.append(f"{kind} {name} carries a list of items, and Argo CD writes those in its place")
+        if kind == "ClusterRoleBinding":
+            out.append(f"{binds} across the cluster")
+        elif kind == "RoleBinding" and namespace != NAMESPACE:
+            out.append(f"{binds} in namespace {namespace}")
+        elif kind == "RoleBinding" and ref.get("kind") != "Role":
+            out.append(f"{binds}, whose rules may reach the tenant's Namespace object")
+        elif namespace != NAMESPACE:
+            out.append(f"{kind} {name} is written to namespace {namespace}")
+        elif kind == "Role" and any(group in ("", "*") and resource.partition("/")[0] in ("namespaces", "*")
+                                    for group, resource, _ in grants(d.get("rules"))):
+            out.append(f"Role {name} grants on namespaces, which reaches the tenant's Namespace object")
+    return out
 
 
 def main() -> int:
@@ -256,6 +329,16 @@ def main() -> int:
                     help="rewrite the inventory from this render (review the "
                          "diff first)")
     args = ap.parse_args()
+
+    failed = False
+
+    def fail(line: str, *more: str) -> None:
+        """Print a failure, and have the gate exit non-zero for it."""
+        nonlocal failed
+        failed = True
+        print(f"  FAIL  {line}")
+        for text in more:
+            print(f"        {text}")
 
     require_binary("helm", "render the vcluster chart")
     require_binary("go", "resolve the operator constants the chart must agree with")
@@ -279,37 +362,47 @@ def main() -> int:
     needed = installed.union(*(grants(d.get("rules")) for d in host_roles))
     missing = sorted(needed - held)
     extra = sorted(held - needed)
-    sync_failed = bool(unshipped or missing or extra or unknown or aggregated or not host_roles)
     if aggregated:
-        print(f"  FAIL  {SYNC_TEMPLATE}'s vcluster sync ClusterRole has an aggregationRule. The API server")
-        print("        replaces an aggregated role's rules with those of every ClusterRole it selects,")
-        print("        so its rules here would hold the vcluster Application's identity to nothing.")
+        fail(f"{SYNC_TEMPLATE}'s vcluster sync ClusterRole has an aggregationRule. The API server",
+             "replaces an aggregated role's rules with those of every ClusterRole it selects,",
+             "so its rules here would hold the vcluster Application's identity to nothing.")
     if not host_roles:
-        print("  FAIL  the render carries no host Role, so the sync identity's "
-              "grants cannot be held to it")
+        fail("the render carries no host Role, so the sync identity's grants cannot be held to it")
     for name in unshipped:
-        print(f"  FAIL  the operator binds ClusterRole {name}, which the chart's "
-              f"{SYNC_TEMPLATE} does not ship")
+        fail(f"the operator binds ClusterRole {name}, which the chart's {SYNC_TEMPLATE} does not ship")
     for kind in unknown:
-        print(f"  FAIL  the chart renders a {kind}, whose resource KIND_RESOURCES does not name, "
-              "so the vcluster")
-        print("        Application's sync identity cannot be held to writing it. Name it there.")
+        fail(f"the chart renders a {kind}, whose resource KIND_RESOURCES does not name, so the vcluster",
+             "Application's sync identity cannot be held to writing it. Name it there.")
     if missing:
-        print("  FAIL  the vcluster Application's sync identity lacks grants the chart needs:")
-        for group, resource, verb in missing:
-            print(f"          {group or 'core'} {resource} {verb}")
-        print("        With Argo CD's sync impersonation on, Kubernetes refuses the chart's "
-              "objects or its host Role,")
-        print(f"        and the vcluster never installs. Add them to {SYNC_TEMPLATE}'s "
-              "vcluster sync ClusterRole.")
+        fail("the vcluster Application's sync identity lacks grants the chart needs:",
+             *(f"  {group or 'core'} {resource} {verb}" for group, resource, verb in missing),
+             "With Argo CD's sync impersonation on, Kubernetes refuses the chart's objects or its host Role,",
+             f"and the vcluster never installs. Add them to {SYNC_TEMPLATE}'s vcluster sync ClusterRole.")
     if extra:
-        print("  FAIL  the vcluster Application's sync identity adds grants the chart does not need:")
-        for group, resource, verb in extra:
-            print(f"          {group or 'core'} {resource} {verb}")
-        print(f"        Remove them from {SYNC_TEMPLATE}'s vcluster sync ClusterRole.")
-    if not sync_failed:
+        fail("the vcluster Application's sync identity adds grants the chart does not need:",
+             *(f"  {group or 'core'} {resource} {verb}" for group, resource, verb in extra),
+             f"Remove them from {SYNC_TEMPLATE}'s vcluster sync ClusterRole.")
+    if not failed:
         print(f"  ok    the vcluster Application's sync identity holds all {len(needed)} "
               "grants the chart needs, its host Role's among them, and none beyond them")
+
+    fallback = fallback_version()
+    if fallback != version:
+        fail(f"an operator given no --vcluster-chart-version installs vcluster@{fallback}, which this",
+             f"gate does not render. Set the fallback in {MAIN_GO.relative_to(REPO_ROOT)} to {version}.")
+
+    outside = reaches_outside_namespace(docs)
+    for reach in outside:
+        fail(f"the vcluster reaches the host outside its tenant namespace: {reach}.")
+    if outside:
+        print("        The vcluster tier's Platform project admits every cluster-scoped kind, because what a")
+        print("        tenant writes inside its vcluster stays there. This render ends that. Turn off the")
+        print("        value that renders it, or narrow tenantClusterScopedKinds first.")
+        if args.write:
+            fail(f"{INVENTORY.relative_to(REPO_ROOT)} is left as it was: --write records no such render")
+            return 1
+    else:
+        print("  ok    the vcluster reaches nothing on the host outside its tenant namespace")
 
     if args.write:
         # Preserve the review record; only the object list is regenerated.
@@ -317,7 +410,7 @@ def main() -> int:
                   if ln.lstrip().startswith("#")] if INVENTORY.exists() else []
         INVENTORY.write_text("\n".join(header + rendered) + "\n")
         print(f"  wrote {INVENTORY.relative_to(REPO_ROOT)}")
-        return 1 if sync_failed else 0
+        return 1 if failed else 0
 
     if not INVENTORY.exists():
         sys.exit(f"FAIL  {INVENTORY.relative_to(REPO_ROOT)} is missing — run "
@@ -328,29 +421,20 @@ def main() -> int:
     # the decision sits next to the thing it decided.
     expected = [ln.strip() for ln in INVENTORY.read_text().splitlines()
                 if ln.strip() and not ln.lstrip().startswith("#")]
-    dropped = [o for o in expected if o not in rendered]
-    added = [o for o in rendered if o not in expected]
-    if not dropped and not added:
+    # Counted, since an object rendered twice is one Argo CD takes the last of.
+    dropped = sorted((Counter(expected) - Counter(rendered)).elements())
+    added = sorted((Counter(rendered) - Counter(expected)).elements())
+    if dropped or added:
+        fail("the rendered object set changed:",
+             *(f"  DROPPED  {o}" for o in dropped), *(f"  ADDED    {o}" for o in added),
+             "A dropped object is the dangerous direction — helm exits 0 and the",
+             "isolation tier loses a permission or a resource at sync. Decide whether",
+             "the change is correct, then refresh with scripts/check-vcluster-chart.py --write.")
+    else:
         print("  ok    rendered object set matches the committed inventory")
-        if sync_failed:
-            print("\nvcluster chart gate FAILED.")
-            return 1
-        print("\nvcluster chart gate PASSED.")
-        return 0
 
-    print("  FAIL  the rendered object set changed:")
-    for o in dropped:
-        print(f"          DROPPED  {o}")
-    for o in added:
-        print(f"          ADDED    {o}")
-    print("        A dropped object is the dangerous direction — helm exits 0 "
-          "and the")
-    print("        isolation tier loses a permission or a resource at sync. "
-          "Decide whether")
-    print("        the change is correct, then refresh with "
-          "scripts/check-vcluster-chart.py --write.")
-    print("\nvcluster chart gate FAILED.")
-    return 1
+    print(f"\nvcluster chart gate {'FAILED' if failed else 'PASSED'}.")
+    return 1 if failed else 0
 
 
 if __name__ == "__main__":

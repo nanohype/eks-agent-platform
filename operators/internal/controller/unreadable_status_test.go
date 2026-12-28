@@ -76,21 +76,22 @@ const alwaysEvaluated = "written only on a path where the reading exists"
 // "not done", which is what an early return should say, so there is nothing for
 // a third status to disambiguate.
 var stateNamedConditions = map[string]bool{
-	"AgentsReconciled":    true,
-	"Aggregated":          true,
-	"BudgetReconciled":    true,
-	"CapabilitiesGranted": true,
-	"DataPlaneProgrammed": true,
-	"EvalIdentityReady":   true,
-	"EvalReconciled":      true,
-	"ModelAccessScoped":   true,
-	"NamespaceReady":      true,
-	"VClusterReady":       true,
-	"RoutesReconciled":    true,
-	"ScheduleGroupTagged": true,
-	"SessionReconciled":   true,
-	"SLOEvaluated":        true,
-	"WorkersReconciled":   true,
+	"AgentsReconciled":           true,
+	"Aggregated":                 true,
+	"BudgetReconciled":           true,
+	"CapabilitiesGranted":        true,
+	"ClusterScopedKindsAdmitted": true,
+	"DataPlaneProgrammed":        true,
+	"EvalIdentityReady":          true,
+	"EvalReconciled":             true,
+	"ModelAccessScoped":          true,
+	"NamespaceReady":             true,
+	"VClusterReady":              true,
+	"RoutesReconciled":           true,
+	"ScheduleGroupTagged":        true,
+	"SessionReconciled":          true,
+	"SLOEvaluated":               true,
+	"WorkersReconciled":          true,
 }
 
 func TestEveryConditionIsClassified(t *testing.T) {

@@ -225,6 +225,7 @@ func (r *PlatformReconciler) ensureAppProject(ctx context.Context, p *platformv1
 	})
 	ap.SetName(p.Name)
 	ap.SetNamespace(argoCDNamespace)
+	opensNext := false
 	_, err := controllerutil.CreateOrUpdate(ctx, r.Client, ap, func() error {
 		if err := checkProjectOwner(ap, p); err != nil {
 			return err
@@ -238,12 +239,6 @@ func (r *PlatformReconciler) ensureAppProject(ctx context.Context, p *platformv1
 			"https://github.com/nanohype/*",
 			"oci://ghcr.io/nanohype/eks-agent-platform/charts/*",
 		}
-		// No tier grants a cluster-scoped kind. Argo CD checks one against the
-		// project's list, not the Application's destination, so on the namespace
-		// tier an entry here would let a tenant Application write it on the host
-		// cluster. On the vcluster tier the only destination is the tenant's own
-		// vcluster (tenantDestinations).
-		clusterResourceWhitelist := []interface{}{}
 		// The tenant namespace on the host, or on the vcluster tier the registered
 		// vcluster alone, each with the identity its syncs run as once Argo CD's
 		// sync impersonation is on (platform_sync_identity.go). The vcluster chart
@@ -251,6 +246,31 @@ func (r *PlatformReconciler) ensureAppProject(ctx context.Context, p *platformv1
 		// one admits neither the chart's repository nor a kind the chart alone
 		// needs.
 		destinations, accounts := r.tenantDestinations(p)
+		// A cluster-scoped kind only where it lands inside the tenant's own
+		// vcluster: every one on the vcluster tier, while Argo CD's sync
+		// impersonation is on and every Application in the project names that
+		// vcluster, and none on the namespace tier.
+		clusterResourceWhitelist, err := r.tenantClusterScopedKinds(ctx, p, destinations)
+		if err != nil {
+			return err
+		}
+		// No pass comes back to the project of a Platform that is gone, so a list opened
+		// in one would never close. And an operator held up past its lease can come back
+		// to this step once the next one has begun to tear the Platform down, or has
+		// deleted it and its project.
+		if admitted, _, _ := unstructured.NestedSlice(ap.Object, "spec", "clusterResourceWhitelist"); len(admitted) == 0 && len(clusterResourceWhitelist) > 0 {
+			if err := r.refuseDeletedPlatform(ctx, p); err != nil {
+				return err
+			}
+			// The Platform can still go before the write. An update is held to the
+			// project this pass read, so it fails once a teardown has deleted that one,
+			// and a teardown still under way empties the list again at its next pass. A
+			// create is held to nothing, so a new project is written with its list
+			// empty and opened by an update.
+			if opensNext = ap.GetResourceVersion() == ""; opensNext {
+				clusterResourceWhitelist = []interface{}{}
+			}
+		}
 		spec := map[string]interface{}{
 			"description":                fmt.Sprintf("AppProject for Platform %s (tenant %s)", p.Name, p.Spec.Tenant),
 			"sourceRepos":                sourceRepos,
@@ -278,6 +298,9 @@ func (r *PlatformReconciler) ensureAppProject(ctx context.Context, p *platformv1
 		}
 		return unstructured.SetNestedField(ap.Object, spec, "spec")
 	})
+	if err == nil && opensNext {
+		return r.ensureAppProject(ctx, p)
+	}
 	return r.warnIfProjectNotOwned(p, err)
 }
 
@@ -333,9 +356,11 @@ func (r *PlatformReconciler) ensureAppProject(ctx context.Context, p *platformv1
 // it does not have to be revisited when one of them adds a kind.
 //
 // This constrains ArgoCD Applications in the tenant's project, whichever
-// destination they sync to. The operator writes these objects through its own
-// ClusterRole and is unaffected. A write made directly through the API is not
-// an Application's, and only admission control refuses it.
+// destination they sync to. It matches namespaced kinds alone: which
+// cluster-scoped kinds the project admits, those of these groups among them, is
+// tenantClusterScopedKinds' to say. The operator writes these objects through
+// its own ClusterRole and is unaffected. A write made directly through the API
+// is not an Application's, and only admission control refuses it.
 func tenantDeniedNamespacedKinds() []interface{} {
 	return []interface{}{
 		// Gateway API itself: HTTPRoute, GRPCRoute, TCPRoute, TLSRoute,

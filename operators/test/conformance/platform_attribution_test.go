@@ -304,7 +304,7 @@ func refusingClient(t *testing.T, refuses func(verb string, obj runtime.Object) 
 
 // answeringClient is a client on the test API server that answers a call with the
 // error the function given returns for it, and makes the call when that is nil. The
-// verb is get, list, create, update, delete or status.
+// verb is get, list, create, update, patch, delete or status.
 func answeringClient(t *testing.T, answer func(verb string, obj runtime.Object) error) client.Client {
 	t.Helper()
 	live, err := client.NewWithWatch(cfg, client.Options{Scheme: scheme})
@@ -335,6 +335,12 @@ func answeringClient(t *testing.T, answer func(verb string, obj runtime.Object) 
 				return err
 			}
 			return c.Update(ctx, obj, opts...)
+		},
+		Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+			if err := answer("patch", obj); err != nil {
+				return err
+			}
+			return c.Patch(ctx, obj, patch, opts...)
 		},
 		Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
 			if err := answer("delete", obj); err != nil {
