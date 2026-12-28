@@ -366,10 +366,10 @@ func (r *PlatformReconciler) ensureGatewayCiliumEgress(ctx context.Context, p *p
 	cnp.SetNamespace(PlatformNamespace(p))
 	_, err := controllerutil.CreateOrUpdate(ctx, r.Client, cnp, func() error {
 		cnp.SetLabels(r.labelsForPlatform(p))
-		return unstructured.SetNestedField(cnp.Object, map[string]interface{}{
+		return setCiliumSpec(cnp, map[string]interface{}{
 			"endpointSelector": map[string]interface{}{"matchLabels": envoyProxyPodLabels()},
 			"egress":           gatewayEgressCiliumRules(),
-		}, "spec")
+		})
 	})
 	if isNoKindMatch(err) {
 		return nil
@@ -379,11 +379,12 @@ func (r *PlatformReconciler) ensureGatewayCiliumEgress(ctx context.Context, p *p
 
 // ensureCiliumEgress creates/updates a CiliumNetworkPolicy named `name` in
 // `namespace` selecting the endpoints in `endpointMatch` (empty = all pods in
-// the namespace), carrying tenantEgressCiliumRules. When denyIngress is true an
-// empty ingress rule set is added so cilium default-denies ingress to the
-// selected pods (the per-fleet policy denies all ingress, matching its k8s NP
-// twin). Returns nil on a non-cilium cluster (the CRD is absent →
-// isNoKindMatch) so a kubernetes-engine deployment is unaffected.
+// the namespace), carrying tenantEgressCiliumRules. When denyIngress is true it
+// denies the selected pods all ingress, as the per-fleet policy's k8s NP twin
+// does, with one rule that names no source. Cilium denies a direction only where
+// the policy holds a rule for it, so a list with no rule in it would deny nothing.
+// Returns nil on a non-cilium cluster (the CRD is absent → isNoKindMatch) so a
+// kubernetes-engine deployment is unaffected.
 func ensureCiliumEgress(ctx context.Context, c client.Client, namespace, name string, endpointMatch map[string]interface{}, labels map[string]string, denyIngress bool, datastorePorts []int, serviceFQDNs []string) error {
 	cnp := &unstructured.Unstructured{}
 	cnp.SetGroupVersionKind(ciliumNetworkPolicyGVK)
@@ -396,12 +397,20 @@ func ensureCiliumEgress(ctx context.Context, c client.Client, namespace, name st
 			"egress":           tenantEgressCiliumRules(datastorePorts, serviceFQDNs),
 		}
 		if denyIngress {
-			spec["ingress"] = []interface{}{}
+			spec["ingress"] = []interface{}{map[string]interface{}{}}
 		}
-		return unstructured.SetNestedField(cnp.Object, spec, "spec")
+		return setCiliumSpec(cnp, spec)
 	})
 	if isNoKindMatch(err) {
 		return nil
 	}
 	return err
+}
+
+// setCiliumSpec gives a CiliumNetworkPolicy its rules, and leaves it no others.
+// Cilium enforces each policy in the object's `specs` list beside the one in its
+// `spec`, so a list somebody added would keep adding its rules to the operator's.
+func setCiliumSpec(cnp *unstructured.Unstructured, spec map[string]interface{}) error {
+	unstructured.RemoveNestedField(cnp.Object, "specs")
+	return unstructured.SetNestedField(cnp.Object, spec, "spec")
 }

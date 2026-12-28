@@ -69,9 +69,8 @@ metadata:
 spec:
   # The fleet's pods.
   endpointSelector: {matchLabels: {agents.nanohype.dev/fleet: workers}}
-  # Cilium reads an empty list as no rule on ingress at all. What holds the fleet there is
-  # tenant-ingress, which selects every pod in the namespace.
-  ingress: []
+  # One rule, with no source in it: this policy admits none.
+  ingress: [{}]
   egress:
     # The host's DNS, through Cilium's proxy: the toFQDNs rule below matches nothing
     # unless the proxy reads the answers.

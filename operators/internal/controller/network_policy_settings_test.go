@@ -18,6 +18,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/yaml"
 )
 
 // TestNoOtherSettingChangesAPolicy: the record is of one Platform, one fleet, one
@@ -30,7 +31,9 @@ import (
 //
 // Three of a Platform's settings are what its egress is built from: its datastores,
 // its capabilities and the secrets it reads. The record's Platform declares all that
-// each can open, so a Platform that declares something else opens no more.
+// each can open, so a Platform that declares something else opens no more. Nor does one
+// that declares none of the three, whose rules for them have to go: left with an empty
+// list of names or ports, a rule names no limit.
 func TestNoOtherSettingChangesAPolicy(t *testing.T) {
 	declared := []string{"datastores", "identity.capabilities", "identity.directSecretReads"}
 	onEachEngineAndTier(t, func(t *testing.T, engine, isolation string) {
@@ -58,8 +61,16 @@ func TestNoOtherSettingChangesAPolicy(t *testing.T) {
 				return was
 			}
 			spec := setSpec(nil)
+			others := otherValues(crdSchema(t, gvk.Kind).Properties["spec"], "", spec)
+			if gvk.Kind == "Platform" {
+				none := runtime.DeepCopyJSON(spec.(map[string]any))
+				for _, path := range declared {
+					unstructured.RemoveNestedField(none, strings.Split(path, ".")...)
+				}
+				others = append(others, otherValue{path: strings.Join(declared, ", "), whole: none})
+			}
 			tried := 0
-			for _, other := range otherValues(crdSchema(t, gvk.Kind).Properties["spec"], "", spec) {
+			for _, other := range others {
 				want := recorded
 				switch {
 				case other.path == "isolation" || strings.HasPrefix(other.path, "platformRef"):
@@ -92,6 +103,41 @@ func TestNoOtherSettingChangesAPolicy(t *testing.T) {
 			setSpec(spec)
 		}
 	})
+}
+
+// TestAnotherRegionChangesNamesAlone: the record is of an operator set up for one AWS
+// region, which its policies name AWS by. Set up for another, it writes the same
+// policies with that region's name in each place, and nothing more. The others are the
+// region AWS's global services answer from, an ordinary one, and one in each of AWS's
+// other partitions.
+func TestAnotherRegionChangesNamesAlone(t *testing.T) {
+	for _, another := range []string{"us-east-1", "eu-central-1", "us-gov-west-1", "cn-north-1"} {
+		t.Run(another, func(t *testing.T) {
+			onEachEngineAndTier(t, func(t *testing.T, engine, isolation string) {
+				run := newPolicyRun(t, engine, isolation)
+				recorded := run.platforms.IAMCfg.Region
+				run.platforms.IAMCfg.Region, run.fleets.Region = another, another
+				if err := run.pass(); err != nil {
+					t.Fatal(err)
+				}
+				want := policiesOnRecord(t, engine, isolation)
+				named := 0
+				for name, policy := range want {
+					body := asYAML(t, policy)
+					named += strings.Count(body, recorded)
+					var elsewhere map[string]any
+					if err := yaml.UnmarshalStrict([]byte(strings.ReplaceAll(body, recorded, another)), &elsewhere); err != nil {
+						t.Fatal(err)
+					}
+					want[name] = asWritten(t, elsewhere)
+				}
+				if engine == NetworkEngineCilium && named == 0 {
+					t.Fatalf("no policy on record names %s", recorded)
+				}
+				comparePolicies(t, writtenPolicies(t, run.host), want)
+			})
+		})
+	}
 }
 
 // unlabelled is a set of policies without their labels, which carry a Platform's

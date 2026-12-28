@@ -110,8 +110,10 @@ var policyInputs = []string{
 	"PlatformReconciler.NetworkEngine", "AgentFleetReconciler.NetworkEngine",
 	"PlatformReconciler.IAMCfg.Region", "AgentFleetReconciler.Region",
 	"PlatformReconciler.TenantMetricsScrapers", "scraperRules",
-	// What it is written with.
-	"ciliumNetworkPolicyGVK", "vclusterDNSBackendPorts",
+	// What it is written with. Nothing of the policy in place is among it: the egress
+	// rules read are the writer's own, to which it adds more.
+	"Unstructured.SetGroupVersionKind", "Unstructured.SetName", "Unstructured.SetNamespace", "Unstructured.SetLabels",
+	"NetworkPolicy.Spec.Egress", "ciliumNetworkPolicyGVK", "vclusterDNSBackendPorts",
 	"PlatformReconciler.Client", "AgentFleetReconciler.Client", "SandboxPoolReconciler.Client", "AgentSandboxReconciler.Client",
 	"isNoKindMatch", "fmt.Errorf", "strconv.Itoa", "strings.Contains",
 }
@@ -169,9 +171,13 @@ func TestEveryInputOfAPolicyIsListed(t *testing.T) {
 	}
 }
 
-// inputsOf is what a file's functions read through their receiver and parameters, each
-// field by the type it is read from, the package's variables they use, and the functions
-// they call.
+// inputsOf is what a file's functions read through their receiver and parameters, and
+// through each object they declare, by the type it is read from, the package's variables
+// they use, the functions they call, and each condition of theirs that reads a name. An
+// object they declare is the policy they write. A client fills it with what is in place,
+// so a policy that keeps some of that, or is left alone because of it, depends on it. A
+// name is in every policy written for what it names, and no test tries every one, so a
+// condition on one counts by itself.
 func inputsOf(f *ast.File, variables map[string]bool) []string {
 	isOurAPI := func(path string) bool { return strings.Contains(path, "/operators/api/") }
 	isKubernetes := func(path string) bool {
@@ -188,6 +194,13 @@ func inputsOf(f *ast.File, variables map[string]bool) []string {
 		packages[name] = path
 	}
 	var out []string
+	conditions := func(on ...ast.Expr) {
+		for _, expr := range on {
+			if expr != nil && readsAName.MatchString(types.ExprString(expr)) {
+				out = append(out, "the condition "+types.ExprString(expr))
+			}
+		}
+	}
 	for _, decl := range f.Decls {
 		fn, ok := decl.(*ast.FuncDecl)
 		if !ok || fn.Body == nil {
@@ -199,13 +212,43 @@ func inputsOf(f *ast.File, variables map[string]bool) []string {
 			params = append(slices.Clone(params), fn.Recv.List...)
 		}
 		for _, param := range params {
-			of := strings.TrimPrefix(types.ExprString(param.Type), "*")
 			for _, name := range param.Names {
-				typed[name.Name] = of[strings.LastIndex(of, ".")+1:]
+				typed[name.Name] = lastName(strings.TrimPrefix(types.ExprString(param.Type), "*"))
 			}
 		}
+		// What an assignment or a call puts something in.
+		written := map[ast.Expr]bool{}
 		ast.Inspect(fn.Body, func(n ast.Node) bool {
 			switch x := n.(type) {
+			case *ast.AssignStmt:
+				for i, to := range x.Lhs {
+					written[to] = true
+					name, isName := to.(*ast.Ident)
+					if !isName || len(x.Lhs) != len(x.Rhs) {
+						continue
+					}
+					if made, ok := x.Rhs[i].(*ast.UnaryExpr); ok && made.Op == token.AND {
+						if object, ok := made.X.(*ast.CompositeLit); ok {
+							typed[name.Name] = lastName(types.ExprString(object.Type))
+						}
+					}
+				}
+			case *ast.CallExpr:
+				switch types.ExprString(x.Fun) {
+				case "unstructured.SetNestedField", "unstructured.RemoveNestedField":
+					written[x.Args[0]] = true
+				}
+			}
+			return true
+		})
+		ast.Inspect(fn.Body, func(n ast.Node) bool {
+			switch x := n.(type) {
+			case *ast.IfStmt:
+				conditions(x.Cond)
+			case *ast.SwitchStmt:
+				conditions(x.Tag)
+			case *ast.CaseClause:
+				conditions(x.List...)
 			case *ast.Ident:
 				if variables[x.Name] {
 					out = append(out, x.Name)
@@ -214,6 +257,8 @@ func inputsOf(f *ast.File, variables map[string]bool) []string {
 				root, field, _ := strings.Cut(types.ExprString(x), ".")
 				path := packages[root]
 				switch {
+				case written[x]:
+					return false
 				case typed[root] != "":
 					out = append(out, typed[root]+"."+field)
 				case path != "" && !isKubernetes(path) && !isOurAPI(path):
@@ -239,6 +284,8 @@ func inputsOf(f *ast.File, variables map[string]bool) []string {
 	}
 	return out
 }
+
+var readsAName = regexp.MustCompile(`\.(Name|GetName\(\))`)
 
 // TestWhatReadsALabelOrAnAnnotation: one that changed what the operator does would be in
 // no CRD, so nothing that goes through a Platform's settings would find it, and a person
@@ -345,6 +392,91 @@ func TestEveryPlatformStepRuns(t *testing.T) {
 	}
 }
 
+// TestEveryPolicyWriterIsCalledPlainly: a policy can also be skipped for some teams, or a
+// refusal of it let pass, where its writer is called. So each call stands in its caller's
+// own body, under no condition, and any error it returns ends the caller. A writer that is
+// one of the Platform's steps is listed as itself, with nothing around it. A caller that
+// ends before the call is not found here.
+func TestEveryPolicyWriterIsCalledPlainly(t *testing.T) {
+	named, plain := map[string]int{}, map[string]int{}
+	for name, policies := range policyDeclarations {
+		if len(policies) > 0 {
+			named[lastName(name)] = 0
+		}
+	}
+	forEachPackageFile(t, func(f *ast.File) {
+		for _, decl := range f.Decls {
+			fn, ok := decl.(*ast.FuncDecl)
+			if !ok || fn.Body == nil {
+				continue
+			}
+			for _, stmt := range fn.Body.List {
+				for _, name := range calledPlainly(stmt) {
+					plain[name]++
+				}
+			}
+			ast.Inspect(fn.Body, func(n ast.Node) bool {
+				if id, ok := n.(*ast.Ident); ok {
+					if _, writes := named[id.Name]; writes {
+						named[id.Name]++
+					}
+				}
+				return true
+			})
+		}
+	})
+	for name, times := range named {
+		if plain[name] == 0 || plain[name] != times {
+			t.Errorf("%s is named in %d places and called plainly in %d, want in every one, and in one at least", name, times, plain[name])
+		}
+	}
+}
+
+// calledPlainly names what one statement of a function's body calls whatever holds, with
+// any error returned: `if err := r.x(…); err != nil { return … }`, `return x(…)`, and the
+// list of the Platform's steps, each entry the name of a method and the method.
+func calledPlainly(stmt ast.Stmt) []string {
+	var names []string
+	calls := func(from []ast.Expr) {
+		for _, expr := range from {
+			if call, ok := expr.(*ast.CallExpr); ok {
+				names = append(names, lastName(types.ExprString(call.Fun)))
+			}
+		}
+	}
+	switch x := stmt.(type) {
+	case *ast.IfStmt:
+		init, ok := x.Init.(*ast.AssignStmt)
+		if !ok || types.ExprString(x.Cond) != "err != nil" || x.Else != nil || len(x.Body.List) != 1 {
+			return nil
+		}
+		if _, returns := x.Body.List[0].(*ast.ReturnStmt); returns {
+			calls(init.Rhs)
+		}
+	case *ast.ReturnStmt:
+		calls(x.Results)
+	case *ast.AssignStmt:
+		steps, ok := x.Rhs[0].(*ast.CompositeLit)
+		if !ok || types.ExprString(x.Lhs[0]) != "steps" {
+			return nil
+		}
+		for _, elt := range steps.Elts {
+			step, ok := elt.(*ast.CompositeLit)
+			if !ok || len(step.Elts) != 2 {
+				continue
+			}
+			method, ok := step.Elts[1].(*ast.SelectorExpr)
+			if ok && types.ExprString(step.Elts[0]) == strconv.Quote(method.Sel.Name) {
+				names = append(names, method.Sel.Name)
+			}
+		}
+	}
+	return names
+}
+
+// lastName is a dotted name's last part.
+func lastName(dotted string) string { return dotted[strings.LastIndex(dotted, ".")+1:] }
+
 // functionName is a function's name, after its receiver's type where it is a method.
 func functionName(fn *ast.FuncDecl) string {
 	if fn.Recv == nil {
@@ -374,8 +506,7 @@ func declarationsNamingAPolicy(t *testing.T) map[string]bool {
 			case *ast.BasicLit:
 				names = names || kind.MatchString(x.Value)
 			case *ast.CallExpr:
-				called := types.ExprString(x.Fun)
-				writes = writes || slices.Contains(writers, called[strings.LastIndex(called, ".")+1:])
+				writes = writes || slices.Contains(writers, lastName(types.ExprString(x.Fun)))
 			}
 			return true
 		})

@@ -74,7 +74,7 @@ func (r *PlatformReconciler) ensureVClusterControlPlaneEgress(ctx context.Contex
 					},
 				},
 			}
-			return unstructured.SetNestedField(cnp.Object, spec, "spec")
+			return setCiliumSpec(cnp, spec)
 		})
 		if isNoKindMatch(err) {
 			return nil
@@ -233,7 +233,7 @@ func (r *PlatformReconciler) ensureVClusterAPIAccess(ctx context.Context, p *pla
 					},
 				},
 			}
-			return unstructured.SetNestedField(cnp.Object, spec, "spec")
+			return setCiliumSpec(cnp, spec)
 		})
 		if isNoKindMatch(err) {
 			return nil

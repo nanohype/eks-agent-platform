@@ -140,14 +140,65 @@ func TestEnsureFleetCiliumEgress_DeniesIngressAndSelectsFleet(t *testing.T) {
 	}
 	cnp := getCNP(t, cl, PlatformNamespace(p), "fleet-researchers")
 
-	// The fleet policy denies all ingress (an empty ingress rule set present).
-	if _, found, _ := unstructured.NestedSlice(cnp.Object, "spec", "ingress"); !found {
-		t.Error("fleet CNP must set an (empty) ingress rule set so cilium default-denies ingress")
+	// It selects only the fleet's pods, not the whole namespace. Its ingress is one
+	// rule, with no source in it, so it denies all ingress. With no rule at all, an
+	// empty list among them, Cilium leaves the pods' ingress open.
+	want := map[string]interface{}{
+		"endpointSelector": map[string]interface{}{"matchLabels": map[string]interface{}{LabelFleet: "researchers"}},
+		"egress":           tenantEgressCiliumRules(nil, nil),
+		"ingress":          []interface{}{map[string]interface{}{}},
 	}
-	// And it selects only the fleet's pods, not the whole namespace.
-	sel, found, _ := unstructured.NestedStringMap(cnp.Object, "spec", "endpointSelector", "matchLabels")
-	if !found || sel[LabelFleet] != "researchers" {
-		t.Errorf("fleet CNP endpointSelector must select %s=researchers: got %v", LabelFleet, sel)
+	if !reflect.DeepEqual(cnp.Object["spec"], want) {
+		t.Errorf("fleet CNP spec = %v, want %v", cnp.Object["spec"], want)
+	}
+}
+
+// TestCiliumPoliciesHoldNoOtherRules: Cilium enforces the policies in an object's
+// `specs` beside the one in its `spec`. So a list somebody adds to any policy the
+// operator writes goes when the operator next writes that policy, whatever the list
+// holds and whatever has become of the `spec` beside it. It goes in the one write that
+// puts the policy back, so a refusal that leaves the list fails the reconcile
+// (TestARefusedPolicyWriteFailsTheReconcile).
+func TestCiliumPoliciesHoldNoOtherRules(t *testing.T) {
+	open := func() map[string]any { return policyEdits["open"](nil, true) }
+	for name, add := range map[string]func(cnp map[string]any){
+		"a policy":     func(cnp map[string]any) { cnp["specs"] = []any{open()} },
+		"two policies": func(cnp map[string]any) { cnp["specs"] = []any{open(), open()} },
+		"a policy that opens ingress alone": func(cnp map[string]any) {
+			cnp["specs"] = []any{map[string]any{"endpointSelector": map[string]any{}, "ingress": open()["ingress"]}}
+		},
+		"a policy beside an edited spec": func(cnp map[string]any) { cnp["spec"], cnp["specs"] = open(), []any{open()} },
+		"a policy in place of the spec":  func(cnp map[string]any) { delete(cnp, "spec"); cnp["specs"] = []any{open()} },
+	} {
+		t.Run(name, func(t *testing.T) {
+			run := restoredPolicies(t, NetworkEngineCilium, isolationVCluster)
+			recorded := policiesOnRecord(t, NetworkEngineCilium, isolationVCluster)
+			written := map[string]int{}
+			for _, list := range run.host.policies(t) {
+				for i := range list.Items {
+					cnp := &list.Items[i]
+					if cnp.GroupVersionKind().Group != ciliumNetworkPolicyGVK.Group {
+						continue
+					}
+					add(cnp.Object)
+					if err := run.host.Update(context.Background(), cnp); err != nil {
+						t.Fatalf("add to %s: %v", cnp.GetName(), err)
+					}
+					written[cnp.GetKind()+"/"+cnp.GetName()] = 1
+				}
+			}
+			if seen := policyDifferences(t, writtenPolicies(t, run.host), recorded, reflect.DeepEqual); len(seen) != len(written) || len(seen) == 0 {
+				t.Fatalf("%d policies were added to, and %d differ from the record", len(written), len(seen))
+			}
+			clear(run.host.writes)
+			if err := run.pass(); err != nil {
+				t.Fatal(err)
+			}
+			comparePolicies(t, writtenPolicies(t, run.host), recorded)
+			if !maps.Equal(run.host.writes, written) {
+				t.Errorf("the pass wrote the policies %v times, want %v", run.host.writes, written)
+			}
+		})
 	}
 }
 
