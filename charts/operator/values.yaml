@@ -206,8 +206,10 @@ vcluster:
   chart:
     # The upstream vcluster chart. OCI mirror: oci://ghcr.io/loft-sh/charts/vcluster.
     repoURL: https://charts.loft.sh
-    # Pinned chart version (targetRevision). Renovate proposes bumps; a human
-    # reviews majors — the operator never auto-upgrades a running vcluster.
+    # Pinned chart version (targetRevision). The operator writes it into every
+    # vcluster's Application, so changing it moves each running vcluster to that
+    # version at the operator's next pass. Empty means the version the operator is
+    # built with.
     #
     # scripts/check-vcluster-chart.py gates this pin: it renders the values the
     # operator actually emits against this chart and diffs the resulting object

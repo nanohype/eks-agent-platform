@@ -23,6 +23,12 @@
 #   kubernetes.default.svc.cluster.local resolved to the vcluster's own API
 #   Service. Cluster-scoped storage permissions were dead weight for this tier.
 #
+#   The pair cannot come back through this file. The vcluster tier's Platform
+#   project admits every cluster-scoped kind because the vcluster reaches nothing
+#   on the host outside its tenant namespace, so the gate fails a render that
+#   binds a ClusterRole, grants on the Namespace object, or writes to another
+#   namespace, and --write refuses to record it.
+#
 apps/v1 StatefulSet vcluster
 rbac.authorization.k8s.io/v1 Role vc-vcluster
 rbac.authorization.k8s.io/v1 RoleBinding vc-vcluster

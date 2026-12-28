@@ -45,8 +45,9 @@ type VClusterConfig struct {
 	// the OCI mirror oci://ghcr.io/loft-sh/charts/vcluster). Also the only
 	// repository the vcluster Application's own project admits.
 	ChartRepoURL string
-	// ChartVersion pins the vcluster chart's targetRevision (e.g. 0.35.2).
-	// Renovate proposes bumps; a human reviews — the operator never auto-upgrades.
+	// ChartVersion pins the vcluster chart's targetRevision (e.g. 0.36.1). Every
+	// pass writes it into the Platform's vcluster Application, so a running
+	// vcluster moves to a new version at the operator's next pass.
 	ChartVersion string
 	// InitCharts are deployed INSIDE each per-Platform vcluster on startup via the
 	// chart's experimental.deploy.vcluster.helm. The recommended placement for
@@ -57,8 +58,8 @@ type VClusterConfig struct {
 
 // VClusterInitChart is one entry in experimental.deploy.vcluster.helm. JSON tags
 // let the operator chart render the structured vcluster.initCharts values into
-// the --vcluster-init-charts flag, so chart versions stay Renovate-visible in
-// values.yaml rather than buried in flags.
+// the --vcluster-init-charts flag, so a chart's version is set in values.yaml
+// rather than buried in a flag.
 type VClusterInitChart struct {
 	ChartName   string `json:"chartName"`
 	RepoURL     string `json:"repoURL"`
@@ -246,6 +247,9 @@ func buildVClusterValues(p *platformv1alpha1.Platform, cfg VClusterConfig) map[s
 // vcluster as — the same unstructured mechanism it uses for the AppProject, so
 // the operator gains no Helm code and no vcluster Go types.
 var argoApplicationGVK = schema.GroupVersionKind{Group: "argoproj.io", Version: "v1alpha1", Kind: "Application"}
+
+// argoApplicationListGVK is the kind a list of them reads as.
+var argoApplicationListGVK = argoApplicationGVK.GroupVersion().WithKind("ApplicationList")
 
 // argoCDResourcesFinalizer makes Argo CD delete an Application's resources
 // before the Application itself goes. Without it, deleting the Application
@@ -531,7 +535,7 @@ func (r *PlatformReconciler) deleteVClusterClusterSecret(ctx context.Context, p 
 // destination. Tolerates NoKindMatch/none.
 func (r *PlatformReconciler) deleteTenantAppApplications(ctx context.Context, p *platformv1alpha1.Platform) error {
 	var apps unstructured.UnstructuredList
-	apps.SetGroupVersionKind(schema.GroupVersionKind{Group: "argoproj.io", Version: "v1alpha1", Kind: "ApplicationList"})
+	apps.SetGroupVersionKind(argoApplicationListGVK)
 	if err := r.List(ctx, &apps, client.InNamespace(argoCDNamespace), client.MatchingLabels{LabelPlatform: p.Name}); err != nil {
 		if isNoKindMatch(err) || apierrors.IsNotFound(err) {
 			return nil
@@ -628,7 +632,9 @@ func (r *PlatformReconciler) reconcileVClusterTier(ctx context.Context, p *platf
 
 // cleanupVClusterResources tears down a vcluster-tier Platform in the reverse of
 // provisioning, finalizer-gated (ADR 0008 teardown order):
-//  1. delete tenant app Applications targeting the vcluster,
+//  1. have the Platform's project admit no cluster-scoped kind
+//     (closeTenantClusterScopedKinds), then delete tenant app Applications
+//     targeting the vcluster,
 //  2. delete the ArgoCD cluster-Secret registration,
 //  3. ready the vcluster Application's uninstall (prepareVClusterUninstall): its
 //     project and identity written again, and on an Application an earlier
@@ -656,6 +662,9 @@ func (r *PlatformReconciler) reconcileVClusterTier(ctx context.Context, p *platf
 func (r *PlatformReconciler) cleanupVClusterResources(ctx context.Context, p *platformv1alpha1.Platform, cfg IAMConfig) error {
 	if r.VCluster != nil {
 		r.VCluster.Invalidate(p)
+	}
+	if err := r.closeTenantClusterScopedKinds(ctx, p); err != nil {
+		return err
 	}
 	if err := r.deleteTenantAppApplications(ctx, p); err != nil {
 		return err

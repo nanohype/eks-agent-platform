@@ -10,6 +10,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -85,8 +86,9 @@ type PlatformReconciler struct {
 	// Platform's sync RoleBinding is read through, rather than that cache
 	// (ensureTenantSyncIdentity), so the operator runs no cluster-wide
 	// RoleBinding informer, and a binding it has just deleted is never read back
-	// from the cache. SetupWithManager sets it to the manager's API reader when
-	// it is unset; with none set, Client is read.
+	// from the cache. It reads Argo CD's sync impersonation switch the same way
+	// (argoCDImpersonates). SetupWithManager sets it to the manager's API reader
+	// when it is unset; with none set, Client is read.
 	APIReader client.Reader
 
 	// AWS — wired by main.go from operatorconfig + awsclients. May be nil
@@ -161,6 +163,9 @@ type PlatformReconciler struct {
 // +kubebuilder:rbac:groups="",resources=secrets,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups="",resources=serviceaccounts,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups="",resources=pods,verbs=get;list;watch
+// vcluster tier: read whether Argo CD's sync impersonation is on
+// (argoCDImpersonates).
+// +kubebuilder:rbac:groups="",resources=configmaps,verbs=get,resourceNames=argocd-cm
 // The finalizer suspends the Platform's eval schedules before it deletes the
 // eval ServiceAccount they run under (suspendEvalSchedules).
 // +kubebuilder:rbac:groups=argoproj.io,resources=cronworkflows,verbs=list;patch
@@ -301,6 +306,15 @@ func (r *PlatformReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 		{"ensureTenantSyncIdentity", r.ensureTenantSyncIdentity},
 		{"ensureAppProject", r.ensureAppProject},
 	}
+	stored := slices.Clone(platform.Status.Conditions)
+	// Cluster-scoped kinds the project should no longer admit are taken back before
+	// any step runs. The project's own step comes last, since the project lets a
+	// tenant's Application into the namespace the others close in, and one of them
+	// failing ends the pass before it. A withdrawal that fails holds up no step in
+	// turn: ensureAppProject settles the list, or fails the pass itself.
+	if err := r.withdrawTenantClusterScopedKinds(ctx, platform); err != nil {
+		logger.Error(err, "withdrawTenantClusterScopedKinds failed; will retry")
+	}
 	for _, s := range steps {
 		if err := s.fn(ctx, platform); err != nil {
 			// AppProject CRD may not be installed on every cluster; tolerate.
@@ -311,6 +325,14 @@ func (r *PlatformReconciler) Reconcile(ctx context.Context, req ctrl.Request) (c
 			logger.Error(err, "reconcile step failed", "step", s.name)
 			return ctrl.Result{}, err
 		}
+	}
+	// What the project admits goes on status here. A later step that fails ends the
+	// pass before its status write, and the ClusterScopedKindsAdmitted condition
+	// would go on describing the project as an earlier pass left it. A refusal holds
+	// up no step below, which may have access of its own to withdraw. The pass's last
+	// status write carries the condition too, and fails the pass if it is refused.
+	if err := r.storeConditions(ctx, platform, stored); err != nil {
+		logger.Error(err, "storeConditions failed; will retry")
 	}
 
 	// vcluster isolation tier: layer the per-Platform virtual cluster on top of
@@ -697,6 +719,18 @@ func upsertCondition(conditions *[]metav1.Condition, cond metav1.Condition) {
 		}
 	}
 	*conditions = append(*conditions, cond)
+}
+
+// storeConditions writes the Platform's status when its conditions differ from
+// stored, those it carried before the caller set any.
+func (r *PlatformReconciler) storeConditions(ctx context.Context, p *platformv1alpha1.Platform, stored []metav1.Condition) error {
+	if slices.Equal(p.Status.Conditions, stored) {
+		return nil
+	}
+	if err := r.Status().Update(ctx, p); err != nil {
+		return fmt.Errorf("store the Platform's conditions: %w", err)
+	}
+	return nil
 }
 
 // SetupWithManager registers the reconciler with the controller manager.

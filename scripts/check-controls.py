@@ -56,6 +56,7 @@ reads as coverage:
 from __future__ import annotations
 
 import argparse
+import json
 import pathlib
 import re
 import subprocess
@@ -240,6 +241,17 @@ def crash_reason(returncode: int) -> str | None:
     if returncode > 128:
         return "killed by a signal"
     return NOT_A_REJECTION.get(returncode)
+
+
+# Where buildVClusterValues states what the vcluster chart deploys. The chart also
+# writes whatever manifest it is given to deploy on the host, so an edit here can
+# plant any object in its render.
+VCLUSTER_DEPLOYS = '\t\t\t"deploy": map[string]interface{}{\n'
+
+
+def vcluster_deploys_on_host(manifest: str) -> str:
+    """VCLUSTER_DEPLOYS with manifest deployed on the host as well."""
+    return f'{VCLUSTER_DEPLOYS}\t\t\t\t"host": map[string]interface{{}}{{"manifests": {json.dumps(manifest)}}},\n'
 
 
 CONTROLS = [
@@ -785,6 +797,22 @@ CONTROLS = [
         expect_output="the tenant sync role",
     ),
     Control(
+        gate="check-chart-rbac.py",
+        path="charts/operator/templates/tenant-sync-rbac.yaml",
+        before="---\n# What the operator's vcluster Application writes into the tenant namespace: the\n",
+        after="{{- if .Values.evalRuntime.rollouts.enabled }}\n---\n"
+        "apiVersion: rbac.authorization.k8s.io/v1\nkind: ClusterRoleBinding\nmetadata:\n  name: planted\n"
+        "roleRef:\n  apiGroup: rbac.authorization.k8s.io\n  kind: ClusterRole\n"
+        "  name: eks-agent-platform-vcluster-sync\n"
+        "subjects:\n  - kind: Group\n    name: system:serviceaccounts\n{{- end }}\n"
+        "---\n# What the operator's vcluster Application writes into the tenant namespace: the\n",
+        catches="the operator chart binding a sync role itself. The operator binds each in one tenant "
+        "namespace at a time, and this binding hands exec, Secrets and Roles in every namespace to every "
+        "ServiceAccount, a vcluster's own among them. It sits behind a value that is off by default, "
+        "where a gate that renders the defaults alone misses it",
+        expect_output="ClusterRoleBinding planted binds it",
+    ),
+    Control(
         gate="check-image-refs.py",
         path="charts/operator/values.yaml",
         before="repository: ghcr.io/nanohype/eks-agent-platform/operator",
@@ -1287,6 +1315,127 @@ CONTROLS = [
         catches="a kind the vcluster chart renders that the gate cannot name the resource of. The gate "
         "would otherwise leave that kind out of the verbs the installing identity must hold, and pass",
         expect_output="renders a StatefulSet",
+    ),
+    Control(
+        gate="check-vcluster-chart.py",
+        path="operators/internal/controller/vcluster.go",
+        before='\t\t"exportKubeConfig": map[string]interface{}{\n',
+        after='\t\t"rbac": map[string]interface{}{"clusterRole": map[string]interface{}{"enabled": true}},\n'
+        '\t\t"exportKubeConfig": map[string]interface{}{\n',
+        catches="the vcluster granted a ClusterRole on the host. The vcluster tier's Platform project "
+        "admits every cluster-scoped kind on the premise that what a tenant writes inside its vcluster "
+        "stays there, which a syncer holding cluster-wide rights on the host could break",
+        expect_output="across the cluster",
+    ),
+    Control(
+        gate="check-vcluster-chart.py",
+        path="operators/internal/controller/vcluster.go",
+        before='\t\t"exportKubeConfig": map[string]interface{}{\n',
+        after='\t\t"platform": map[string]interface{}{"apiKey": map[string]interface{}{"namespace": "kube-system"}},\n'
+        '\t\t"exportKubeConfig": map[string]interface{}{\n',
+        catches="the vcluster granted a Role in a host namespace that is not its tenant's. The chart binds "
+        "one wherever its platform key's namespace points, as a Role and RoleBinding, kinds the gate "
+        "already expects, and the inventory lists an object's name without its namespace",
+        expect_output="in namespace kube-system",
+    ),
+    Control(
+        gate="check-vcluster-chart.py",
+        path="operators/cmd/main.go",
+        before='vclusterChartVersion = "',
+        after='vclusterChartVersion = "9',
+        catches="an operator given no chart version installing one the gate never renders. What the chart "
+        "grants on the host changes by version: from the same values, 0.35.2 binds the syncer a ClusterRole "
+        "that writes VolumeSnapshotContents, and the operator chart's pin does not",
+        expect_output="installs vcluster@9",
+    ),
+    Control(
+        gate="check-vcluster-chart.py",
+        path="operators/cmd/main.go",
+        before='os.Getenv("AGENTS_VCLUSTER_CHART_VERSION")',
+        after='"9"',
+        catches="the version flag given a default of its own, which an operator given no chart version "
+        "installs before it reaches the fallback the gate holds to the pin",
+        expect_output='defaults --vcluster-chart-version to "9"',
+    ),
+    Control(
+        gate="check-vcluster-chart.py",
+        path="charts/operator/templates/deployment.yaml",
+        before="--vcluster-chart-version={{",
+        after="--vcluster-chart-version=9{{",
+        catches="the operator's Deployment passing a chart version other than the one values.yaml pins. "
+        "The operator installs what it is passed, so a gate that rendered the pin would judge a chart no "
+        "cluster runs",
+        expect_output="vcluster@9",
+    ),
+    Control(
+        gate="check-vcluster-chart.py",
+        path="operators/internal/controller/vcluster.go",
+        before=VCLUSTER_DEPLOYS,
+        after=vcluster_deploys_on_host(
+            "apiVersion: rbac.authorization.k8s.io/v1\nkind: RoleBinding\nmetadata: {name: vc-vcluster}\n"
+            "roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: cluster-admin}\n"
+            "subjects: [{kind: ServiceAccount, name: vc-vcluster, namespace: tenants-demo}]\n"
+        ),
+        catches="the vcluster bound to a ClusterRole inside its tenant namespace. Kubernetes authorizes a "
+        "request for a Namespace object in that namespace, so such a binding can reach the tenant's own, "
+        "whose Pod Security label holds every pod the vcluster puts on the host",
+        expect_output="whose rules may reach the tenant's Namespace object",
+    ),
+    Control(
+        gate="check-vcluster-chart.py",
+        path="operators/internal/controller/vcluster.go",
+        before='\t\t"exportKubeConfig": map[string]interface{}{\n',
+        after='\t\t"rbac": map[string]interface{}{"role": map[string]interface{}{"extraRules": []interface{}{'
+        'map[string]interface{}{"apiGroups": []interface{}{""}, "resources": []interface{}{"namespaces"}, '
+        '"verbs": []interface{}{"patch"}}}}},\n'
+        '\t\t"exportKubeConfig": map[string]interface{}{\n',
+        catches="the vcluster's own Role granting on namespaces, which reaches the tenant's Namespace "
+        "object though the Role and its binding are the ones the inventory expects",
+        expect_output="Role vc-vcluster grants on namespaces",
+    ),
+    Control(
+        gate="check-vcluster-chart.py",
+        path="operators/internal/controller/vcluster.go",
+        before=VCLUSTER_DEPLOYS,
+        after=vcluster_deploys_on_host(
+            "apiVersion: v1\nkind: ConfigMap\nmetadata: {name: planted, namespace: kube-system}\n"
+        ),
+        catches="the vcluster chart writing an object to a host namespace that is not its tenant's. The "
+        "inventory lists an object's kind and name, and a kind it already lists needs no new grant",
+        expect_output="ConfigMap planted is written to namespace kube-system",
+    ),
+    Control(
+        gate="check-vcluster-chart.py",
+        path="operators/internal/controller/vcluster.go",
+        before=VCLUSTER_DEPLOYS,
+        after=vcluster_deploys_on_host("apiVersion: v1\nkind: ServiceAccount\nmetadata: {name: vc-vcluster}\n"),
+        catches="an object the inventory lists rendered a second time. Argo CD installs the last of two "
+        "objects with one kind and name, so the second says what it likes under a name already reviewed",
+        expect_output="ADDED    v1 ServiceAccount vc-vcluster",
+    ),
+    Control(
+        gate="check-vcluster-chart.py",
+        path="operators/internal/controller/vcluster.go",
+        before=VCLUSTER_DEPLOYS,
+        after=vcluster_deploys_on_host(
+            "apiVersion: v1\nkind: ConfigMap\nmetadata: {name: planted}\n"
+            "items:\n  - apiVersion: v1\n    kind: Namespace\n    metadata: {name: planted}\n"
+        ),
+        catches="a rendered object that carries others in a list of items. Argo CD takes any object with "
+        "one as a list and writes its items, which a gate reading the object's own kind never sees",
+        expect_output="ConfigMap planted carries a list of items",
+    ),
+    Control(
+        gate="check-vcluster-chart.py",
+        path="operators/internal/controller/vcluster.go",
+        before='\t\t"exportKubeConfig": map[string]interface{}{\n',
+        after='\t\t"rbac": map[string]interface{}{"clusterRole": map[string]interface{}{"enabled": true}},\n'
+        '\t\t"exportKubeConfig": map[string]interface{}{\n',
+        args=["--write"],
+        catches="a render that reaches the host past the tenant namespace recorded as the expected one. "
+        "--write is how a reviewed change of the object set is accepted, and no review of names shows what "
+        "a binding grants",
+        expect_output="is left as it was: --write records no such render",
     ),
     Control(
         gate="check-chart-version-bump.py",

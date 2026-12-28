@@ -8,12 +8,17 @@ package controller
 
 import (
 	"context"
+	"encoding/json"
 	"os"
+	"strings"
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/yaml"
 
@@ -184,6 +189,90 @@ func TestExportVClusterValues(t *testing.T) {
 	}
 	if err := os.WriteFile(out, blob, 0o600); err != nil {
 		t.Fatalf("write %s: %v", out, err)
+	}
+}
+
+// TestVClusterValuesGoRendered: scripts/check-vcluster-chart.py renders one
+// Platform's values, with an init chart, and judges what they install on the host.
+// So no value the operator emits may depend on anything that render leaves out. The
+// values of any Platform are the rendered ones with its own tenant namespace in
+// them, and with no init chart they are the same less experimental.
+func TestVClusterValuesGoRendered(t *testing.T) {
+	charts := VClusterConfig{InitCharts: []VClusterInitChart{{ChartName: "keda", RepoURL: "https://kedacore.github.io/charts", Version: "2.20.2", ReleaseName: "keda", Namespace: "keda"}}}
+	emitted := func(p *platformv1alpha1.Platform, cfg VClusterConfig) string {
+		t.Helper()
+		values := buildVClusterValues(p, cfg)
+		delete(values, "experimental")
+		blob, err := json.Marshal(values)
+		if err != nil {
+			t.Fatalf("marshal the values: %v", err)
+		}
+		return strings.ReplaceAll(string(blob), PlatformNamespace(p), "<tenant namespace>")
+	}
+	rendered := emitted(vclusterPlatform(), charts)
+
+	if got := emitted(vclusterPlatform(), VClusterConfig{}); got != rendered {
+		t.Errorf("with no init chart the values are %s, want those the gate renders, %s", got, rendered)
+	}
+	if got := emitted(vclusterPlatform(), VClusterConfig{ChartRepoURL: "https://example.com", ChartVersion: "9.9.9"}); got != rendered {
+		t.Errorf("with another chart repository and version the values are %s, want those the gate renders, %s", got, rendered)
+	}
+	another := vclusterPlatform()
+	another.Name = "another"
+	another.Labels = map[string]string{"example.com/label": "set"}
+	another.Annotations = map[string]string{"example.com/annotation": "set"}
+	another.Generation = 7
+	another.Spec.DisplayName = "Another"
+	another.Spec.Persona = "finance"
+	another.Spec.Tenant = "growth"
+	another.Spec.Compliance.SOC2 = !another.Spec.Compliance.SOC2
+	another.Spec.Identity.AllowedModelFamilies = []string{"meta"}
+	another.Status.Phase = phaseSuspended
+	if got := emitted(another, charts); got != rendered {
+		t.Errorf("another Platform's values are %s, want those the gate renders, %s", got, rendered)
+	}
+}
+
+// TestVClusterApplicationInstallsTheRender: what check-vcluster-chart.py judges is
+// the vcluster chart, from the configured repository at the configured version,
+// with buildVClusterValues' output. The Application has Argo CD install that and
+// nothing else while its one source names the same. A second source, a Helm
+// parameter, a values file or a version of its own would change what is installed,
+// and leave the gate judging a render that is not it.
+func TestVClusterApplicationInstallsTheRender(t *testing.T) {
+	ctx := context.Background()
+	s := vclusterProjectScheme(t)
+	p := vclusterPlatform()
+	for _, cfg := range []VClusterConfig{
+		{ChartRepoURL: "https://charts.example.com", ChartVersion: "9.9.9"},
+		{ChartRepoURL: "oci://registry.example.com/charts", ChartVersion: "0.1.0", InitCharts: []VClusterInitChart{{ChartName: "keda", Version: "2.20.2"}}},
+	} {
+		cl := fake.NewClientBuilder().WithScheme(s).Build()
+		r := &PlatformReconciler{Client: cl, Scheme: s, VClusterCfg: cfg}
+		if err := r.ensureVClusterApplication(ctx, p, cfg); err != nil {
+			t.Fatalf("ensureVClusterApplication: %v", err)
+		}
+		app := &unstructured.Unstructured{}
+		app.SetGroupVersionKind(argoApplicationGVK)
+		if err := cl.Get(ctx, client.ObjectKey{Namespace: argoCDNamespace, Name: vclusterAppName(p)}, app); err != nil {
+			t.Fatalf("get the vcluster Application: %v", err)
+		}
+		want := map[string]interface{}{
+			"repoURL":        cfg.ChartRepoURL,
+			"chart":          "vcluster",
+			"targetRevision": cfg.ChartVersion,
+			"helm": map[string]interface{}{
+				"releaseName":  vclusterInstanceName,
+				"valuesObject": buildVClusterValues(p, cfg),
+			},
+		}
+		got, _, err := unstructured.NestedMap(app.Object, "spec", "source")
+		if err != nil || !equality.Semantic.DeepEqual(got, runtime.DeepCopyJSON(want)) {
+			t.Errorf("the vcluster Application's source is %v (%v), want %v", got, err, want)
+		}
+		if more, found, _ := unstructured.NestedFieldNoCopy(app.Object, "spec", "sources"); found {
+			t.Errorf("the vcluster Application names other sources, %v, want the chart's alone", more)
+		}
 	}
 }
 
