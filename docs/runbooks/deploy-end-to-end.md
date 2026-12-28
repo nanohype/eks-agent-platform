@@ -295,8 +295,10 @@ To back out the switch:
 3. Restart Argo CD's application controller. Each attempt of a sync goes by the project
    as it was when the attempt began, and looks at the switch only once it has rendered.
    So an attempt on the host that began before the operator emptied the list would write
-   there if the switch went off while it rendered. This returns once the old pods are
-   gone, and their attempts with them. The new pods go by the projects as they are:
+   there if the switch went off while it rendered. This prints each pod it deletes and
+   returns once they are gone, and their attempts with them. The new pods go by the
+   projects as they are. If it prints no pod, Argo CD's controller has another label
+   here and is still running, so find its pods and delete those:
 
    ```bash
    kubectl --context <cluster> -n argocd delete pods \
@@ -306,7 +308,9 @@ To back out the switch:
 5. Wait until this prints nothing. It lists each Platform's project still admitting
    cluster-scoped kinds. It reads the projects themselves, since a Platform's condition
    is as old as its last pass, and knows one by the account that only the operator
-   names, since a label can be changed by hand:
+   names, since a label can be changed by hand. If another operator pod has taken over
+   since step 4, run it once more a few minutes later: the pod before it may still have
+   opened a list, which the next pass empties:
 
    ```bash
    kubectl --context <cluster> -n argocd get appprojects.argoproj.io -o json \

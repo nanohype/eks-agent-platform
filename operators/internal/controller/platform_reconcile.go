@@ -225,6 +225,7 @@ func (r *PlatformReconciler) ensureAppProject(ctx context.Context, p *platformv1
 	})
 	ap.SetName(p.Name)
 	ap.SetNamespace(argoCDNamespace)
+	opensNext := false
 	_, err := controllerutil.CreateOrUpdate(ctx, r.Client, ap, func() error {
 		if err := checkProjectOwner(ap, p); err != nil {
 			return err
@@ -253,13 +254,21 @@ func (r *PlatformReconciler) ensureAppProject(ctx context.Context, p *platformv1
 		if err != nil {
 			return err
 		}
-		// A list opens only for a Platform that still stands. An operator held up past
-		// its lease can come back to a pass once the next one has begun to tear the
-		// Platform down, or has deleted it and its project. No pass comes back to a
-		// project whose Platform is gone, so a list opened then would never close.
+		// No pass comes back to the project of a Platform that is gone, so a list opened
+		// in one would never close. And an operator held up past its lease can come back
+		// to this step once the next one has begun to tear the Platform down, or has
+		// deleted it and its project.
 		if admitted, _, _ := unstructured.NestedSlice(ap.Object, "spec", "clusterResourceWhitelist"); len(admitted) == 0 && len(clusterResourceWhitelist) > 0 {
 			if err := r.refuseDeletedPlatform(ctx, p); err != nil {
 				return err
+			}
+			// The Platform can still go before the write. An update is held to the
+			// project this pass read, so it fails once a teardown has deleted that one,
+			// and a teardown still under way empties the list again at its next pass. A
+			// create is held to nothing, so a new project is written with its list
+			// empty and opened by an update.
+			if opensNext = ap.GetResourceVersion() == ""; opensNext {
+				clusterResourceWhitelist = []interface{}{}
 			}
 		}
 		spec := map[string]interface{}{
@@ -289,6 +298,9 @@ func (r *PlatformReconciler) ensureAppProject(ctx context.Context, p *platformv1
 		}
 		return unstructured.SetNestedField(ap.Object, spec, "spec")
 	})
+	if err == nil && opensNext {
+		return r.ensureAppProject(ctx, p)
+	}
 	return r.warnIfProjectNotOwned(p, err)
 }
 

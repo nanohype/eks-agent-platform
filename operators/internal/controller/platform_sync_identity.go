@@ -284,8 +284,9 @@ var errPlatformDeleted = errors.New("the Platform has been deleted since this pa
 // or anything else in the project that the API server refuses, would leave a list
 // an earlier pass opened as it was. Emptied or left open, the condition is stored
 // with it, since the write that should have said so may have been refused, and each
-// pass since have ended at a step that fails. A list that is empty already, on a
-// Platform that does not say otherwise, is left at that read.
+// pass since have ended at a step that fails. An empty list that nothing holds empty any
+// more stays empty until ensureAppProject opens it, and the condition says so. A list
+// that is empty already, on a Platform that does not say otherwise, is left at that read.
 func (r *PlatformReconciler) withdrawTenantClusterScopedKinds(ctx context.Context, p *platformv1alpha1.Platform) error {
 	ap, err := r.ownTenantProject(ctx, p)
 	if err != nil || ap == nil {
@@ -301,10 +302,14 @@ func (r *PlatformReconciler) withdrawTenantClusterScopedKinds(ctx context.Contex
 	if err != nil {
 		return err
 	}
-	if len(kinds) == 0 {
+	switch {
+	case len(kinds) == 0:
 		if err := r.emptyClusterScopedKinds(ctx, ap); err != nil {
 			return err
 		}
+	case len(admitted) == 0:
+		setClusterScopedKindsAdmitted(p, metav1.ConditionFalse, "NotOpenedYet",
+			"the project admits no cluster-scoped kind until a pass over the Platform gets as far as opening it")
 	}
 	return r.storeConditions(ctx, p, stored)
 }

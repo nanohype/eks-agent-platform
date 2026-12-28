@@ -788,6 +788,13 @@ func TestTenantProjectIsTakenBackAlone(t *testing.T) {
 					return unstructured.SetNestedSlice(ap.Object, []interface{}{}, "spec", "clusterResourceWhitelist")
 				})
 			}},
+		{name: "the condition was not stored when the list was emptied, and nothing holds it empty now", reason: "NotOpenedYet",
+			change: func(t *testing.T, cl client.Client, p *platformv1alpha1.Platform) {
+				t.Helper()
+				rewriteProject(t, cl, p, func(ap *unstructured.Unstructured) error {
+					return unstructured.SetNestedSlice(ap.Object, []interface{}{}, "spec", "clusterResourceWhitelist")
+				})
+			}},
 		{name: "the operator may not read the switch", funcs: failSwitch(forbidden("configmaps")), reason: "ReadForbidden", mentions: "configmaps"},
 		{name: "the operator may not list the Applications", funcs: failApplications(forbidden("applications")), reason: "ReadForbidden", mentions: "applications"},
 		{name: "the switch does not read for now", funcs: failSwitch(timedOut), err: timedOut, open: true, reason: "Admitted"},
@@ -1044,6 +1051,13 @@ func TestNoProjectOpensForAPlatformThatIsGone(t *testing.T) {
 	ctx := context.Background()
 	now := metav1.Now()
 	unread := errors.New("the read failed")
+	projects := map[string]func(ap *unstructured.Unstructured){
+		"a new project":                 nil,
+		"a project whose list is empty": func(*unstructured.Unstructured) {},
+		"a project with no list": func(ap *unstructured.Unstructured) {
+			unstructured.RemoveNestedField(ap.Object, "spec", "clusterResourceWhitelist")
+		},
+	}
 	for name, tc := range map[string]struct {
 		// stands is the Platform the API server holds, if any.
 		stands func(p *platformv1alpha1.Platform) *platformv1alpha1.Platform
@@ -1056,7 +1070,7 @@ func TestNoProjectOpensForAPlatformThatIsGone(t *testing.T) {
 		"made again":        {stands: func(p *platformv1alpha1.Platform) *platformv1alpha1.Platform { p.UID = "another"; return p }, want: func(err error) bool { return errors.Is(err, errPlatformDeleted) }},
 		"not read just now": {err: unread, want: func(err error) bool { return errors.Is(err, unread) }},
 	} {
-		for project, written := range map[string]bool{"a new project": false, "a project whose list is empty": true} {
+		for project, before := range projects {
 			t.Run(name+", "+project, func(t *testing.T) {
 				s := syncIdentityScheme(t)
 				p := syncIdentityPlatform(isolationVCluster)
@@ -1080,9 +1094,19 @@ func TestNoProjectOpensForAPlatformThatIsGone(t *testing.T) {
 					return c.Get(ctx, key, obj, opts...)
 				}})
 				r := &PlatformReconciler{Client: cached, APIReader: direct, Scheme: s, VClusterCfg: testVClusterCfg}
-				if written {
+				project := func() (*unstructured.Unstructured, error) {
+					ap := &unstructured.Unstructured{}
+					ap.SetGroupVersionKind(appProjectGVK)
+					return ap, api.Get(ctx, client.ObjectKey{Namespace: argoCDNamespace, Name: p.Name}, ap)
+				}
+				if before != nil {
 					if err := r.ensureAppProject(ctx, p); err != nil {
 						t.Fatalf("ensureAppProject with impersonation off: %v", err)
+					}
+					ap, err := project()
+					before(ap)
+					if err := errors.Join(err, api.Update(ctx, ap)); err != nil {
+						t.Fatalf("set the project up: %v", err)
 					}
 				}
 				if err := api.Update(ctx, argoCDSettings("true")); err != nil {
@@ -1093,21 +1117,94 @@ func TestNoProjectOpensForAPlatformThatIsGone(t *testing.T) {
 				if !tc.want(err) {
 					t.Errorf("ensureAppProject: %v", err)
 				}
-				ap := &unstructured.Unstructured{}
-				ap.SetGroupVersionKind(appProjectGVK)
-				read := api.Get(ctx, client.ObjectKey{Namespace: argoCDNamespace, Name: p.Name}, ap)
-				if err != nil && !written {
+				ap, read := project()
+				if err != nil && before == nil {
 					if !apierrors.IsNotFound(read) {
 						t.Errorf("the project: %v, want none written", read)
 					}
 					return
 				}
-				want := []interface{}{}
+				if read != nil {
+					t.Fatalf("get the project: %v", read)
+				}
+				var want []interface{}
 				if err == nil {
 					want = everyClusterScopedKind()
 				}
-				if got := projectClusterScopedKinds(t, api, p); !reflect.DeepEqual(got, want) {
+				if got, _, _ := unstructured.NestedSlice(ap.Object, "spec", "clusterResourceWhitelist"); len(got) != len(want) || (len(want) > 0 && !reflect.DeepEqual(got, want)) {
 					t.Errorf("the project admits cluster-scoped kinds %v, want %v", got, want)
+				}
+			})
+		}
+	}
+}
+
+// TestNoProjectOpensOnceItsPlatformIsTornDown: the next operator's teardown can run whole
+// while one that is held up reads the project, or between its last read and the write
+// that opens the list. Nothing is opened then. The Platform is read after its project, a
+// new project is created with its list empty, and an update names a project that is no
+// longer there.
+func TestNoProjectOpensOnceItsPlatformIsTornDown(t *testing.T) {
+	ctx := context.Background()
+	for project, written := range map[string]bool{"a new project": false, "a project whose list is empty": true} {
+		for _, moment := range []string{"as it is read", "as it is written"} {
+			t.Run(project+", "+moment, func(t *testing.T) {
+				s := syncIdentityScheme(t)
+				p := syncIdentityPlatform(isolationVCluster)
+				p.UID, p.Finalizers = "this", []string{finalizerName}
+				cl := fake.NewClientBuilder().WithScheme(s).WithStatusSubresource(p).WithObjects(p, argoCDSettings("false")).Build()
+				next := &PlatformReconciler{Client: cl, Scheme: s, VClusterCfg: testVClusterCfg}
+				if written {
+					if err := next.ensureAppProject(ctx, p); err != nil {
+						t.Fatalf("ensureAppProject with impersonation off: %v", err)
+					}
+				}
+				if err := cl.Update(ctx, argoCDSettings("true")); err != nil {
+					t.Fatalf("turn impersonation on: %v", err)
+				}
+				tornDown := false
+				tearDown := func(at string, obj client.Object) {
+					if tornDown || at != moment || obj.GetObjectKind().GroupVersionKind() != appProjectGVK {
+						return
+					}
+					tornDown = true
+					if err := cl.Delete(ctx, p.DeepCopy()); err != nil {
+						t.Fatalf("delete the Platform: %v", err)
+					}
+					if _, err := next.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(p)}); err != nil {
+						t.Fatalf("the next operator's teardown: %v", err)
+					}
+					if err := cl.Get(ctx, client.ObjectKeyFromObject(p), &platformv1alpha1.Platform{}); !apierrors.IsNotFound(err) {
+						t.Fatalf("the Platform after the teardown: %v, want it gone", err)
+					}
+				}
+				late := &PlatformReconciler{Scheme: s, VClusterCfg: testVClusterCfg, Client: interceptor.NewClient(cl, interceptor.Funcs{
+					Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+						tearDown("as it is read", obj)
+						return c.Get(ctx, key, obj, opts...)
+					},
+					Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+						tearDown("as it is written", obj)
+						return c.Create(ctx, obj, opts...)
+					},
+					Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+						tearDown("as it is written", obj)
+						return c.Update(ctx, obj, opts...)
+					},
+				})}
+				if err := late.ensureAppProject(ctx, p.DeepCopy()); err == nil {
+					t.Error("ensureAppProject reported nothing for a Platform that is gone")
+				}
+				if !tornDown {
+					t.Fatalf("the project was not reached %s", moment)
+				}
+				ap := &unstructured.Unstructured{}
+				ap.SetGroupVersionKind(appProjectGVK)
+				if err := client.IgnoreNotFound(cl.Get(ctx, client.ObjectKey{Namespace: argoCDNamespace, Name: p.Name}, ap)); err != nil {
+					t.Fatalf("get the project: %v", err)
+				}
+				if got, _, _ := unstructured.NestedSlice(ap.Object, "spec", "clusterResourceWhitelist"); len(got) != 0 {
+					t.Errorf("the Platform is gone and its project admits cluster-scoped kinds %v, want none", got)
 				}
 			})
 		}

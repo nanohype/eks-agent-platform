@@ -58,8 +58,8 @@ type VClusterConfig struct {
 
 // VClusterInitChart is one entry in experimental.deploy.vcluster.helm. JSON tags
 // let the operator chart render the structured vcluster.initCharts values into
-// the --vcluster-init-charts flag, so chart versions stay Renovate-visible in
-// values.yaml rather than buried in flags.
+// the --vcluster-init-charts flag, so a chart's version is set in values.yaml
+// rather than buried in a flag.
 type VClusterInitChart struct {
 	ChartName   string `json:"chartName"`
 	RepoURL     string `json:"repoURL"`
