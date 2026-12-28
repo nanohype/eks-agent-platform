@@ -235,7 +235,8 @@ The order:
    On the vcluster tier it also opens one thing. At its next pass over each Platform,
    about a minute later, the operator has the Platform's project admit every
    cluster-scoped kind, which then lands in the tenant's own vcluster alone
-   ([threat model](../adr/0003-threat-model.md#tenant-attacks-operator)). Each
+   ([threat model](../adr/0003-threat-model.md#tenant-attacks-operator)). Where the
+   switch is already on, the first pass after step 1's upgrade does it. Each
    vcluster-tier Platform says whether its project does, as of its last pass, and if
    not, why:
 
@@ -274,7 +275,7 @@ The order:
 
 To back out the switch:
 
-1. Change no Application's destination or project from here until step 4 prints
+1. Change no Application's destination or project from here until step 5 prints
    nothing. With the switch off Argo CD syncs with its controller's rights again, so
    while a tenant's project still admits cluster-scoped kinds, an Application in it that
    names the host can write any of them there.
@@ -291,8 +292,18 @@ To back out the switch:
        | select($own and (if ($to.server // "") == "" then $to.name != ($own | split(".")[1])
            else ($to.server | sub("/+$"; "")) != $own end)) | .metadata.name'
    ```
-3. Set the switch to `"false"` and apply it.
-4. Wait until this prints nothing. It lists each Platform's project still admitting
+3. Restart Argo CD's application controller. Each attempt of a sync goes by the project
+   as it was when the attempt began, and looks at the switch only once it has rendered.
+   So an attempt on the host that began before the operator emptied the list would write
+   there if the switch went off while it rendered. This returns once the old pods are
+   gone, and their attempts with them. The new pods go by the projects as they are:
+
+   ```bash
+   kubectl --context <cluster> -n argocd delete pods \
+     -l app.kubernetes.io/name=argocd-application-controller
+   ```
+4. Set the switch to `"false"` and apply it.
+5. Wait until this prints nothing. It lists each Platform's project still admitting
    cluster-scoped kinds. It reads the projects themselves, since a Platform's condition
    is as old as its last pass, and knows one by the account that only the operator
    names, since a label can be changed by hand:
@@ -304,11 +315,10 @@ To back out the switch:
        | .metadata.name'
    ```
 
-The operator passes over a Platform about a minute after its last pass, and empties the
-list before any step that could fail. After a pass that failed it waits longer, up to
-about 17 minutes, and a tenant can fail its Platform's passes from inside its vcluster.
-An operator run with `--disable-aws` makes no pass of its own after the switch. A
-restarted operator passes over every Platform straight away.
+The operator passes over a Platform about a minute after its last pass, up to about 17
+minutes after one that failed, and empties the list before any step whose failure ends
+the pass. An operator run with `--disable-aws` makes no pass of its own after the
+switch. A restarted operator passes over every Platform straight away.
 
 A project still listed after that has no pass coming. Its
 `agents.nanohype.dev/platform` label no longer names its Platform, which the operator's

@@ -515,14 +515,15 @@ recovery and is authored with the implementation.
 The vcluster version is a single knob: the pinned `spec.source.targetRevision` on the
 operator-rendered Application, surfaced as the `vcluster.chart.version` value on the
 operator chart and rolled per-env like every other pinned chart version. Control-plane
-upgrades are in-place (StatefulSet rolling update). Renovate proposes bumps; a human
-reviews majors — the same chart-pin discipline ADR 0003's supply-chain section already
-applies to the model gateway. The cross-version risk is specifically the synced-SA
-naming algorithm (`SafeConcatName`), which is vcluster-internal and could change across
-majors — which is exactly why the Pod Identity design discovers the synced SA by label
-and cross-checks the computed name: an upgrade that changes naming fails observably
-(the `discovered == computed` assertion trips) instead of silently breaking the
-tenant's credential binding.
+upgrades are in-place (StatefulSet rolling update). No Renovate rule matches the pin, so
+a person moves it, and the operator's own default with it:
+`scripts/check-vcluster-chart.py` fails when the two differ, and when the new chart
+renders a grant outside the tenant namespace. The cross-version risk is specifically the
+synced-SA naming algorithm (`SafeConcatName`), which is vcluster-internal and could
+change across majors — which is exactly why the Pod Identity design discovers the synced
+SA by label and cross-checks the computed name: an upgrade that changes naming fails
+observably (the `discovered == computed` assertion trips) instead of silently breaking
+the tenant's credential binding.
 
 ### Teardown ordering (finalizer semantics)
 

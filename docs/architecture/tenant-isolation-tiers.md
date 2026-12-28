@@ -37,7 +37,7 @@ per-Platform virtual cluster on top of the unchanged host-side provisioning:
 
 - **Install.** The operator declares the vcluster as an ArgoCD `Application` whose
   source is the upstream vcluster chart, pinned to one version
-  (`vcluster.chart.version` on the operator chart; Renovate bumps, a human reviews).
+  (`vcluster.chart.version` on the operator chart, which a person moves).
   ArgoCD does the Helm install — the operator never runs Helm, the same
   precedent as its `AppProject` declaration. **ArgoCD is a hard prerequisite**: on a
   cluster without it, a vcluster-tier Platform goes to `Failed` with
