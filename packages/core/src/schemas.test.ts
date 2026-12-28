@@ -35,6 +35,7 @@ describe('PlatformResource', () => {
       status: {
         phase: 'Suspended',
         iamRoleArn: 'arn:aws:iam::000000000000:role/cluster-acme-tenant',
+        permissionsBoundaryArn: 'arn:aws:iam::000000000000:policy/cluster-tenant-boundary',
         sessionRoleArn: 'arn:aws:iam::000000000000:role/cluster-acme-session',
         evalRoleArn: 'arn:aws:iam::000000000000:role/eks-agent-platform/tenants/cluster-acme-eval',
         evalNamespace: 'eval-runner',
@@ -60,6 +61,7 @@ describe('PlatformResource', () => {
       },
     });
     expect(p.status?.suspendedReason).toBe('budget-exceeded');
+    expect(p.status?.permissionsBoundaryArn).toContain('boundary');
     expect(p.status?.sessionRoleArn).toContain('session');
     expect(p.status?.evalRoleArn).toContain('eval');
     expect(p.status?.evalNamespace).toBe('eval-runner');

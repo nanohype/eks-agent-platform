@@ -9,11 +9,13 @@ package controller
 import (
 	"context"
 	"errors"
+	"fmt"
 	"reflect"
-	"strconv"
+	"slices"
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
+	networkingv1 "k8s.io/api/networking/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -379,10 +381,11 @@ func TestModelGatewayRouteMatchIsExact(t *testing.T) {
 
 // TestModelGatewayBedrockBackendEndpoint pins the upstream the gateway dials.
 //
-// The port is a second construction of a number that lives in cilium_egress.go,
-// where the gateway's Envoy pods are allowed egress on TCP/443 and nothing else
-// — that rule plus the pod selector is the model boundary. Nothing in Go
-// compares the two, so they are compared here.
+// The port is a second construction of a number that lives in
+// platform_network_policy.go and cilium_egress.go, one for each network engine,
+// where the gateway's Envoy pods are allowed egress to any address on TCP/443 —
+// that rule plus the pod selector is the model boundary. Nothing in Go compares
+// the three, so they are compared here.
 func TestModelGatewayBedrockBackendEndpoint(t *testing.T) {
 	s := mgwScheme(t)
 	cl := readyPlatform(t, s)
@@ -405,30 +408,26 @@ func TestModelGatewayBedrockBackendEndpoint(t *testing.T) {
 		t.Errorf("Bedrock port: got %d want %d", port, bedrockHTTPSPort)
 	}
 
-	// The egress policy is the other half: the Backend names a port, and
-	// gatewayEgressCiliumRules decides whether the gateway may dial it. Compared
-	// as rendered, because nothing in Go relates them — dial a port egress does
-	// not allow and the call hangs to a timeout, which reads as a slow model
-	// rather than as a misconfiguration.
-	wantPort := strconv.Itoa(bedrockHTTPSPort)
-	allowed := false
-	for _, rule := range gatewayEgressCiliumRules() {
-		m, _ := rule.(map[string]interface{})
-		toPorts, _ := m["toPorts"].([]interface{})
-		for _, tp := range toPorts {
-			pm, _ := tp.(map[string]interface{})
-			ports, _ := pm["ports"].([]interface{})
-			for _, p := range ports {
-				e, _ := p.(map[string]interface{})
-				if e["port"] == wantPort && e["protocol"] == "TCP" {
-					allowed = true
-				}
-			}
-		}
+	// The egress policies are the other half: the Backend names a port, and the
+	// gateway's policy on each engine decides whether it may dial it. Compared as
+	// rendered, because nothing in Go relates them — dial a port egress does not
+	// allow and the call hangs to a timeout, which reads as a slow model rather
+	// than as a misconfiguration.
+	dialed := fmt.Sprintf("%d/TCP", bedrockHTTPSPort)
+	bedrock := map[string]interface{}{"toEntities": []interface{}{"all"}, "toPorts": ciliumPorts(dialed)}
+	if !slices.ContainsFunc(gatewayEgressCiliumRules(), func(rule interface{}) bool { return reflect.DeepEqual(rule, bedrock) }) {
+		t.Errorf("the gateway's Cilium egress has no rule for %s to any address, but the Bedrock Backend dials that port — "+
+			"the gateway would hang until the connection times out", dialed)
 	}
-	if !allowed {
-		t.Errorf("gateway egress policy allows no TCP/%s rule, but the Bedrock Backend dials that port — "+
-			"the gateway would hang until the connection times out", wantPort)
+	p := newPlatform(ctrlTestPlatform, "team")
+	policies := newPolicyClient(t)
+	if err := (&PlatformReconciler{Client: policies, NetworkEngine: "kubernetes"}).ensureGatewayEgressPolicy(context.Background(), p); err != nil {
+		t.Fatalf("ensureGatewayEgressPolicy: %v", err)
+	}
+	if !slices.ContainsFunc(fetchPolicy(t, policies, p, "gateway-egress").Spec.Egress, func(rule networkingv1.NetworkPolicyEgressRule) bool {
+		return len(rule.To) == 0 && slices.Equal(policyPorts(rule.Ports), []string{dialed})
+	}) {
+		t.Errorf("the gateway's standard egress has no rule for %s to any address, but the Bedrock Backend dials that port", dialed)
 	}
 }
 

@@ -208,6 +208,8 @@ export type PodIdentityStatus = z.infer<typeof PodIdentityStatus>;
 export const PlatformStatus = z.object({
   phase: z.string().optional(),
   iamRoleArn: z.string().optional(),
+  // The boundary the operator is configured to create that role with.
+  permissionsBoundaryArn: z.string().optional(),
   sessionRoleArn: z.string().optional(),
   evalRoleArn: z.string().optional(),
   evalNamespace: z.string().optional(),

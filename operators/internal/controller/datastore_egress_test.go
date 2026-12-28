@@ -1,13 +1,16 @@
 package controller
 
 import (
+	"context"
 	"reflect"
 	"slices"
 	"strings"
 	"testing"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 
+	agentsv1alpha1 "github.com/nanohype/eks-agent-platform/operators/api/agents/v1alpha1"
 	platformv1alpha1 "github.com/nanohype/eks-agent-platform/operators/api/platform/v1alpha1"
 )
 
@@ -154,11 +157,14 @@ func TestAWSServiceFQDNs_SecretsManagerFollowsTheGrant(t *testing.T) {
 		p.Spec.Identity.DirectSecretReads = []string{"vendor/key", "oncall/hmac"}
 		return p
 	}
+	oneRead := platformWith()
+	oneRead.Spec.Identity.DirectSecretReads = []string{"vendor/key"}
 	for _, tc := range []struct {
 		name string
 		p    *platformv1alpha1.Platform
 		want []string
 	}{
+		{"one declared read", oneRead, []string{host}},
 		{"declared reads", reads(platformWith()), []string{host}},
 		{"relational, for its master secret", platformWith(platformv1alpha1.DatastoreRelational), []string{host}},
 		{"both", reads(platformWith(platformv1alpha1.DatastoreRelational)), []string{host}},
@@ -199,6 +205,23 @@ func TestAWSServiceFQDNs_CapabilitiesFollowTheGrant(t *testing.T) {
 				t.Fatalf("an unknown region must yield no rule, got %v", got)
 			}
 		})
+	}
+}
+
+// One name is enough to open the rule, so a Platform that declares a single need
+// is not left with none, and it opens TCP 443 on that name and no other port.
+func TestTenantEgressCiliumRules_OneHostOpensTheRule(t *testing.T) {
+	const host = "sqs.us-west-2.amazonaws.com"
+	rules := tenantEgressCiliumRules(nil, []string{host})
+	if want := len(tenantEgressCiliumRules(nil, nil)) + 1; len(rules) != want {
+		t.Fatalf("one name gives %d rules, want %d", len(rules), want)
+	}
+	want := map[string]interface{}{
+		"toFQDNs": []interface{}{map[string]interface{}{"matchName": host}},
+		"toPorts": ciliumPorts("443/TCP"),
+	}
+	if got := rules[len(rules)-1]; !reflect.DeepEqual(got, want) {
+		t.Fatalf("the rule it opens is %v, want %v", got, want)
 	}
 }
 
@@ -243,39 +266,56 @@ func TestAWSServiceFQDNs_ProtocolKindsContributeNoHostname(t *testing.T) {
 // boundary this design refuses. A tenant reaching nothing is a visible outage; a
 // tenant reaching everything on 443 is a silent hole.
 func TestAWSServiceFQDNs_UnknownRegionFailsClosed(t *testing.T) {
-	if got := awsServiceFQDNs(platformWith(platformv1alpha1.DatastoreObjectStore), ""); got != nil {
+	p := platformWith(platformv1alpha1.DatastoreObjectStore)
+	if got := awsServiceFQDNs(p, ""); got != nil {
 		t.Fatalf("an unknown region must yield no rule, got %v", got)
+	}
+
+	// Neither policy that names a service stands a region of its own in for the one
+	// it was not given.
+	cl := ciliumTestClient(t)
+	fleet := &agentsv1alpha1.AgentFleet{ObjectMeta: metav1.ObjectMeta{Name: "workers", Namespace: PlatformNamespace(p)}}
+	if err := (&PlatformReconciler{Client: cl, NetworkEngine: NetworkEngineCilium}).ensureTenantCiliumEgress(context.Background(), p); err != nil {
+		t.Fatalf("ensureTenantCiliumEgress: %v", err)
+	}
+	if err := (&AgentFleetReconciler{Client: cl, NetworkEngine: NetworkEngineCilium}).ensureFleetCiliumEgress(context.Background(), fleet, p); err != nil {
+		t.Fatalf("ensureFleetCiliumEgress: %v", err)
+	}
+	for _, name := range []string{"tenant-egress", "fleet-workers"} {
+		egress, _, _ := unstructured.NestedSlice(getCNP(t, cl, PlatformNamespace(p), name).Object, "spec", "egress")
+		if len(egress) == 0 {
+			t.Fatalf("%s carries no egress rule; the check would pass vacuously", name)
+		}
+		for _, rule := range egress {
+			if names := asObject(t, rule, name)["toFQDNs"]; names != nil {
+				t.Errorf("with no region, %s opens %v", name, names)
+			}
+		}
 	}
 }
 
 // toFQDNs is inert unless cilium can observe the tenant's DNS answers, so the
 // DNS rule has to carry an L7 matchPattern. Without it the policy is accepted,
 // reports Valid, and silently denies every packet — which is the failure mode
-// this whole file exists to stop repeating.
+// this whole file exists to stop repeating. The rule reaches the host's resolver
+// alone, on the DNS port alone.
 func TestTenantEgressCiliumRules_DNSRuleEnablesFQDNVisibility(t *testing.T) {
-	rules := tenantEgressCiliumRules(nil, []string{"s3.us-west-2.amazonaws.com"})
-
-	var sawDNSL7 bool
-	for _, raw := range rules {
-		rule := raw.(map[string]interface{})
-		eps, _ := rule["toEndpoints"].([]interface{})
-		if len(eps) == 0 {
-			continue
-		}
-		lbls, _ := eps[0].(map[string]interface{})["matchLabels"].(map[string]interface{})
-		if lbls["k8s:k8s-app"] != "kube-dns" {
-			continue
-		}
-		for _, tp := range rule["toPorts"].([]interface{}) {
-			if r, ok := tp.(map[string]interface{})["rules"].(map[string]interface{}); ok {
-				if dns, ok := r["dns"].([]interface{}); ok && len(dns) > 0 {
-					sawDNSL7 = true
-				}
-			}
-		}
+	want := map[string]interface{}{
+		"toEndpoints": []interface{}{map[string]interface{}{"matchLabels": map[string]interface{}{
+			"k8s:io.kubernetes.pod.namespace": "kube-system",
+			"k8s:k8s-app":                     "kube-dns",
+		}}},
+		"toPorts": []interface{}{map[string]interface{}{
+			"ports": []interface{}{
+				map[string]interface{}{"port": "53", "protocol": "UDP"},
+				map[string]interface{}{"port": "53", "protocol": "TCP"},
+			},
+			"rules": map[string]interface{}{"dns": []interface{}{map[string]interface{}{"matchPattern": "*"}}},
+		}},
 	}
-	if !sawDNSL7 {
-		t.Fatal("the kube-dns rule carries no L7 dns matchPattern — cilium cannot populate " +
-			"its FQDN cache, so every toFQDNs rule matches nothing and silently denies")
+	rules := tenantEgressCiliumRules(nil, []string{"s3.us-west-2.amazonaws.com"})
+	if !slices.ContainsFunc(rules, func(rule interface{}) bool { return reflect.DeepEqual(rule, want) }) {
+		t.Fatalf("no rule is %v — without its L7 dns matchPattern cilium cannot populate its FQDN cache, "+
+			"so every toFQDNs rule matches nothing and silently denies: %v", want, rules)
 	}
 }

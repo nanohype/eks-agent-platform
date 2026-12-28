@@ -8,6 +8,7 @@ package controller
 
 import (
 	"context"
+	"slices"
 	"testing"
 
 	corev1 "k8s.io/api/core/v1"
@@ -117,6 +118,27 @@ func TestSandboxScaledObjectReadsTheBridgeKey(t *testing.T) {
 	}
 }
 
+// TestMetricsBridgeServiceStaysInsideTheCluster: KEDA reads the bridge by cluster DNS. A
+// Service of another type, or one with external addresses, would take traffic for the
+// bridge from outside the cluster.
+func TestMetricsBridgeServiceStaysInsideTheCluster(t *testing.T) {
+	ctx := context.Background()
+	pool, p := sandboxPoolFixture()
+	s := sandboxPoolScheme(t)
+	cl := fake.NewClientBuilder().WithScheme(s).Build()
+	r := &SandboxPoolReconciler{Client: cl, Scheme: s}
+	if err := r.ensureMetricsBridgeService(ctx, pool, p); err != nil {
+		t.Fatalf("ensureMetricsBridgeService: %v", err)
+	}
+	svc := &corev1.Service{}
+	if err := cl.Get(ctx, types.NamespacedName{Namespace: PlatformNamespace(p), Name: metricsBridgeName(pool)}, svc); err != nil {
+		t.Fatalf("metrics bridge Service not created: %v", err)
+	}
+	if svc.Spec.Type != corev1.ServiceTypeClusterIP || len(svc.Spec.ExternalIPs) > 0 {
+		t.Errorf("the bridge's Service is a %s with external addresses %v, want a ClusterIP with none", svc.Spec.Type, svc.Spec.ExternalIPs)
+	}
+}
+
 // TestMetricsBridgeNetworkPolicyAdmitsKeda pins the ingress rule on the bridge.
 //
 // The bridge exists to be scraped by KEDA and by nothing else. Its policy sets
@@ -165,6 +187,9 @@ func TestMetricsBridgeNetworkPolicyAdmitsKeda(t *testing.T) {
 	rule := np.Spec.Ingress[0]
 	if len(rule.From) != 1 {
 		t.Fatalf("want exactly one ingress peer, got %d", len(rule.From))
+	}
+	if got := policyPorts(rule.Ports); !slices.Equal(got, []string{"8080/TCP"}) {
+		t.Errorf("KEDA's namespace is admitted on %v, want the bridge's port, 8080 over TCP, alone", got)
 	}
 	sel := rule.From[0].NamespaceSelector
 	if sel == nil {
