@@ -16,9 +16,12 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	ctrlruntime "sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/log"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	agentsv1alpha1 "github.com/nanohype/eks-agent-platform/operators/api/agents/v1alpha1"
+	platformv1alpha1 "github.com/nanohype/eks-agent-platform/operators/api/platform/v1alpha1"
 )
 
 // SandboxPoolReconciler reconciles SandboxPool CRs into a Deployment of
@@ -106,7 +109,34 @@ func (r *SandboxPoolReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	}
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&agentsv1alpha1.SandboxPool{}).
+		Watches(&platformv1alpha1.Platform{}, handler.EnqueueRequestsFromMapFunc(r.platformToPools)).
 		Named("sandboxpool").
 		WithOptions(ctrlruntime.Options{MaxConcurrentReconciles: c}).
 		Complete(r)
+}
+
+// platformToPools maps a Platform event onto every pool that references it.
+//
+// A pool past Pending is not requeued, so without this watch the workers of a
+// suspended Platform would keep running, and a pool would stay suspended after
+// its Platform recovered, until the pool itself changed. Namespace-scoped,
+// matching how a pool resolves its Platform.
+func (r *SandboxPoolReconciler) platformToPools(ctx context.Context, obj client.Object) []reconcile.Request {
+	p, ok := obj.(*platformv1alpha1.Platform)
+	if !ok {
+		return nil
+	}
+	var pools agentsv1alpha1.SandboxPoolList
+	if err := r.List(ctx, &pools, client.InNamespace(p.Namespace)); err != nil {
+		log.FromContext(ctx).Error(err, "list SandboxPools for a Platform event", "platform", client.ObjectKeyFromObject(p))
+		return nil
+	}
+	var out []reconcile.Request
+	for i := range pools.Items {
+		if pools.Items[i].Spec.PlatformRef.Name != p.Name {
+			continue
+		}
+		out = append(out, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(&pools.Items[i])})
+	}
+	return out
 }

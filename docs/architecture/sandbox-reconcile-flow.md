@@ -40,7 +40,7 @@ sequenceDiagram
   SR->>K8s: write SandboxPool.status<br/>· phase · readyWorkers · condition
 ```
 
-The reconcile gates entirely on the owning Platform: a missing or not-Ready Platform holds the pool at `Pending`; a `Suspended` Platform (the budget kill-switch) tears the workers down without removing the NetworkPolicy, so recovery doesn't reopen the namespace. See [kill-switch-flow.md](./kill-switch-flow.md) for how a Platform reaches `Suspended`.
+The reconcile gates entirely on the owning Platform: a missing or not-Ready Platform holds the pool at `Pending`; a `Suspended` Platform (the budget kill-switch) tears the workers down without removing the NetworkPolicy, so recovery doesn't reopen the namespace. Each change of a Platform reconciles its pools, so a suspension stops workers that are already running, and lifting it starts them again. See [kill-switch-flow.md](./kill-switch-flow.md) for how a Platform reaches `Suspended`.
 
 ## Worker pool
 
