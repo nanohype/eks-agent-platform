@@ -11,13 +11,16 @@ import (
 	"slices"
 	"testing"
 
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	agentsv1alpha1 "github.com/nanohype/eks-agent-platform/operators/api/agents/v1alpha1"
@@ -202,5 +205,76 @@ func TestMetricsBridgeNetworkPolicyAdmitsKeda(t *testing.T) {
 	if got := sel.MatchLabels["kubernetes.io/metadata.name"]; got != "keda" {
 		t.Errorf("namespaceSelector names %q, want the keda namespace — anything else and KEDA's scrape "+
 			"is refused, so the pool silently stops scaling", got)
+	}
+}
+
+// TestARecoveryPutsBackWhatASuspensionTook: a suspension leaves a pool its own
+// network policy alone, and the first pass once the Platform is Ready again writes
+// the rest back, the KEDA ScaledObject included.
+func TestARecoveryPutsBackWhatASuspensionTook(t *testing.T) {
+	ctx := context.Background()
+	s := sandboxPoolScheme(t)
+	if err := appsv1.AddToScheme(s); err != nil {
+		t.Fatal(err)
+	}
+	pool, p := sandboxPoolFixture()
+	p.Namespace = pool.Namespace
+	pool.Spec.PlatformRef.Name = p.Name
+	pool.Spec.APIKeySecret = &corev1.SecretKeySelector{
+		LocalObjectReference: corev1.LocalObjectReference{Name: "sandbox-api"},
+		Key:                  "api-key",
+	}
+	cl := fake.NewClientBuilder().WithScheme(s).WithStatusSubresource(p).WithObjects(p).Build()
+	r := &SandboxPoolReconciler{Client: cl, Scheme: s, ShimImage: "shim"}
+
+	// passOn runs a pass on a Platform in phase and names the objects it leaves.
+	passOn := func(phase string) []string {
+		t.Helper()
+		p.Status.Phase = phase
+		if err := cl.Status().Update(ctx, p); err != nil {
+			t.Fatalf("set the Platform %s: %v", phase, err)
+		}
+		if got, _, err := r.reconcileSandboxPoolSelf(ctx, pool); err != nil || got != phase {
+			t.Fatalf("a pass on a Platform that is %s: phase %q, %v", phase, got, err)
+		}
+		scaledObjects := &unstructured.UnstructuredList{}
+		scaledObjects.SetGroupVersionKind(kedaGV.WithKind("ScaledObjectList"))
+		var left []string
+		for kind, list := range map[string]client.ObjectList{
+			"Deployment":    &appsv1.DeploymentList{},
+			"Service":       &corev1.ServiceList{},
+			"NetworkPolicy": &networkingv1.NetworkPolicyList{},
+			"ScaledObject":  scaledObjects,
+		} {
+			if err := cl.List(ctx, list, client.InNamespace(PlatformNamespace(p))); err != nil {
+				t.Fatalf("list each %s: %v", kind, err)
+			}
+			if err := apimeta.EachListItem(list, func(obj runtime.Object) error {
+				left = append(left, kind+" "+obj.(client.Object).GetName())
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		slices.Sort(left)
+		return left
+	}
+
+	running := []string{
+		"Deployment sandbox-batch",
+		"Deployment sandbox-batch-metrics",
+		"NetworkPolicy sandbox-batch",
+		"NetworkPolicy sandbox-batch-metrics",
+		"ScaledObject sandbox-batch",
+		"Service sandbox-batch-metrics",
+	}
+	if got := passOn(phaseReady); !slices.Equal(got, running) {
+		t.Fatalf("a running pool has %q, want %q", got, running)
+	}
+	if got, want := passOn(phaseSuspended), []string{"NetworkPolicy sandbox-batch"}; !slices.Equal(got, want) {
+		t.Errorf("a suspended pool has %q, want %q", got, want)
+	}
+	if got := passOn(phaseReady); !slices.Equal(got, running) {
+		t.Errorf("a pool that came back has %q, want %q", got, running)
 	}
 }
