@@ -395,6 +395,40 @@ func TestARefusedPolicyWriteFailsTheReconcile(t *testing.T) {
 	}
 }
 
+// TestARefusedPolicyWriteSaysWhichItWas: a pass writes many objects, two policies for a
+// sandbox pool alone, so the error for a refused write says what was being written. The
+// API server's answer need not say it, and here it does not. The Platform's
+// tenant-ingress, tenant-egress and gateway-egress are not listed: their refusal is
+// returned as it came.
+func TestARefusedPolicyWriteSaysWhichItWas(t *testing.T) {
+	refusal := apierrors.NewTimeoutError("request did not complete within requested timeout", 1)
+	for engine, policies := range map[string]map[string]string{
+		kubernetesEngine: {
+			"NetworkPolicy/fleet-workers":          "ensure NetworkPolicy",
+			"NetworkPolicy/sandbox-batch":          "network policy",
+			"NetworkPolicy/sandbox-batch-metrics":  "metrics bridge network policy",
+			"NetworkPolicy/session-session":        "network policy",
+			"NetworkPolicy/vcluster-api-access":    "ensure vcluster api access",
+			"NetworkPolicy/vcluster-control-plane": "ensure vcluster control-plane egress",
+		},
+		NetworkEngineCilium: {
+			"CiliumNetworkPolicy/fleet-workers":          "ensure CiliumNetworkPolicy",
+			"CiliumNetworkPolicy/vcluster-api-access":    "ensure vcluster api access",
+			"CiliumNetworkPolicy/vcluster-control-plane": "ensure vcluster control-plane egress",
+		},
+	} {
+		for name, says := range policies {
+			t.Run(engine+"/"+name, func(t *testing.T) {
+				run := newPolicyRun(t, engine, isolationVCluster)
+				run.host.refuse, run.host.refusal = name, refusal
+				if err := run.pass(); !errors.Is(err, refusal) || !strings.Contains(err.Error(), ": "+says+": "+refusal.Error()) {
+					t.Errorf("creating it was refused and the reconcilers returned %v, want the refusal behind %q", err, says)
+				}
+			})
+		}
+	}
+}
+
 // TestTheOperatorsRoleAllowsEveryPolicyWrite: the reconcilers create a policy, put it
 // back and delete it, and read it through a cache that lists and watches its kind. A
 // role that allows less leaves a changed policy as it was made, with an error in the
