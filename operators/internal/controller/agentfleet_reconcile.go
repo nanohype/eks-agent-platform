@@ -669,5 +669,5 @@ func safeAgentCount(fleet *agentsv1alpha1.AgentFleet) int32 {
 	if n > 2147483647 {
 		return 2147483647
 	}
-	return int32(n) //nolint:gosec // bounded by the check above
+	return int32(n) // bounded by the check above
 }

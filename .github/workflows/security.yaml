@@ -257,21 +257,27 @@ jobs:
           cache-dependency-path: operators/go.sum
       # gosec passes over a package it cannot load: it names none and exits 0. So
       # the step also holds what gosec read against the Go files the repository
-      # tracks, and fails if it missed one. Test files are left out of both.
+      # tracks, and fails if it missed one. Test files are left out of both. A file
+      # this runner does not build, such as one for another system, counts as missed
+      # and needs a scan of its own.
       #
       # It scans from the repository root, because gosec names files in its report
       # from the directory it scans and code scanning looks them up from the root.
+      #
+      # An exclusion has to name its rule and give a reason. gosec takes one that
+      # names no rule, or mistypes it, for an exclusion from every rule.
       - name: gosec
         env:
           # Pinned for the reason the govulncheck step below states, and built
           # with the module's own toolchain, since a scanner built with an older
           # Go may not load the module's code.
-          GOSEC_VERSION: v2.30.0
+          GOSEC_VERSION: v2.31.0
         run: |
           set -euo pipefail
           go install "github.com/securego/gosec/v2/cmd/gosec@${GOSEC_VERSION}"
-          "$(go env GOPATH)/bin/gosec" -severity medium -fmt sarif -out gosec.sarif \
-            -stdout -verbose text -log gosec.log ./...
+          "$(go env GOPATH)/bin/gosec" -severity medium \
+            -nosec-require-rules -nosec-require-justification \
+            -fmt sarif -out gosec.sarif -stdout -verbose text ./... 2>&1 | tee gosec.log
           tracked="$(git ls-files '*.go' ':!*_test.go' | sort)"
           unread="$(comm -23 <(echo "$tracked") \
             <(sed -n "s#^.*Checking file: $PWD/##p" gosec.log | sort))"
