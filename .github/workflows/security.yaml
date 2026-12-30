@@ -307,7 +307,7 @@ jobs:
           cache-dependency-path: operators/go.sum
       # verify: false — see the note in ci.yaml. The default schema check is a
       # network fetch that fails the job when golangci-lint.run is unreachable.
-      - uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9
+      - uses: golangci/golangci-lint-action@7ea8a6a1a5d2fe712d3dd4b2c555144a110eb5b6 # v10
         with:
           working-directory: operators
           version: ${{ env.GOLANGCI_VERSION }}
