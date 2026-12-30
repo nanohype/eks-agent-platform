@@ -89,6 +89,14 @@
       "datasourceTemplate": "go"
     },
     {
+      "description": "gosec, installed with `go install` by the security workflow.",
+      "customType": "regex",
+      "managerFilePatterns": ["/^\\.github/workflows/.+\\.ya?ml$/"],
+      "matchStrings": ["GOSEC_VERSION:\\s*\"?(?<currentValue>[^\"\\s]+)\"?"],
+      "depNameTemplate": "github.com/securego/gosec/v2",
+      "datasourceTemplate": "go"
+    },
+    {
       "description": "tflint, pinned as a setup-tflint action input rather than a `uses:` ref.",
       "customType": "regex",
       "managerFilePatterns": ["/^\\.github/workflows/.+\\.ya?ml$/"],
