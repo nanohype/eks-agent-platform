@@ -66,7 +66,7 @@ RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
     go build -mod=readonly -trimpath -tags=urfave_cli_no_template,grpcnotrace \
       -ldflags="-s -w" -o /out/ant ./cmd/ant
 
-FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
+FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c
 
 # The agent's tool calls run in this container, so it carries a real
 # userland — bash at /bin/bash (required by `ant`), git, and TLS roots
