@@ -77,7 +77,7 @@ func (fc fileCoverage) percent() float64 {
 // range emitted by more than one instrumented test binary in a -coverpkg merge)
 // collapse to one, hit if any copy was hit — matching `go tool cover -func`.
 func parseProfile(path string) (map[string][]block, error) {
-	f, err := os.Open(path) //nolint:gosec // a dev tool reading the cover profile path passed on the command line
+	f, err := os.Open(path) // #nosec G304 G703 -- a dev tool reading the cover profile path passed on the command line
 	if err != nil {
 		return nil, err
 	}
@@ -181,7 +181,7 @@ func leadingInt(s string) int {
 // carry the ignore marker. A missing file yields an empty set (the block simply
 // isn't excluded), so a stale profile can never make the gate pass by accident.
 func ignoredLines(file string) (map[int]bool, error) {
-	f, err := os.Open(file) //nolint:gosec // reads a source file named by the cover profile
+	f, err := os.Open(file) // #nosec G304 -- reads a source file named by the cover profile, which the caller's own test run wrote
 	if err != nil {
 		if os.IsNotExist(err) {
 			return map[int]bool{}, nil

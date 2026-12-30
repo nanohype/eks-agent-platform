@@ -150,14 +150,14 @@ func WritePlatformNew(opts PlatformNewOptions) (string, error) {
 	}
 	// Scaffold output the user asked for on their own machine, to be read,
 	// committed, and `kubectl apply`-ed — conventional 0755/0644, not secrets.
-	if err := os.MkdirAll(outDir, 0o755); err != nil { //nolint:gosec // user-facing scaffold directory, not sensitive
+	if err := os.MkdirAll(outDir, 0o755); err != nil { // #nosec G301 -- user-facing scaffold directory, not sensitive
 		return "", fmt.Errorf("create %s: %w", outDir, err)
 	}
 	yamlPath := filepath.Join(outDir, "platform.yaml")
-	if err := os.WriteFile(yamlPath, yamlBytes, 0o644); err != nil { //nolint:gosec // user-facing scaffold file, meant to be read + committed
+	if err := os.WriteFile(yamlPath, yamlBytes, 0o644); err != nil { // #nosec G306 -- user-facing scaffold file, meant to be read + committed
 		return "", fmt.Errorf("write %s: %w", yamlPath, err)
 	}
-	if err := os.WriteFile(filepath.Join(outDir, "README.md"), []byte(readme), 0o644); err != nil { //nolint:gosec // user-facing scaffold file, meant to be read + committed
+	if err := os.WriteFile(filepath.Join(outDir, "README.md"), []byte(readme), 0o644); err != nil { // #nosec G306 -- user-facing scaffold file, meant to be read + committed
 		return "", fmt.Errorf("write README.md: %w", err)
 	}
 	return yamlPath, nil
