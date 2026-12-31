@@ -254,7 +254,7 @@ func TestModelGateway_RouteTaskRefusals(t *testing.T) {
 // TestModelGateway_PlatformRefIsImmutable: a gateway belongs to one Platform for its
 // lifetime.
 func TestModelGateway_PlatformRefIsImmutable(t *testing.T) {
-	platformRefIsImmutable(t, &agentsv1alpha1.ModelGateway{
+	platformRefIsImmutable(t, "gateway", &agentsv1alpha1.ModelGateway{
 		ObjectMeta: metav1.ObjectMeta{Name: uniqueName(t, "g"), Namespace: testNs},
 		Spec: agentsv1alpha1.ModelGatewaySpec{
 			PlatformRef: commonv1alpha1.LocalRef{Name: "first"},

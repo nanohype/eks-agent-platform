@@ -49,8 +49,6 @@ flowchart TD
   Eval -- "emits CronWorkflow ref" --> WT
 ```
 
-A `ModelGateway`, `AgentFleet`, `SandboxPool` or `AgentSandbox` belongs to one Platform for its lifetime: the API server refuses a change to `spec.platformRef`. To move one, or to correct a mistyped name, delete it and create it again.
-
 ## AWS-side resources per Platform
 
 ```mermaid

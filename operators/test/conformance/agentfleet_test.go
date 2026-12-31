@@ -78,7 +78,7 @@ func TestAgentFleet_ScalingMinZeroRoundTrips(t *testing.T) {
 
 // TestAgentFleet_PlatformRefIsImmutable: a fleet belongs to one Platform for its lifetime.
 func TestAgentFleet_PlatformRefIsImmutable(t *testing.T) {
-	platformRefIsImmutable(t, &agentsv1alpha1.AgentFleet{
+	platformRefIsImmutable(t, "fleet", &agentsv1alpha1.AgentFleet{
 		ObjectMeta: metav1.ObjectMeta{Name: uniqueName(t, "f"), Namespace: testNs},
 		Spec: agentsv1alpha1.AgentFleetSpec{
 			PlatformRef: commonv1alpha1.LocalRef{Name: "first"},

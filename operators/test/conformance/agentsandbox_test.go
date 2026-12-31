@@ -20,7 +20,7 @@ import (
 // TestAgentSandbox_PlatformRefIsImmutable: a sandbox belongs to one Platform for its
 // lifetime.
 func TestAgentSandbox_PlatformRefIsImmutable(t *testing.T) {
-	platformRefIsImmutable(t, &agentsv1alpha1.AgentSandbox{
+	platformRefIsImmutable(t, "sandbox", &agentsv1alpha1.AgentSandbox{
 		ObjectMeta: metav1.ObjectMeta{Name: uniqueName(t, "box"), Namespace: testNs},
 		Spec: agentsv1alpha1.AgentSandboxSpec{
 			PlatformRef:      commonv1alpha1.LocalRef{Name: "first"},

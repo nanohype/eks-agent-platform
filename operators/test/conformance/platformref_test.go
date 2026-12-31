@@ -27,25 +27,34 @@ import (
 
 // platformRefIsImmutable: obj belongs to the Platform "first" for its lifetime. The API
 // server refuses another platformRef, an object without one and an object without a spec.
-// Every other field stays open to change: rest is a merge patch that changes each of
-// them, and obj sets those that have no default, so that each has a value to change.
+// To the first it answers that the noun, such as "fleet", has to be deleted and created
+// again. Every other field stays open to change: rest is a merge patch that changes each
+// of them, and obj sets those that have no default, so that each has a value to change.
 //
 // There is no Platform "first", as when its name is mistyped. Deleting obj takes it away
 // all the same, so that it can be created again under the right name. reconcile runs its
 // controller.
-func platformRefIsImmutable[T client.Object](t *testing.T, obj T, rest string, reconcile func(context.Context, *testing.T, T)) {
+func platformRefIsImmutable[T client.Object](t *testing.T, noun string, obj T, rest string, reconcile func(context.Context, *testing.T, T)) {
 	t.Helper()
 	ctx := context.Background()
 	ensureNs(ctx, t)
 	mustCreate(ctx, t, obj)
 
-	for _, tc := range []struct{ change, patch, refusal string }{
-		{"another Platform", `{"spec":{"platformRef":{"name":"second"}}}`, "platformRef is immutable"},
-		{"no Platform", `{"spec":{"platformRef":null}}`, "spec.platformRef: Required value"},
-		{"no spec", `{"spec":null}`, "spec: Required value"},
-		{"every other field", rest, ""},
+	immutable := "platformRef is immutable; to change it, delete the " + noun + " and create it again"
+	for _, tc := range []struct {
+		change, patch, refusal string
+		patchType              types.PatchType
+	}{
+		{"another Platform", `{"spec":{"platformRef":{"name":"second"}}}`, immutable, types.MergePatchType},
+		{"a longer name", `{"spec":{"platformRef":{"name":"first-2"}}}`, immutable, types.MergePatchType},
+		{"an empty name", `{"spec":{"platformRef":{"name":""}}}`, immutable, types.MergePatchType},
+		{"no Platform", `{"spec":{"platformRef":null}}`, "spec.platformRef: Required value", types.MergePatchType},
+		{"no spec", `{"spec":null}`, "spec: Required value", types.MergePatchType},
+		{"a null Platform", `[{"op":"replace","path":"/spec/platformRef","value":null}]`, "spec.platformRef: ", types.JSONPatchType},
+		{"a null spec", `[{"op":"replace","path":"/spec","value":null}]`, "spec: ", types.JSONPatchType},
+		{"every other field", rest, "", types.MergePatchType},
 	} {
-		err := k8sClient.Patch(ctx, obj.DeepCopyObject().(client.Object), client.RawPatch(types.MergePatchType, []byte(tc.patch)),
+		err := k8sClient.Patch(ctx, obj.DeepCopyObject().(client.Object), client.RawPatch(tc.patchType, []byte(tc.patch)),
 			client.FieldValidation(metav1.FieldValidationStrict))
 		switch {
 		case tc.refusal == "" && err != nil:
