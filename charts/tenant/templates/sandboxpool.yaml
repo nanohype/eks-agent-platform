@@ -1,10 +1,11 @@
 {{- if .Values.sandboxPool.enabled -}}
 {{- /*
-  The SandboxPool CRD carries no x-kubernetes-validations at all, and its two
-  secret references are corev1.SecretKeySelector — whose `name` is documented as
-  "effectively required" but defaults to "" for backwards compatibility. So an
-  empty environmentId, an unnamed Secret, and minReplicas above maxReplicas are
-  all accepted by the API server. Each one then fails on the cluster, attached to
+  The SandboxPool CRD's one x-kubernetes-validations rule keeps platformRef as the
+  pool was created with it, and its two secret references are
+  corev1.SecretKeySelector — whose `name` is documented as "effectively required"
+  but defaults to "" for backwards compatibility. So an empty environmentId, an
+  unnamed Secret, and minReplicas above maxReplicas are all accepted by the API
+  server. Each one then fails on the cluster, attached to
   an Application rather than to whoever wrote the value. Failing the render says
   it at `helm template` time, the same argument slopolicy.yaml and
   budgetpolicy.yaml already make.

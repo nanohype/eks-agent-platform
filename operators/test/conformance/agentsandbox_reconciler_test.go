@@ -20,6 +20,7 @@ import (
 
 	agentsv1alpha1 "github.com/nanohype/eks-agent-platform/operators/api/agents/v1alpha1"
 	commonv1alpha1 "github.com/nanohype/eks-agent-platform/operators/api/common/v1alpha1"
+	platformv1alpha1 "github.com/nanohype/eks-agent-platform/operators/api/platform/v1alpha1"
 	"github.com/nanohype/eks-agent-platform/operators/internal/controller"
 )
 
@@ -129,4 +130,20 @@ func TestAgentSandboxReconciler_SessionPodWhenPlatformReady(t *testing.T) {
 	if err := k8sClient.Get(ctx, key, &np); err != nil {
 		t.Fatalf("session NetworkPolicy not created: %v", err)
 	}
+}
+
+// TestAgentSandbox_Deletion: deleting a sandbox takes its session pod and its
+// NetworkPolicy out of its Platform's namespace.
+func TestAgentSandbox_Deletion(t *testing.T) {
+	deletionRemovesTheWorkload(t, 2, func(ctx context.Context, t *testing.T, p *platformv1alpha1.Platform) *agentsv1alpha1.AgentSandbox {
+		box := &agentsv1alpha1.AgentSandbox{
+			ObjectMeta: metav1.ObjectMeta{Name: uniqueName(t, "box"), Namespace: testNs},
+			Spec: agentsv1alpha1.AgentSandboxSpec{
+				PlatformRef: commonv1alpha1.LocalRef{Name: p.Name},
+				Image:       "ghcr.io/nanohype/fab:test",
+			},
+		}
+		mustCreate(ctx, t, box)
+		return box
+	}, reconcileAgentSandbox)
 }

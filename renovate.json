@@ -155,7 +155,7 @@
       "datasourceTemplate": "github-tags"
     },
     {
-      "description": "The Kubernetes version envtest runs the conformance suite against. It is the API server the CEL validation rules in four CRDs are actually exercised on, so it ageing is a silent loss of coverage rather than a stale dependency.",
+      "description": "The Kubernetes version envtest runs the conformance suite against. It is the API server the CRDs' CEL validation rules are actually exercised on, so it ageing is a silent loss of coverage rather than a stale dependency.",
       "customType": "regex",
       "managerFilePatterns": ["/^operators/Makefile$/"],
       "matchStrings": ["ENVTEST_K8S_VERSION \\?= (?<currentValue>[0-9]+\\.[0-9]+)"],

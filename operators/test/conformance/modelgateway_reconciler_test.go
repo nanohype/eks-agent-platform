@@ -24,6 +24,7 @@ const (
 	phasePending      = "Pending"
 	phaseProvisioning = "Provisioning"
 	phaseReady        = "Ready"
+	phaseFailed       = "Failed"
 )
 
 func newModelGatewayReconciler() *controller.ModelGatewayReconciler {

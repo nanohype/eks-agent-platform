@@ -63,8 +63,8 @@ Against the structural schema of the resolved CustomResourceDefinition version:
 
 WHAT IT DOES NOT HOLD
 
-    `x-kubernetes-validations` — the CEL rules. Seventeen of them are declared
-    across these CustomResourceDefinitions and this evaluates none: a rule is a
+    `x-kubernetes-validations` — the CEL rules. check-cr-admissibility.py prints how
+    many these CustomResourceDefinitions declare, and this evaluates none: a rule is a
     program, and running it needs the CEL environment the API server builds,
     including the `oldSelf` of a transition rule, which does not exist before an
     object does. A declaration this admits can still be refused by a rule. The

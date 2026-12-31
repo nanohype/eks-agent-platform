@@ -38,7 +38,7 @@ behavior is driven by .spec.scaling (KEDA) instead.
 | `apiVersion` _string_ | `agents.nanohype.dev/v1alpha1` | | |
 | `kind` _string_ | `AgentFleet` | | |
 | `metadata` _[ObjectMeta](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.33/#objectmeta-v1-meta)_ | Refer to Kubernetes API documentation for fields of `metadata`. |  |  |
-| `spec` _[AgentFleetSpec](#agentfleetspec)_ |  |  |  |
+| `spec` _[AgentFleetSpec](#agentfleetspec)_ |  |  | Required: \{\} <br /> |
 | `status` _[AgentFleetStatus](#agentfleetstatus)_ |  |  |  |
 
 
@@ -64,7 +64,7 @@ _Appears in:_
 
 | Field | Description | Default | Validation |
 | --- | --- | --- | --- |
-| `platformRef` _[LocalRef](#localref)_ |  |  |  |
+| `platformRef` _[LocalRef](#localref)_ | PlatformRef is the owning Platform. The fleet's agents run in that Platform's<br />tenant namespace.<br />Immutable: a fleet belongs to one Platform for its lifetime. To move it, or to<br />correct the name, delete the fleet and create it again. |  |  |
 | `agents` _[AgentSpec](#agentspec) array_ | Agents is the list of agents to provision in this fleet. |  | MinItems: 1 <br /> |
 | `scaling` _[ScalingSpec](#scalingspec)_ | Scaling controls KEDA's ScaledObject for the runtime Deployments. |  | Optional: \{\} <br /> |
 
@@ -107,7 +107,7 @@ pool of always-on workers.
 | `apiVersion` _string_ | `agents.nanohype.dev/v1alpha1` | | |
 | `kind` _string_ | `AgentSandbox` | | |
 | `metadata` _[ObjectMeta](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.33/#objectmeta-v1-meta)_ | Refer to Kubernetes API documentation for fields of `metadata`. |  |  |
-| `spec` _[AgentSandboxSpec](#agentsandboxspec)_ |  |  |  |
+| `spec` _[AgentSandboxSpec](#agentsandboxspec)_ |  |  | Required: \{\} <br /> |
 | `status` _[AgentSandboxStatus](#agentsandboxstatus)_ |  |  |  |
 
 
@@ -129,7 +129,7 @@ _Appears in:_
 
 | Field | Description | Default | Validation |
 | --- | --- | --- | --- |
-| `platformRef` _[LocalRef](#localref)_ | PlatformRef is the owning Platform. The session pod runs in that<br />Platform's tenant namespace and the sandbox gates on Platform<br />readiness. |  |  |
+| `platformRef` _[LocalRef](#localref)_ | PlatformRef is the owning Platform. The session pod runs in that<br />Platform's tenant namespace and the sandbox gates on Platform<br />readiness.<br />Immutable: a sandbox belongs to one Platform for its lifetime. To move it, or to<br />correct the name, delete the sandbox and create it again. |  |  |
 | `image` _string_ | Image is the container image the session pod runs. |  |  |
 | `command` _string array_ | Command overrides the image entrypoint. |  | Optional: \{\} <br /> |
 | `args` _string array_ | Args are the container arguments. |  | Optional: \{\} <br /> |
@@ -217,7 +217,7 @@ ModelGateway is a per-Platform gateway CR that fronts Bedrock for one or more na
 | `apiVersion` _string_ | `agents.nanohype.dev/v1alpha1` | | |
 | `kind` _string_ | `ModelGateway` | | |
 | `metadata` _[ObjectMeta](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.33/#objectmeta-v1-meta)_ | Refer to Kubernetes API documentation for fields of `metadata`. |  |  |
-| `spec` _[ModelGatewaySpec](#modelgatewayspec)_ |  |  |  |
+| `spec` _[ModelGatewaySpec](#modelgatewayspec)_ |  |  | Required: \{\} <br /> |
 | `status` _[ModelGatewayStatus](#modelgatewaystatus)_ |  |  |  |
 
 
@@ -235,7 +235,7 @@ _Appears in:_
 
 | Field | Description | Default | Validation |
 | --- | --- | --- | --- |
-| `platformRef` _[LocalRef](#localref)_ | PlatformRef is the owning Platform. |  |  |
+| `platformRef` _[LocalRef](#localref)_ | PlatformRef is the owning Platform. The gateway runs in that Platform's<br />tenant namespace.<br />Immutable: a gateway belongs to one Platform for its lifetime. To move it, or to<br />correct the name, delete the gateway and create it again. |  |  |
 | `routes` _[ModelRouteSpec](#modelroutespec) array_ | Routes is the list of named routes the gateway exposes. |  | MinItems: 1 <br /> |
 | `defaultGuardrailRef` _[GuardrailRef](#guardrailref)_ | DefaultGuardrailRef applies to every route that does not set its own<br />guardrailRef. A route with neither falls back to the cluster's baseline<br />guardrail, when the cluster publishes one. Imported and embeddings routes<br />carry no guardrail whatever resolves: see ModelRouteSpec.GuardrailRef. |  | Optional: \{\} <br /> |
 
@@ -406,7 +406,7 @@ NetworkPolicy.
 | `apiVersion` _string_ | `agents.nanohype.dev/v1alpha1` | | |
 | `kind` _string_ | `SandboxPool` | | |
 | `metadata` _[ObjectMeta](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.33/#objectmeta-v1-meta)_ | Refer to Kubernetes API documentation for fields of `metadata`. |  |  |
-| `spec` _[SandboxPoolSpec](#sandboxpoolspec)_ |  |  |  |
+| `spec` _[SandboxPoolSpec](#sandboxpoolspec)_ |  |  | Required: \{\} <br /> |
 | `status` _[SandboxPoolStatus](#sandboxpoolstatus)_ |  |  |  |
 
 
@@ -426,7 +426,7 @@ _Appears in:_
 
 | Field | Description | Default | Validation |
 | --- | --- | --- | --- |
-| `platformRef` _[LocalRef](#localref)_ | PlatformRef is the owning Platform. The pool's workers run in that<br />Platform's tenant namespace and the pool gates on Platform readiness. |  |  |
+| `platformRef` _[LocalRef](#localref)_ | PlatformRef is the owning Platform. The pool's workers run in that<br />Platform's tenant namespace and the pool gates on Platform readiness.<br />Immutable: a pool belongs to one Platform for its lifetime. To move it, or to<br />correct the name, delete the pool and create it again. |  |  |
 | `environmentId` _string_ | EnvironmentID is the Managed Agents self_hosted environment whose<br />work queue these workers drain (an `env_...` id). |  |  |
 | `environmentKeySecret` _[SecretKeySelector](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.33/#secretkeyselector-v1-core)_ | EnvironmentKeySecret holds ANTHROPIC_ENVIRONMENT_KEY — the worker's<br />auth token, mounted into every worker pod. |  |  |
 | `apiKeySecret` _[SecretKeySelector](https://kubernetes.io/docs/reference/generated/kubernetes-api/v1.33/#secretkeyselector-v1-core)_ | APIKeySecret holds the organization API key. It is consumed only by<br />the work-queue autoscaler, never mounted into worker pods — Anthropic<br />warns the org key must not be reachable by agent tool calls. |  | Optional: \{\} <br /> |

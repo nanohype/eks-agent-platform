@@ -169,13 +169,22 @@ spec:
                 minItems: 1
                 type: array
               platformRef:
-                description: LocalRef references a CR by name in the same namespace.
+                description: |-
+                  PlatformRef is the owning Platform. The fleet's agents run in that Platform's
+                  tenant namespace.
+
+                  Immutable: a fleet belongs to one Platform for its lifetime. To move it, or to
+                  correct the name, delete the fleet and create it again.
                 properties:
                   name:
                     type: string
                 required:
                 - name
                 type: object
+                x-kubernetes-validations:
+                - message: platformRef is immutable; to change it, delete the fleet
+                    and create it again
+                  rule: self == oldSelf
               scaling:
                 description: Scaling controls KEDA's ScaledObject for the runtime
                   Deployments.
@@ -305,6 +314,8 @@ spec:
                 format: int32
                 type: integer
             type: object
+        required:
+        - spec
         type: object
     served: true
     storage: true

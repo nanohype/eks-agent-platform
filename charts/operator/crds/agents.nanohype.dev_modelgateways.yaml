@@ -83,13 +83,22 @@ spec:
                 - version
                 type: object
               platformRef:
-                description: PlatformRef is the owning Platform.
+                description: |-
+                  PlatformRef is the owning Platform. The gateway runs in that Platform's
+                  tenant namespace.
+
+                  Immutable: a gateway belongs to one Platform for its lifetime. To move it, or to
+                  correct the name, delete the gateway and create it again.
                 properties:
                   name:
                     type: string
                 required:
                 - name
                 type: object
+                x-kubernetes-validations:
+                - message: platformRef is immutable; to change it, delete the gateway
+                    and create it again
+                  rule: self == oldSelf
               routes:
                 description: Routes is the list of named routes the gateway exposes.
                 items:
@@ -419,6 +428,8 @@ spec:
                 - name
                 x-kubernetes-list-type: map
             type: object
+        required:
+        - spec
         type: object
     served: true
     storage: true

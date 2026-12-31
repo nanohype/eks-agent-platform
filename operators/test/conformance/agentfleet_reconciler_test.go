@@ -158,3 +158,23 @@ func TestAgentFleetReconciler_ReadyOnceThePlatformIs(t *testing.T) {
 		t.Errorf("status.phase: got %q want phaseReady (an agent Deployment needs no addon)", got.Status.Phase)
 	}
 }
+
+// TestAgentFleet_Deletion: deleting a fleet takes its two agents' Deployments and its
+// NetworkPolicy out of its Platform's namespace.
+func TestAgentFleet_Deletion(t *testing.T) {
+	deletionRemovesTheWorkload(t, 3, func(ctx context.Context, t *testing.T, p *platformv1alpha1.Platform) *agentsv1alpha1.AgentFleet {
+		publishFleetGateway(ctx, t, p, "primary")
+		fleet := &agentsv1alpha1.AgentFleet{
+			ObjectMeta: metav1.ObjectMeta{Name: uniqueName(t, "fleet"), Namespace: testNs},
+			Spec: agentsv1alpha1.AgentFleetSpec{
+				PlatformRef: commonv1alpha1.LocalRef{Name: p.Name},
+				Agents: []agentsv1alpha1.AgentSpec{
+					{Name: "triage", SystemPrompt: "be brief", ModelRoute: "primary", Image: "ghcr.io/acme/agent:v1"},
+					{Name: "answer", SystemPrompt: "be brief", ModelRoute: "primary", Image: "ghcr.io/acme/agent:v1"},
+				},
+			},
+		}
+		mustCreate(ctx, t, fleet)
+		return fleet
+	}, reconcileFleet)
+}

@@ -24,6 +24,12 @@ import (
 // provide: an agent's claim about what it did can be checked against the
 // record of what happened, because both name the same principal.
 type AgentFleetSpec struct {
+	// PlatformRef is the owning Platform. The fleet's agents run in that Platform's
+	// tenant namespace.
+	//
+	// Immutable: a fleet belongs to one Platform for its lifetime. To move it, or to
+	// correct the name, delete the fleet and create it again.
+	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="platformRef is immutable; to change it, delete the fleet and create it again"
 	PlatformRef commonv1alpha1.LocalRef `json:"platformRef"`
 
 	// Agents is the list of agents to provision in this fleet.
@@ -147,6 +153,9 @@ type AgentFleet struct {
 	metav1.TypeMeta   `json:",inline"`
 	metav1.ObjectMeta `json:"metadata,omitempty"`
 
+	// A fleet names its Platform from the start, so spec is required.
+
+	// +required
 	Spec   AgentFleetSpec   `json:"spec,omitempty"`
 	Status AgentFleetStatus `json:"status,omitempty"`
 }
