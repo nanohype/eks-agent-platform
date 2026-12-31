@@ -265,12 +265,19 @@ spec:
                   PlatformRef is the owning Platform. The session pod runs in that
                   Platform's tenant namespace and the sandbox gates on Platform
                   readiness.
+
+                  Immutable: a sandbox belongs to one Platform for its lifetime. To move it, or to
+                  correct the name, delete the sandbox and create it again.
                 properties:
                   name:
                     type: string
                 required:
                 - name
                 type: object
+                x-kubernetes-validations:
+                - message: platformRef is immutable; to change it, delete the sandbox
+                    and create it again
+                  rule: self == oldSelf
               resources:
                 description: Resources are the session pod's resource requests and
                   limits.
@@ -453,6 +460,8 @@ spec:
                 description: PodPhase mirrors the session pod's status.phase.
                 type: string
             type: object
+        required:
+        - spec
         type: object
     served: true
     storage: true

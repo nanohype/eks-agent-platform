@@ -232,6 +232,28 @@ func TestSandboxPoolReconciler_Autoscaling(t *testing.T) {
 	}
 }
 
+// TestSandboxPool_Deletion: deleting a pool takes its workers and its metrics bridge, a
+// Deployment and a NetworkPolicy each, and the bridge's Service out of its Platform's
+// namespace.
+func TestSandboxPool_Deletion(t *testing.T) {
+	deletionRemovesTheWorkload(t, 5, func(ctx context.Context, t *testing.T, p *platformv1alpha1.Platform) *agentsv1alpha1.SandboxPool {
+		pool := &agentsv1alpha1.SandboxPool{
+			ObjectMeta: metav1.ObjectMeta{Name: uniqueName(t, "pool"), Namespace: testNs},
+			Spec: agentsv1alpha1.SandboxPoolSpec{
+				PlatformRef:          commonv1alpha1.LocalRef{Name: p.Name},
+				EnvironmentID:        "env_test",
+				EnvironmentKeySecret: sandboxEnvKeyRef(),
+				APIKeySecret: &corev1.SecretKeySelector{
+					LocalObjectReference: corev1.LocalObjectReference{Name: "sandbox-api"},
+					Key:                  "api-key",
+				},
+			},
+		}
+		mustCreate(ctx, t, pool)
+		return pool
+	}, reconcileSandboxPool)
+}
+
 // TestSandboxPool_StopsWithPlatform: suspending a Platform stops its running pools.
 func TestSandboxPool_StopsWithPlatform(t *testing.T) {
 	sandboxPoolsFollow(t, phaseReady, phaseSuspended)

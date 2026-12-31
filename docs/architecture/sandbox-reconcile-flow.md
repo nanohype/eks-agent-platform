@@ -42,6 +42,8 @@ sequenceDiagram
 
 The reconcile gates entirely on the owning Platform: a missing or not-Ready Platform holds the pool at `Pending`; a `Suspended` Platform (the budget kill-switch) tears the workers down without removing the NetworkPolicy, so recovery doesn't reopen the namespace. Each change of a Platform reconciles its pools, so a suspension stops workers that are already running, and lifting it starts them again. See [kill-switch-flow.md](./kill-switch-flow.md) for how a Platform reaches `Suspended`.
 
+A pool belongs to one Platform for its lifetime: the API server refuses a change to `spec.platformRef`. To move a pool, or to correct a mistyped name, delete it, which takes its workers down, and create it again.
+
 ## Worker pool
 
 The worker Deployment runs Anthropic's `ant beta:worker` — each pod long-polls the environment's work queue and executes agent tool calls. Worker pods land on the dedicated, tainted sandbox node pool that `eks-gitops` provisions via Karpenter: the `agents.nanohype.dev/sandbox` label plus a matching `NoSchedule` taint keep sandbox workloads off the nodes that run operator, system, or other tenant pods.

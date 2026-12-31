@@ -15,7 +15,12 @@ import (
 // ModelGatewaySpec configures a per-Platform gateway: the routes exposed,
 // which Bedrock models back them, and which Guardrail attaches.
 type ModelGatewaySpec struct {
-	// PlatformRef is the owning Platform.
+	// PlatformRef is the owning Platform. The gateway runs in that Platform's
+	// tenant namespace.
+	//
+	// Immutable: a gateway belongs to one Platform for its lifetime. To move it, or to
+	// correct the name, delete the gateway and create it again.
+	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="platformRef is immutable; to change it, delete the gateway and create it again"
 	PlatformRef commonv1alpha1.LocalRef `json:"platformRef"`
 
 	// Routes is the list of named routes the gateway exposes.
@@ -324,6 +329,9 @@ type ModelGateway struct {
 	metav1.TypeMeta   `json:",inline"`
 	metav1.ObjectMeta `json:"metadata,omitempty"`
 
+	// A gateway names its Platform from the start, so spec is required.
+
+	// +required
 	Spec   ModelGatewaySpec   `json:"spec,omitempty"`
 	Status ModelGatewayStatus `json:"status,omitempty"`
 }

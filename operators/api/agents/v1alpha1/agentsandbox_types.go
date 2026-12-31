@@ -23,6 +23,10 @@ type AgentSandboxSpec struct {
 	// PlatformRef is the owning Platform. The session pod runs in that
 	// Platform's tenant namespace and the sandbox gates on Platform
 	// readiness.
+	//
+	// Immutable: a sandbox belongs to one Platform for its lifetime. To move it, or to
+	// correct the name, delete the sandbox and create it again.
+	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="platformRef is immutable; to change it, delete the sandbox and create it again"
 	PlatformRef commonv1alpha1.LocalRef `json:"platformRef"`
 
 	// Image is the container image the session pod runs.
@@ -147,6 +151,9 @@ type AgentSandbox struct {
 	metav1.TypeMeta   `json:",inline"`
 	metav1.ObjectMeta `json:"metadata,omitempty"`
 
+	// A sandbox names its Platform from the start, so spec is required.
+
+	// +required
 	Spec   AgentSandboxSpec   `json:"spec,omitempty"`
 	Status AgentSandboxStatus `json:"status,omitempty"`
 }

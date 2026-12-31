@@ -12,6 +12,7 @@ import (
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/utils/ptr"
 
 	agentsv1alpha1 "github.com/nanohype/eks-agent-platform/operators/api/agents/v1alpha1"
 	commonv1alpha1 "github.com/nanohype/eks-agent-platform/operators/api/common/v1alpha1"
@@ -73,4 +74,25 @@ func TestAgentFleet_ScalingMinZeroRoundTrips(t *testing.T) {
 	if got.Spec.Scaling.Min == nil || *got.Spec.Scaling.Min != 0 {
 		t.Errorf("scaling.min: got %v want 0 (kill-switch must be representable)", got.Spec.Scaling.Min)
 	}
+}
+
+// TestAgentFleet_PlatformRefIsImmutable: a fleet belongs to one Platform for its lifetime.
+func TestAgentFleet_PlatformRefIsImmutable(t *testing.T) {
+	platformRefIsImmutable(t, &agentsv1alpha1.AgentFleet{
+		ObjectMeta: metav1.ObjectMeta{Name: uniqueName(t, "f"), Namespace: testNs},
+		Spec: agentsv1alpha1.AgentFleetSpec{
+			PlatformRef: commonv1alpha1.LocalRef{Name: "first"},
+			Agents: []agentsv1alpha1.AgentSpec{
+				{Name: "assistant", SystemPrompt: "you help", ModelRoute: "primary", Image: "ghcr.io/acme/agent:v1"},
+			},
+			Scaling: agentsv1alpha1.ScalingSpec{
+				Enabled: true, Min: ptr.To[int32](1), Max: ptr.To[int32](2), QueueDepthTrigger: 3,
+				QueueURL: "https://sqs.us-west-2.amazonaws.com/123456789012/first",
+			},
+		},
+	}, `{"spec":{
+		"agents":[{"name":"other","systemPrompt":"other","modelRoute":"other","image":"example.com/agent:2",
+			"replicas":2,"resources":{"limits":{"cpu":"1"}}}],
+		"scaling":{"enabled":false,"min":2,"max":3,"queueDepthTrigger":4,
+			"queueUrl":"https://sqs.us-west-2.amazonaws.com/123456789012/other"}}}`, reconcileFleet)
 }

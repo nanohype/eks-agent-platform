@@ -20,6 +20,10 @@ import (
 type SandboxPoolSpec struct {
 	// PlatformRef is the owning Platform. The pool's workers run in that
 	// Platform's tenant namespace and the pool gates on Platform readiness.
+	//
+	// Immutable: a pool belongs to one Platform for its lifetime. To move it, or to
+	// correct the name, delete the pool and create it again.
+	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="platformRef is immutable; to change it, delete the pool and create it again"
 	PlatformRef commonv1alpha1.LocalRef `json:"platformRef"`
 
 	// EnvironmentID is the Managed Agents self_hosted environment whose
@@ -115,6 +119,9 @@ type SandboxPool struct {
 	metav1.TypeMeta   `json:",inline"`
 	metav1.ObjectMeta `json:"metadata,omitempty"`
 
+	// A pool names its Platform from the start, so spec is required.
+
+	// +required
 	Spec   SandboxPoolSpec   `json:"spec,omitempty"`
 	Status SandboxPoolStatus `json:"status,omitempty"`
 }

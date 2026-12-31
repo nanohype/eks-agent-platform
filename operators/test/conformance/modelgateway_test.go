@@ -250,3 +250,21 @@ func TestModelGateway_RouteTaskRefusals(t *testing.T) {
 		})
 	}
 }
+
+// TestModelGateway_PlatformRefIsImmutable: a gateway belongs to one Platform for its
+// lifetime.
+func TestModelGateway_PlatformRefIsImmutable(t *testing.T) {
+	platformRefIsImmutable(t, &agentsv1alpha1.ModelGateway{
+		ObjectMeta: metav1.ObjectMeta{Name: uniqueName(t, "g"), Namespace: testNs},
+		Spec: agentsv1alpha1.ModelGatewaySpec{
+			PlatformRef: commonv1alpha1.LocalRef{Name: "first"},
+			Routes: []agentsv1alpha1.ModelRouteSpec{
+				{Name: "primary", ModelFamily: "anthropic", ModelID: "anthropic.claude-sonnet-5"},
+			},
+			DefaultGuardrailRef: &agentsv1alpha1.GuardrailRef{Name: "first", Version: 1},
+		},
+	}, `{"spec":{
+		"routes":[{"name":"other","modelFamily":"cohere","modelId":"cohere.embed-v4:0","task":"embeddings",
+			"api":"OpenAI","rateLimit":5,"crossRegionProfile":"us","guardrailRef":{"name":"other","version":2}}],
+		"defaultGuardrailRef":{"name":"other","version":2}}}`, reconcileGateway)
+}
