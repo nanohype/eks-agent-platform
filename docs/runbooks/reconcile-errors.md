@@ -63,10 +63,12 @@ kubectl -n eks-agent-platform rollout restart deployment -l app.kubernetes.io/na
 kubectl -n eks-agent-platform rollout status deployment -l app.kubernetes.io/name=operator
 ```
 
-A minute or two later, run the log command from Diagnose again. The new pods' logs start at the restart, so every object it lists has failed since. Do this before you close a page or a ticket, because an alert that resolves does not show that every object passes:
+Two minutes later, run the log command from Diagnose again. The new pods' logs start at the restart, so every object it lists has failed since. An object whose calls are refused is on the list by then. One whose calls hang may not be, because each such call holds a worker for a minute. So trust a short or empty list only once _Active workers by controller_ on the operator dashboard is back at zero.
+
+Do this before you close a page or a ticket, because an alert that resolves does not show that every object passes:
 
 - `OperatorReconcilesFailing` resolves once two of the controller's reconciles pass within seven minutes and, for Platforms, no more than 14.4% of the last five minutes' failed. While the others wait for their next retry, one Platform that works is enough for that.
-- `OperatorReconcileErrorSlowBurn` resolves once no more than 6% of the last 30 minutes' reconciles failed. It also resolves once none of them passed, which `OperatorReconcilesFailing` pages for.
+- `OperatorReconcileErrorSlowBurn` resolves once no more than 6% of the Platforms' reconciles in the last 30 minutes failed. It also resolves once none of them passed, which `OperatorReconcilesFailing` pages for.
 - `OperatorReconcileErrorRateHigh` resolves once no more than 5% of the last five minutes' reconciles failed.
 - The two ticket burns look back over 2 and 6 hours, so they can stay open for hours after the fix.
 
