@@ -1,7 +1,7 @@
 # Runbook — the baseline guardrail is not reaching the gateways
 
-**Alert**: none yet. `agents_baseline_guardrail_unreadable_total` is the series an alert would
-read, and zero is its healthy value.
+**Alert**: eks-gitops' `AgentBaselineGuardrailUnreadable`, a ticket. It opens when
+`agents_baseline_guardrail_unreadable_total` rises.
 
 ## Symptom
 
