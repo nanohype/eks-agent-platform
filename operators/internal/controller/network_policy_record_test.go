@@ -395,6 +395,41 @@ func TestARefusedPolicyWriteFailsTheReconcile(t *testing.T) {
 	}
 }
 
+// TestARefusedPolicyWriteSaysWhichItWas: a pass writes many objects, and a sandbox pool
+// alone takes two policies, so the error for a refused one says what was being written.
+// The API server's answer need not, and here it does not. The Platform's tenant-ingress,
+// tenant-egress and gateway-egress return the refusal as it came: the operator's log
+// names the step that wrote them.
+func TestARefusedPolicyWriteSaysWhichItWas(t *testing.T) {
+	refusal := apierrors.NewTimeoutError("request did not complete within requested timeout", 1)
+	says := map[string]string{
+		"NetworkPolicy/fleet-workers":                "ensure NetworkPolicy",
+		"NetworkPolicy/sandbox-batch":                "network policy",
+		"NetworkPolicy/sandbox-batch-metrics":        "metrics bridge network policy",
+		"NetworkPolicy/session-session":              "network policy",
+		"NetworkPolicy/vcluster-api-access":          "ensure vcluster api access",
+		"NetworkPolicy/vcluster-control-plane":       "ensure vcluster control-plane egress",
+		"CiliumNetworkPolicy/fleet-workers":          "ensure CiliumNetworkPolicy",
+		"CiliumNetworkPolicy/vcluster-api-access":    "ensure vcluster api access",
+		"CiliumNetworkPolicy/vcluster-control-plane": "ensure vcluster control-plane egress",
+	}
+	namedByStep := []string{"tenant-ingress", "tenant-egress", "gateway-egress"}
+	for _, engine := range []string{kubernetesEngine, NetworkEngineCilium} {
+		for name := range without(policiesOnRecord(t, engine, isolationVCluster), namedByStep) {
+			t.Run(engine+"/"+name, func(t *testing.T) {
+				if says[name] == "" {
+					t.Fatal("add to this test what the error for it says")
+				}
+				run := newPolicyRun(t, engine, isolationVCluster)
+				run.host.refuse, run.host.refusal = name, refusal
+				if err := run.pass(); !errors.Is(err, refusal) || !strings.Contains(err.Error(), ": "+says[name]) {
+					t.Errorf("creating it was refused and the reconcilers returned %v, want the refusal and %q", err, ": "+says[name])
+				}
+			})
+		}
+	}
+}
+
 // TestTheOperatorsRoleAllowsEveryPolicyWrite: the reconcilers create a policy, put it
 // back and delete it, and read it through a cache that lists and watches its kind. A
 // role that allows less leaves a changed policy as it was made, with an error in the
