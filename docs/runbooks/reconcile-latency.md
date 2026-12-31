@@ -26,7 +26,7 @@ Each controller has typical bottlenecks:
 | `agentfleet`   | image pull for the tenant's agent Deployment, then KEDA reconciling its ScaledObject                                |
 | `budget`       | Athena scan volume — the spend query has no partition predicate, so it reads every projected billing period        |
 | `eval`         | Argo Workflows CRD latency                                                                                         |
-| `tenant`       | cluster-wide Platform list — see [reconcile-errors.md](./reconcile-errors.md) for the 1000+ Platforms scaling note |
+| `tenant`       | cluster-wide Platform list, which grows with every Platform on the cluster                                         |
 
 ## Mitigate
 
@@ -36,7 +36,7 @@ Each controller has typical bottlenecks:
 
 ## Recover
 
-p99 should fall below 1s within 1-2 reconcile cycles after the bottleneck clears. Each rule fires only while both of its windows burn, so it resolves once its shorter window recovers.
+p99 should fall below 1s within 1-2 reconcile cycles after the bottleneck clears. Each rule fires only while both of its windows burn, so it resolves once its shorter window recovers. `FastBurn` counts five minutes without a reconcile as burning, so on an idle operator its hour decides.
 
 ## Postmortem (optional)
 

@@ -1,10 +1,11 @@
 # Runbook — operator down
 
-**Alert**: eks-gitops' `OperatorMetricsAbsent`, a page.
+**Alerts**: eks-gitops' `OperatorMetricsAbsent` and `OperatorReconcilesStopped`, both pages.
 
 ## Symptom
 
-`absent(controller_runtime_reconcile_total{namespace="eks-agent-platform"})` for 5 minutes. Only the replica holding the leader-election lease runs the controllers and exports the reconcile counter, so the series is gone when the deployment is down, when no replica holds the lease, or when nothing scrapes the operator.
+- `OperatorMetricsAbsent`: `absent(controller_runtime_reconcile_total{namespace="eks-agent-platform"})` for 5 minutes. Only the replica holding the leader-election lease runs the controllers and exports the reconcile counter, so the series is gone when the deployment is down, when no replica holds the lease, or when nothing scrapes the operator.
+- `OperatorReconcilesStopped`: the counter is there and does not move. No controller has finished a reconcile for 30 minutes, or since the operator started. An idle operator does not look like this, because it reconciles each Tenant every five minutes. Until a reconcile finishes, nothing is provisioned, suspended or checked against its budget.
 
 ## Diagnose
 
@@ -23,6 +24,14 @@ for p in $(kubectl -n eks-agent-platform get pods -l app.kubernetes.io/name=oper
   echo "=== $p ==="
   kubectl -n eks-agent-platform logs "$p" --tail=100
 done
+
+# OperatorReconcilesStopped: the last reconciles that finished. A Tenant logs one every five minutes
+kubectl -n eks-agent-platform logs -l app.kubernetes.io/name=operator --tail=-1 \
+  | jq -rR 'fromjson? | select(.msg == "reconcile complete") | [.ts, .controller, .name] | @tsv' | sort | tail -5
+
+# Is there anything to reconcile?
+kubectl get tenants
+kubectl get platforms -A
 ```
 
 ## Likely causes
@@ -30,16 +39,20 @@ done
 1. **OOMKilled** — the operator hit its memory limit. Check `kubectl get pods` for `OOMKilled` state. Bump `resources.limits.memory` in the operator chart values.
 2. **CrashLoopBackOff** — startup failure. Read `kubectl logs <pod>` for the panic message. Most likely a malformed SSM config or missing IRSA wiring.
 3. **Leader election lease wedged** — rare; manually delete the lease to force re-election: `kubectl -n eks-agent-platform delete lease eks-agent-platform.nanohype.dev`.
+4. **Workers stuck** (`OperatorReconcilesStopped`) — every worker waits on a call that does not return. On eks-gitops' operator dashboard, _Active workers by controller_ stays up and _Workqueue depth by queue_ does not fall.
+5. **Nothing to reconcile** (`OperatorReconcilesStopped`) — a new cluster where the catalog's Tenant and Platform have not been applied.
 
 ## Mitigate
 
 1. If OOMKilled, bump limit and `kubectl rollout restart deploy/operator -n eks-agent-platform`.
 2. If CrashLoop, fix the config / wiring and let the deployment converge.
 3. If lease wedged, delete it as above. Replicas re-elect within 15s.
+4. If workers are stuck, save the leader's log, which goes with its pod, and restart: `kubectl -n eks-agent-platform rollout restart deployment -l app.kubernetes.io/name=operator`.
+5. If there is nothing to reconcile, apply the catalog's Tenant and Platform.
 
 ## Recover
 
-The reconcile counter returns once a healthy replica takes leadership and starts its controllers, and the alert resolves when the series is back.
+The reconcile counter returns once a healthy replica takes leadership and starts its controllers. `OperatorMetricsAbsent` resolves when the series is back, and `OperatorReconcilesStopped` when a reconcile finishes.
 
 ## Postmortem
 
